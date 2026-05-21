@@ -13,3 +13,7 @@ gem "rake-compiler"
 gem "minitest", "~> 5.16"
 
 gem "standard", "~> 1.3"
+
+group :development do
+  gem "steep", "~> 1.10"
+end

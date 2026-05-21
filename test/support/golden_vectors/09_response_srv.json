@@ -1,0 +1,40 @@
+{
+  "header": {
+    "id": 9,
+    "qr": 1,
+    "opcode": 0,
+    "aa": 1,
+    "tc": 0,
+    "rd": 1,
+    "ra": 1,
+    "z": 0,
+    "ad": 0,
+    "cd": 0,
+    "rcode": 0,
+    "qd_count": 1,
+    "an_count": 1,
+    "ns_count": 0,
+    "ar_count": 0
+  },
+  "questions": [
+    {
+      "qname": "_ldap._tcp.example.com.",
+      "qtype": 33,
+      "qclass": 1
+    }
+  ],
+  "answers": [
+    {
+      "class": "SRV",
+      "name": "_ldap._tcp.example.com.",
+      "ttl": 60,
+      "priority": 0,
+      "weight": 5,
+      "port": 389,
+      "target": "ldap.example.com."
+    }
+  ],
+  "authority": [],
+  "additional": [],
+  "edns": null
+}

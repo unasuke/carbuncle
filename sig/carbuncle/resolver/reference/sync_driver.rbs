@@ -1,0 +1,49 @@
+module Carbuncle
+  module Resolver
+    module Reference
+      class SyncDriver
+        attr_reader listen_host: String
+        attr_reader listen_port: Integer
+
+        @listen_host: String
+        @listen_port: Integer
+        @root_hints: Array[Pure::Iterative::NSCandidate]
+        @limits: Shared::Limits
+        @policy_snapshot: Pure::Policy::Snapshot
+        @cache: Pure::Cache::LRU
+        @logger: Shared::JsonLogger
+        @block_mode: Symbol
+        @stop: bool
+        @udp_sock: UDPSocket?
+        @tcp_sock: TCPServer?
+        @previous_handlers: Hash[String, untyped]?
+
+        def initialize: (
+          listen: String,
+          root_hints: Array[Pure::Iterative::NSCandidate],
+          limits: Shared::Limits,
+          policy_snapshot: Pure::Policy::Snapshot,
+          cache: Pure::Cache::LRU,
+          logger: Shared::JsonLogger,
+          ?block_mode: Symbol
+        ) -> void
+
+        def start: () -> void
+        def stop: () -> void
+
+        private
+        def install_signal_handlers: () -> void
+        def serve_once: () -> void
+        def handle_udp: () -> void
+        def handle_tcp: () -> void
+        def handle: (String) -> String?
+        def stub_state: (Pure::Wire::Message) -> Pure::Iterative::State
+        def run_state_machine: (Pure::Iterative::State) -> Pure::Wire::Message
+        def udp_send_recv: (untyped, String, Integer) -> String?
+        def unwrap_addr: (untyped) -> [IPAddr, Integer]
+        def monotonic: () -> Float
+        def cache_put_from: (Pure::Iterative::State, Pure::Wire::Message) -> void
+      end
+    end
+  end
+end

@@ -1,0 +1,10 @@
+module Carbuncle
+  module Resolver
+    module Pure
+      module Wire
+        module DnssecRR
+        end
+      end
+    end
+  end
+end

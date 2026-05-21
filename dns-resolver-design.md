@@ -1,0 +1,1617 @@
+# Carbuncle DNS — 設計ドキュメント
+
+Pluggable Engine 方式 (RactorEngine / FiberEngine) による Full Service Resolver
+
+## 0. このドキュメントの位置づけ
+
+本書は Carbuncle DNS の **大方針を定める設計ドキュメント** である。実装の出発点となる「決定済みのアーキテクチャ・契約・制約・ADR」を集約することが目的で、各 Phase の細部 (関数シグネチャ、エラーメッセージ、テストケースの個別仕様) はここでは決めない。それらは Phase ごとに別途 `dns-resolver-phaseN-spec.md` などの **実装 spec** を起こし、本書を上位の参照点として作っていく。
+
+本書を更新するのは次のいずれかに該当するときに限る:
+
+- 横断的な決定 (Engine 抽象、契約、リソース上限の枠組み、Phase 構成) を変更・追加するとき
+- 既出 ADR の前提が崩れたとき (新規 ADR の追加または既存 ADR の Supersede)
+- Phase 別 spec が依存している大方針を変更するとき
+
+逆に「Phase 1 の Iterator Ractor のメッセージ列の細部」「Telemetry の DDL の最終形」のような実装詳細は Phase spec 側に書き、本書では「契約として何を約束するか」のレベルに留める。
+
+### 実装スタックの確定事項
+
+| 項目 | 値 | 備考 |
+|------|----|------|
+| gem 名 | `carbuncle` | 既存スキャフォールドに合わせる |
+| Ruby モジュールのトップレベル | `Carbuncle` | 下に `Carbuncle::Resolver::Pure` / `Carbuncle::Resolver::Engines::*` を配置 |
+| C 拡張 | 当面は空のまま保持 | `ext/carbuncle/` のスケルトンは残し、`Init_carbuncle` で `Carbuncle` モジュールを定義するのみ。具体的な C 化対象を決めたら個別 ADR を起こす |
+| テストフレームワーク | Minitest | `test/` 配下。本書中の `spec/...` パスは `test/...` と読み替える (3.2 / 11.x も同様) |
+| Web UI リポジトリ | `carbuncle-web` (別リポジトリ) | 本書では契約のみ扱う |
+
+## 1. プロジェクト概要
+
+### 目的
+
+Ruby で full service resolver (DNSSEC 検証込みの再帰 DNS サーバ) を実装する。本質的な部分 (並行性モデル、iterative resolution、DNSSEC 検証、denylist) はフルスクラッチで作り、wire format の codec のような定型的な部分は標準添付の `resolv` を活用して省力化する (詳細は 2.5 / 4.1 / ADR-005)。**純粋ロジック層と並行性モデル層を分離**し、`RactorEngine` と `FiberEngine` の 2 つのバックエンドを切り替え可能にする。pi-hole 相当の domain denylist 機能と Web UI を備え、家庭内ネットワークで実運用しながら検証する。
+
+### 設計の核
+
+> **純粋層 (pure) + Engine 層 (impure)** という 2 層構造。
+>
+> 純粋層は wire format、状態機械、判定ロジックのみを持ち、I/O も並行性プリミティブも知らない。Engine 層が純粋層を「どう動かすか」を決める。
+
+### スコープ
+
+- IPv4/IPv6 両対応の UDP/TCP DNS サーバ (RFC 1034/1035)
+- ルートヒントからの iterative resolution
+- DNSSEC validation (RFC 4033-4035, 5155, 6840)
+- QNAME minimization (RFC 9156)
+- pi-hole 互換の denylist (hosts 形式、AdBlock 形式、plain 形式)
+- 統計ダッシュボードとリスト管理 Web UI (別リポジトリ `carbuncle-web` として開発)
+- resolver 本体が公開する Control Plane (IPC) と telemetry DB スキーマ
+- DoT/DoH/DoQ upstream (将来的に)
+- **2 つの Engine 実装 (RactorEngine / FiberEngine) の切り替え**
+
+### 非スコープ (少なくとも初期)
+
+- 権威 DNS サーバ機能
+- zone transfer / dynamic update
+- 大規模事業者向けのスケール (家庭内 < 5000 qps を想定)
+
+### Engine 戦略
+
+| Engine | 主用途 | 強み | 弱み |
+|--------|--------|------|------|
+| **FiberEngine** | 開発・デバッグ・リファレンス実装 | シンプル、デバッグしやすい、早期に動かせる | CPU bound に弱い (1 コア)、DNSSEC 重め |
+| **RactorEngine** | 本番運用 (家庭内) | マルチコア、CPU bound に強い | 実装が複雑、Ruby バージョン依存の罠 |
+
+両 Engine とも純粋層の同一実装を呼ぶため、**resolver としての挙動は同一**であることを保証する (conformance test を共通化)。
+
+---
+
+## 2. 設計原則
+
+### 2.1 純粋層と Engine 層の分離
+
+純粋層 (`Resolver::Pure`) は以下を満たす:
+
+- I/O を一切持たない (socket、ファイル、時計に直接触らない)
+- グローバル状態を持たない
+- すべて関数または immutable な状態機械として実装
+- 副作用が必要な操作は「effect descriptor」を返すだけ (Engine が解釈して実行)
+
+Engine 層は以下を担う:
+
+- I/O の実行 (socket recv/send、ファイル読み)
+- 並行性プリミティブの選択 (Ractor / Fiber)
+- コンポーネント間メッセージングまたは関数呼び出し
+- 時刻、ランダム生成などの非決定性ソース
+
+### 2.2 「Engine 切り替え」の意味
+
+`RactorEngine` と `FiberEngine` は「同じインターフェースの実装」ではなく、**「同じ純粋層を使う 2 つのアプリケーション」**。コンポーネント構成も並行性モデルも別物であって、無理に共通 API を作らない。
+
+切り替えの境界は最上位のみ:
+
+```ruby
+engine = case config.engine
+         when :ractor then RactorEngine.new(config)
+         when :fiber  then FiberEngine.new(config)
+         end
+engine.start
+```
+
+### 2.3 Ractor 配置のポリシー (RactorEngine 内)
+
+> **I/O 境界に Ractor を置かず、状態境界に置く**
+
+Ractor の旨味は GIL 回避による真の並列性。DNS resolver は I/O 待ちが支配的なので、ナイーブに「クエリごとに Ractor」とやっても性能上のメリットは薄い。以下を Ractor 化の判断基準とする:
+
+- **CPU を食う処理** (パース、暗号検証、リスト判定) → 並列化メリットあり
+- **状態を持つ処理** (キャッシュ、denylist、統計) → メッセージング境界として隔離
+- **純粋な I/O 待ち** → Ractor 内で完結させる
+
+### 2.4 共有不可制約への対処 (RactorEngine 内)
+
+- 状態を持つコンポーネントは単一の owner Ractor を持つ
+- 大きな読み取り専用データは `Ractor.make_shareable` で frozen 化して配布
+- 更新は「新しい frozen 構造を作って参照を差し替える」CoW スタイル
+- Socket は Ractor 間で共有不可、各 Listener が自前 socket を持つ (`SO_REUSEPORT`)
+
+### 2.5 依存の最小化と「フルスクラッチ」の線引き
+
+Ractor 内では多くの gem が動かないため、純粋層は標準添付ライブラリのみに依存する: `json`、`openssl`、`socket`、そして **`resolv`**。
+
+「フルスクラッチ」はプロジェクトの本質的な部分 — 並行性モデル (Ractor/Fiber)、Engine 抽象、iterative resolution の状態機械、DNSSEC 検証ロジック、denylist/policy — に適用する方針であって、すべてのバイトを手で書くことではない。wire format の encode/decode のような定型的で「正しく書けて当たり前」の部分は、標準添付の `Resolv::DNS::Message` を `Pure::Wire` の内部実装として活用し、省力化する。
+
+ただし `resolv` の利用には 3 つの制約があり、いずれも `Pure::Wire` の内側に閉じ込めて吸収する (詳細は 4.1):
+
+1. **Ractor 互換性が未確認**: `resolv` はモジュールレベル状態を持ち内部で thread を使う。Ractor 内で `decode`/`encode` が動くかは Phase 0 のスパイク対象
+2. **DNSSEC RR 非対応**: `Resolv::DNS::Resource` に DNSKEY/RRSIG/NSEC/NSEC3/DS が無い。Phase 4 ではこれらを自前で実装して補完する
+3. **EDNS0/OPT が弱い**: modern resolver に必須の OPT レコード処理は自前で補完する
+
+これらの制約が深刻化した場合のフォールバックは「`Pure::Wire` の内部実装を自前 codec に差し替える」こと。表現 (frozen な `Message` struct) はプロジェクトが所有し続けるので、差し替えは `Pure::Wire` モジュールの内側で完結する。
+
+---
+
+## 3. 全体アーキテクチャ
+
+### 3.1 レイヤ構成
+
+```
+┌──────────────────────────────────────────────────────┐
+│                  Application                         │
+│            (Server, Config loader, CLI)              │
+└────────────────────┬─────────────────────────────────┘
+                     │
+       ┌─────────────┴─────────────┐
+       ▼                           ▼
+┌────────────────┐         ┌──────────────────┐
+│  FiberEngine   │         │   RactorEngine   │   ← 並行性モデル層
+└────────┬───────┘         └─────────┬────────┘
+         │                           │
+         └─────────────┬─────────────┘
+                       ▼
+┌──────────────────────────────────────────────────────┐
+│                Resolver::Pure                        │   ← 純粋ロジック層
+│                                                      │
+│  Wire codec | Iterative SM | Policy | DNSSEC | ...  │
+└──────────────────────────────────────────────────────┘
+```
+
+### 3.2 リポジトリレイアウト
+
+```
+lib/
+  carbuncle.rb                  # トップレベルのローダ (既存)
+  carbuncle/
+    version.rb                  # 既存
+    resolver/
+      pure/                     # 純粋層 (engine 非依存)
+        wire/
+          codec.rb              # Resolv::DNS::Message のラップ + bytes ⇄ Message
+          message.rb            # プロジェクト所有の Message struct (Data.define)
+          edns.rb               # OPT レコード / EDNS0 (resolv が弱いので自前)
+          dnssec_rr.rb          # DNSKEY/RRSIG/NSEC/NSEC3/DS (resolv 非対応、Phase 4)
+        iterative/
+          state_machine.rb      # 状態機械
+          delegation.rb
+        policy/
+          matcher.rb            # denylist 判定 (pure function)
+          loader.rb             # リストパース (pure)
+        dnssec/
+          validator.rb          # 検証ロジック
+          chain.rb
+        cache/
+          entry.rb              # データ構造のみ
+          lru.rb
+      engines/
+        base.rb                 # 共通インターフェース (start, stop, stats)
+        fiber/
+          engine.rb
+          listener.rb
+          iterator.rb
+          cache.rb              # 素の Hash + LRU
+          policy_gate.rb
+        ractor/
+          engine.rb
+          listener.rb
+          iterator.rb
+          cache_ractor.rb       # 中央キャッシュ Ractor
+          policy_gate_ractor.rb
+          validator_pool.rb
+          supervisor.rb
+      shared/
+        config.rb               # 設定ロード
+        telemetry.rb            # telemetry 書き込み (SQLite)
+      control/                  # Web UI リポジトリ向けの公開境界
+        ipc_server.rb           # Unix domain socket + JSON-RPC
+        schema/                 # telemetry DB スキーマ定義 (バージョン付き)
+        openapi.yaml            # 公開 API / IPC のスキーマ (コントラクト)
+ext/
+  carbuncle/                    # 当面は空のまま保持 (0 章参照)
+exe/
+  carbuncle-resolver            # 起動スクリプト (gemspec の bindir = "exe")
+test/
+  pure/                         # 純粋層のテスト (engine 非依存)
+  engines/
+    conformance/                # 両 Engine + 同期ドライバで実行する E2E
+    fiber/
+    ractor/
+  control/                      # コントラクトの後方互換性テスト
+```
+
+すべての Ruby モジュールは `Carbuncle` をトップレベルとする (`Carbuncle::Resolver::Pure::Wire` 等)。本書内の `Resolver::Pure::*` 表記は `Carbuncle::Resolver::Pure::*` の略記であり、コード上の正式名は `Carbuncle::` プレフィクスを付ける。
+
+Web UI は **別リポジトリ** として切り出す (pi-hole が `pi-hole/pi-hole` と `pi-hole/web` を分けているのと同じ方針)。本リポジトリ (= resolver 本体) は Web UI が依存する **公開境界 (control plane)** のみを提供し、フロントエンドのコードは持たない。
+
+```
+carbuncle-web/                  # 別リポジトリ
+  backend/                      # telemetry DB を読み、control plane を叩く薄い API サーバ
+    api/
+    ipc_client.rb
+  frontend/                     # SPA (Vite + 任意のフレームワーク)
+  spec/
+    contract/                   # resolver 側 openapi.yaml に対する契約テスト
+```
+
+2 リポジトリの関係:
+
+- **resolver リポジトリ**: DNS 解決、denylist、telemetry 書き込み、control plane (IPC) を持つ。`control/openapi.yaml` と `control/schema/` が Web UI に対して公開する唯一の契約。
+- **`carbuncle-web` リポジトリ**: telemetry SQLite の読み出しと control plane への呼び出しを HTTP API に変換する backend + フロントエンド SPA。resolver のバージョンには直接依存せず、契約バージョンにのみ依存する。
+
+---
+
+## 4. 純粋層 (Resolver::Pure) の設計
+
+### 4.1 Wire codec
+
+`Pure::Wire` は副作用を持たない関数群として、bytes ⇄ プロジェクト所有の `Message` struct の変換を担う:
+
+```ruby
+module Resolver::Pure::Wire
+  # bytes → Message struct (frozen, shareable)
+  def self.decode(bytes) = ...
+
+  # Message struct → bytes
+  def self.encode(message) = ...
+end
+```
+
+**内部実装は `Resolv::DNS::Message` を活用する**。基本的なメッセージ構造のパース、圧縮ポインタの展開/再構築、よくある RR 型 (A/AAAA/NS/CNAME/SOA/PTR/MX/TXT/SRV など) は標準添付の codec に任せ、`Pure::Wire` はその結果をプロジェクト所有の `Message` (`Data.define`、immutable、shareable) にマッピングする層に徹する。
+
+```
+bytes ──> Resolv::DNS::Message.decode ──> (mapping) ──> Message struct
+Message struct ──> (mapping) ──> Resolv::DNS::Message#encode ──> bytes
+```
+
+**この構造を取る理由**:
+- 圧縮ポインタ展開のような「正しく書けて当たり前・バグると地獄」の定型コードを自前で持たない (省力化)
+- 表現 (`Message` struct) はプロジェクトが所有するので、Ractor 用の frozen/shareable 制約や `Data.define` ベースの設計を自由に保てる
+- `Resolv::DNS::Message` が Ractor で動かない、あるいは機能不足だった場合、`Pure::Wire` の内側だけ自前 codec に差し替えれば済む。境界が `Pure::Wire` のモジュール境界と一致している
+
+**`resolv` がカバーせず、`Pure::Wire` 側で自前実装して補完する部分**:
+- **EDNS0 / OPT レコード**: buffer size negotiation、DNS Cookies (RFC 7873)、Extended DNS Errors (RFC 8914) 等。modern resolver に必須
+- **DNSSEC RR 型**: DNSKEY/RRSIG/NSEC/NSEC3/DS。Phase 4 で `Pure::DNSSEC` と合わせて実装
+- **0x20 case randomization**: spoofing 対策で query 名のケースをランダム化する。`Resolv::DNS::Message` の上ではなく、encode 後の bytes に対する後処理、あるいは Name の生成時に施す
+
+`Message` は `Data.define` で immutable。`Resolv::DNS::Message` は mutable なので、`Pure::Wire` の境界で必ず frozen な表現に変換し、可変オブジェクトが純粋層やメッセージングに漏れないようにする。
+
+**Message ツリーの粒度**: `Message` は header / question / answer / authority / additional / EDNS option を子に持ち、各 RR も型ごとに `Data.define` した frozen なノードで表す (`RR::A(name, ttl, addr)`、`RR::AAAA(...)`、`RR::DNSKEY(...)` など)。コード上はパターンマッチで取り出せる形にし、`Resolv::DNS::Resource` を境界の外に漏らさない。RR 型ごとのフィールド一覧と未知 RR 型の表現 (例: `RR::Unknown(type, rdlength, rdata)`) は Phase 0 実装 spec で確定する。
+
+**0x20 case randomization の責務分担**: ランダム化のソースは effect (`[:random_bytes, n]`) として表現し、Iterator (Engine 側) が乱数を引いてクエリ名のケースを撹乱する。撹乱後の期待ケースは `State` に保持し、`Pure::Wire.decode` で復路の Question セクションを取り出してから `Pure::Iterative.apply_response` がケース一致を検証する (不一致なら off-path 偽造を疑い、応答を破棄)。`Pure` 自身は乱数を持たないが、「ケース一致を検証する責務」は `Pure` 側にあり、両 Engine で同一に効くことを保証する。
+
+### 4.2 Iterative State Machine
+
+再帰解決のロジックを「状態 + 状態遷移関数」として表現:
+
+```ruby
+module Resolver::Pure::Iterative
+  State = Data.define(
+    :qname, :qtype, :qclass,
+    :current_ns_candidates,    # Array<NSCandidate>
+    :tried_ns,
+    :cname_chain,              # ループ検出用 + チェーン長カウンタ
+    :minimization_progress,    # Integer (現在のラベル数)
+    :pending_validation,
+    :expected_case,            # 0x20 復路検証用に保持する qname のケース
+    :depth,                    # 再帰深度カウンタ (ADR-006)
+    :sidequery_budget          # 残予算 (ADR-006)
+  )
+
+  # 初期状態
+  def self.initial(query, limits:) = ...
+
+  # 次のアクションを返す (副作用なし)
+  def self.next_action(state)
+    # closed set。追加には ADR が必要 (本節末尾参照)
+  end
+
+  # レスポンスを受けて状態を更新 (副作用なし)
+  def self.apply_response(state, response_bytes, source) = new_state
+  def self.apply_cache_hit(state, entry) = new_state
+  def self.apply_dnssec_result(state, result) = new_state
+  def self.apply_random_bytes(state, bytes) = new_state
+  def self.apply_clock(state, now) = new_state
+end
+```
+
+#### Effect descriptor (closed set v0)
+
+`next_action` が返すタプルの種類は以下に固定する。Engine 実装者はこの一覧だけを覆っていれば良い。**追加には ADR が必要**であり、無断追加は仕様違反として扱う。
+
+| Effect | Engine が行うこと | 結果を返すフックメソッド |
+|--------|------------------|--------------------------|
+| `[:query_ns, ns_addr, packet_bytes]` | UDP/TCP で送信し応答 bytes を取得 | `apply_response(state, bytes, source)` |
+| `[:cache_lookup, cache_key]` | キャッシュ参照 (hit/miss) | `apply_cache_hit(state, entry_or_nil)` |
+| `[:need_dnssec, payload]` | Validator に検証を依頼 | `apply_dnssec_result(state, result)` |
+| `[:random_bytes, n]` | 暗号論的乱数 n バイト (TxID / source port / 0x20 / DNS Cookie) | `apply_random_bytes(state, bytes)` |
+| `[:now]` | 単調増加でない wall clock (秒精度で OK) | `apply_clock(state, time)` |
+| `[:done, response_message]` | クライアントへ応答してループ終了 | (なし) |
+| `[:fail, rcode_symbol]` | SERVFAIL/REFUSED 等の失敗応答を生成して終了 | (なし) |
+
+Engine 側ループの典型形:
+
+```ruby
+state = Pure::Iterative.initial(query, limits: config.limits)
+loop do
+  case Pure::Iterative.next_action(state)
+  in [:query_ns, addr, packet]
+    response = engine_specific_send_recv(addr, packet)
+    state = Pure::Iterative.apply_response(state, response, addr)
+  in [:cache_lookup, key]
+    entry = engine_specific_cache_get(key)
+    state = Pure::Iterative.apply_cache_hit(state, entry)
+  in [:need_dnssec, payload]
+    result = engine_specific_validate(payload)
+    state = Pure::Iterative.apply_dnssec_result(state, result)
+  in [:random_bytes, n]
+    state = Pure::Iterative.apply_random_bytes(state, SecureRandom.bytes(n))
+  in [:now]
+    state = Pure::Iterative.apply_clock(state, Time.now)
+  in [:done, response]
+    return response
+  in [:fail, rcode]
+    return fail_response(rcode)
+  end
+end
+```
+
+これで Engine がどう実装されようと、resolver の挙動は同じ。effect 集合を closed にする狙いは「片方の Engine だけが追加 effect を扱える」状態を構造的に作らないこと。
+
+### 4.3 Policy Matcher
+
+```ruby
+module Resolver::Pure::Policy
+  Snapshot = Data.define(:exact, :suffix_trie, :allow, :version, :block_mode)
+
+  def self.load(sources, block_mode:) = Snapshot.new(...)   # frozen
+
+  def self.match(snapshot, qname)
+    # => :allow | :block_nxdomain | :block_null | :block_refused
+  end
+end
+```
+
+`Snapshot` は `Ractor.make_shareable` 通過可能な frozen 構造。FiberEngine では単に共有変数として、RactorEngine では Policy Gate Ractor が保持して参照を渡す。
+
+**Precedence**: **Allowlist が常に blocklist より優先** (ADR-009)。`snapshot.allow` (exact / suffix) のいずれかに一致したら、blocklist 側の一致を無視して `:allow` を返す。これにより `*.example.com` を block しつつ `safe.example.com` を救う、というユースケースを設定の足し算で表現できる。
+
+**Future-proofing (per-client policy)**: v0 では `Snapshot` は単一のグローバルポリシーだが、将来 (Phase 5 以降) の per-client policy / 複数 trust profile に備え、**`Snapshot` を呼ぶ前段に `client_id → Snapshot` の解決層を差し込めば既存 API を壊さず拡張できる** 構造に保つ。具体的には Engine 側で `policy_for(client_addr)` 相当のフックを挟む余地を残し、`Pure::Policy.match` のシグネチャはそのまま使えるようにする (snapshot を引数で受ける純粋関数のままにする)。
+
+**block_mode**: グローバルに `nxdomain` / `null` / `refused` の 1 つを選ぶ。`null` は A 応答に `0.0.0.0`、AAAA 応答に `::` を返す (Question の qtype が A/AAAA でない場合は NODATA)。per-rule のオーバーライドは v0 では持たない (ADR を経て将来追加可)。
+
+**サポートする入力リスト形式 (v0)**:
+- **hosts 形式**: `0.0.0.0 example.com` 形式の各行から右側のホスト名を取り出す。`#` 以降はコメント
+- **plain 形式**: 1 行 1 ドメイン。`#` 以降はコメント
+- **AdBlock 形式 (サブセット)**: `||example.com^` をドメイン block ルール、`@@||example.com^` を allow ルール (除外) として認識する。それ以外の要素 (CSS セレクタ、element hiding、`$third-party` などのオプション、正規表現ルール) は無視してデバッグログに 1 行出す
+
+### 4.4 DNSSEC Validator
+
+```ruby
+module Resolver::Pure::DNSSEC
+  def self.validate(rrset, rrsig, dnskey, trust_anchor)
+    # => [:secure, ...] | [:bogus, reason] | [:insecure] | [:indeterminate]
+  end
+
+  def self.validate_nsec(...)
+  def self.validate_nsec3(...)
+end
+```
+
+`openssl` バインディングを内部で使う。これは「I/O ではない CPU bound」なので純粋層に置いてよい (時刻チェックなど一部は引数として渡す)。
+
+**サポートする DNSKEY algorithm (v0)**: RFC 8624 の MUST / RECOMMENDED に限定する。
+
+| algo number | algorithm | 扱い |
+|-------------|-----------|------|
+| 8 | RSA/SHA-256 | secure として検証 |
+| 10 | RSA/SHA-512 | secure として検証 |
+| 13 | ECDSA P-256/SHA-256 | secure として検証 |
+| 14 | ECDSA P-384/SHA-384 | secure として検証 |
+| 15 | Ed25519 | secure として検証 |
+| 16 | Ed448 | secure として検証 |
+| 上記以外 (例: 5, 7 = RSA/SHA-1) | — | **insecure 扱い** (検証せずに treat as unsigned)。「algorithm downgrade を許す」リスクは設計判断としてここで受け入れる |
+
+**サポートする DS digest type (v0)**: 2 (SHA-256)、4 (SHA-384) のみ。それ以外の digest しか提供しないゾーンは insecure 扱い。
+
+**Trust anchor のソース**: 設定 `dnssec.trust_anchor` で指定したファイルから DNSKEY または DS 形式で読み込む。**IANA root trust anchor の同梱はしない**。初期インストール手順 (`unbound-anchor` 等で取得して配置する) はオペレーションドキュメントに記載する。RFC 5011 自動更新の挙動は Phase 4 で実装、更新失敗時の挙動は「直近成功時の anchor を継続使用 + 警告ログ」。
+
+### 4.5 Cache データ構造
+
+```ruby
+module Resolver::Pure::Cache
+  Key   = Data.define(:name_lc, :qtype, :qclass)   # name_lc は ASCII 小文字化済み
+  Entry = Data.define(:owner, :type, :rdata, :ttl, :inserted_at, :dnssec_state, :rrsig)
+
+  # LRU 操作は pure function として書く (locking は Engine の責任)
+  class LRU
+    def initialize(capacity) ... end
+    def get(key) ... end
+    def put(key, entry) ... end
+    def evict_expired(now) ... end
+  end
+end
+```
+
+`Key` は frozen / hash 可能で `Ractor.make_shareable` 通過済み。名前は **case-insensitive 正規化** (RFC 4343) を `Pure::Wire` 側で済ませてから `Key` を組む。RFC 6840 の DO bit による cache 分割は DO ありなしで別エントリとし、`Key` には DO を含めず Entry 側で `dnssec_state` を持って区別する。
+
+LRU 自体は単一スレッド前提の素朴な実装。並行アクセス制御は Engine 側で行う。
+
+**Negative cache (NXDOMAIN / NODATA)**: positive と同一 LRU に同居させ、`Entry` 側で「negative であること」と参照 SOA を保持する (`Entry.negative_soa` フィールドを追加)。TTL は RFC 2308 に従い、応答 SOA の MINIMUM と SOA TTL の小さい方で頭打ち。最大値は §9.5 の Limits v0 (`negative_max_ttl`)。
+
+**DNSSEC 検証済みエントリの cache 方針**: `Pure::DNSSEC.validate` が **`secure` を返したものだけ cache に書く**。`bogus` / `indeterminate` は **キャッシュしない** (毎回再評価)、`insecure` は DNSSEC 不在ゾーンとして positive と同様に cache に書くが `dnssec_state = :insecure` を立てる。これにより、cache hit を返すときは「secure か、明示的に insecure か」のいずれかであることが保証される。
+
+**Worker-local cache (RactorEngine 2 層構造) の整合性**: 中央 Cache Ractor が新エントリを `put` するたびに、**全 Iterator Ractor に flush 通知 (該当 key の特定ではなくローカル LRU 全消し) をブロードキャスト** する。簡易だが正しい。invalidation のメッセージ量が問題になったら per-key broadcast に切り替えるかを Phase 1 計測で判断する。
+
+---
+
+## 5. Engine 共通インターフェース
+
+### 5.1 Base クラス
+
+```ruby
+class Resolver::Engines::Base
+  def initialize(config) = ...
+  def start = raise NotImplementedError
+  def stop = raise NotImplementedError
+  def stats = raise NotImplementedError   # Hash, 即時スナップショット
+  def reload_policy = raise NotImplementedError
+  def flush_cache = raise NotImplementedError
+end
+```
+
+CLI と Control Plane Ractor/fiber はこの最小インターフェースのみに依存する。Web UI (別リポジトリ) はこのクラスを直接は触らず、Control Plane の IPC 越しに `reload_policy` / `flush_cache` / `stats` などを呼ぶ。
+
+**呼び出しの同期性**: `start` / `stop` は完了まで同期 (ライフサイクル境界として直交させる)。`reload_policy` / `flush_cache` / `set_config` は **すべて fire-and-forget** で、受付の検証だけ同期に行い、適用そのものは非同期で進める。Control Plane IPC の戻り値は受付の成否のみで、適用完了は次回以降の `stats` (もしくは telemetry イベント) で確認する。これにより Ractor 間メッセージングと素直に整合する。
+
+**stats の返却スキーマ**: 即時スナップショットを Hash で返す事実だけ確定。具体的なキー集合・ネスト構造は Phase 2 spec と `control/openapi.yaml` で確定する。
+
+**Engine 切替時の同一性保証**: 両 Engine に対する **conformance テストケースの Pass/Fail が一致すること** をもって等価とみなす。telemetry に書き出される `decision` / `cache` / `dnssec_state` 値の同一性や、内部ログ・メトリクスの粒度は保証範囲外。「wire 上の応答とユーザ可視な rcode/AD bit が同じ」が等価性の定義。
+
+### 5.2 Engine が提供すべきオペレーション
+
+純粋層が要求する effect を Engine がどう実現するかの責務分担:
+
+| Effect | FiberEngine | RactorEngine |
+|--------|-------------|--------------|
+| UDP/TCP send/recv | `Async::IO::Socket` (fiber-scheduler) | 各 Iterator Ractor の自前 socket |
+| Cache get/put | 直接 Hash アクセス | Cache Ractor へメッセージ送信 |
+| Policy match | 直接関数呼び出し | Policy Gate Ractor へメッセージ送信 (or shareable snapshot を全 worker に配布して直接マッチ) |
+| DNSSEC validate | 同期関数呼び出し | Validator Pool Ractor へ依頼 |
+| Random bytes | `SecureRandom.bytes` 直接呼び出し | 同じ (Ractor 内で `SecureRandom` 利用可) |
+| Clock | `Process.clock_gettime` 直接 | 同じ |
+| Telemetry emit | バッファに追加、別 fiber で flush | Telemetry Ractor へ非同期送信 |
+
+### 5.3 同一クエリの coalescing
+
+両 Engine とも、**同一 `Cache::Key` の解決が in-flight である間に来た新クエリは、新規に iterative resolution を始めず、既存の解決完了を待つ** 設計とする (cache stampede 対策、Unbound/Knot 相当)。Pure 層は in-flight を関知せず、Engine 側で「Key → 待機キュー」の table を持つ:
+
+- 新クエリ到着 → cache miss → in-flight table を引く
+  - **既存エントリあり**: 待機キューに自分の応答チャネル (correlation_id / fiber) を積み、ブロック
+  - **なし**: in-flight table に空キューを作って iterative を起動
+- iterative 完了 → cache に put → 待機キューを drain して全クライアントに同一応答を返す → in-flight table から削除
+
+FiberEngine では `Async::Condition` で待機キューを実装、RactorEngine では Cache Ractor が in-flight table も持って `[:resolve_or_wait, key, correlation_id]` メッセージで一元管理。挙動の一致 (conformance) は「同一 key への同時 N 本のクエリで upstream への iterative は **1 本だけ** 発生する」というテストで両 Engine に課す。
+
+---
+
+## 6. FiberEngine の設計
+
+### 6.1 全体構造
+
+単一プロセス、単一スレッド、`Fiber.scheduler` ベースで多数の fiber を動かす。
+
+```
+Process (1 thread, fiber scheduler)
+├─ Listener fibers (UDP × 1, TCP × 1)
+├─ Resolver fibers (per query, on demand)
+├─ Cache (single Hash + LRU, lock-free because single-threaded)
+├─ Policy snapshot (single frozen reference)
+├─ Telemetry buffer fiber (batch write to SQLite)
+└─ Control Plane fiber (Unix domain socket, JSON-RPC)
+```
+
+Web UI は別リポジトリ・別プロセスなので、この図には現れない。Control Plane fiber が `carbuncle-web` の backend からの接続を受ける唯一の窓口。
+
+### 6.2 並行性プリミティブ
+
+- ベースライブラリ: `async` gem (`Fiber.scheduler` 実装)
+- I/O: `Async::IO::Socket`
+- 待ち合わせ: `Async::Condition`, `Async::Queue`
+
+### 6.3 1 クエリのフロー
+
+```ruby
+class FiberEngine::Listener
+  def run
+    Async do |task|
+      loop do
+        packet, from = @socket.recvfrom(4096)
+        task.async { handle_query(packet, from) }
+      end
+    end
+  end
+
+  def handle_query(packet, from)
+    query = Pure::Wire.decode(packet)
+    decision = Pure::Policy.match(@policy_snapshot, query.qname)
+    return send_blocked(query, decision, from) if decision != :allow
+
+    entry = @cache.get(query.cache_key)
+    response = entry ? build_response(query, entry) : iterate(query)
+
+    @socket.send(Pure::Wire.encode(response), 0, from)
+    @telemetry.emit(...)
+  end
+
+  def iterate(query)
+    state = Pure::Iterative.initial(query, limits: @config.limits)
+    loop do
+      case Pure::Iterative.next_action(state)
+      in [:query_ns, addr, packet]
+        response = @upstream_pool.send_recv(addr, packet)  # async fiber
+        state = Pure::Iterative.apply_response(state, response, addr)
+      # ... 他の effect
+      in [:done, response]
+        @cache.put(...)
+        return response
+      end
+    end
+  end
+end
+```
+
+### 6.4 メリット
+
+- Lock 不要、共有データ構造が単純な Hash で済む
+- デバッグ時のスタックトレースが追いやすい (Ractor のメッセージ往復より)
+- 実装が単純で開発速度が出る (Phase 3 で短期間に仕上げられる)
+- RactorEngine の挙動を検証する 2 つ目の独立実装になる (同期リファレンスドライバと合わせて conformance を 3 重化できる)
+- 「コンポーネント = Ractor」の分離が不要、コンポーネントは単なるオブジェクト
+
+### 6.5 デメリット / 制約
+
+- 単一コアしか使えない (DNSSEC 検証が増えると CPU 飽和の可能性)
+- 真の並列性が必要な場合に頭打ち
+- 1 つの fiber がブロックすると全体が止まる (CPU heavy な処理は要注意)
+
+### 6.6 対策
+
+DNSSEC 検証が CPU bottle になる場合の段階的対策:
+
+1. 検証結果のキャッシュ (aggressive)
+2. RFC 8198 aggressive NSEC で問い合わせ自体を減らす
+3. それでも足りないなら本番は RactorEngine に切り替え
+
+---
+
+## 7. RactorEngine の設計
+
+### 7.1 コンポーネント図
+
+```
+┌──────────────┐   ┌──────────────┐
+│ UDP Listener │   │ TCP Listener │   (SO_REUSEPORT で N 個)
+│   Ractor×N   │   │   Ractor×N   │
+└──────┬───────┘   └──────┬───────┘
+       └──────┬───────────┘
+              ▼
+      ┌───────────────┐
+      │  Policy Gate  │  Ractor (denylist 判定)
+      └───────┬───────┘
+              ▼
+      ┌───────────────┐
+      │  Cache Lookup │  Ractor (中央キャッシュ管理)
+      └───────┬───────┘
+              ▼ (miss 時)
+      ┌───────────────┐
+      │ Iterator Pool │  Ractor×M (再帰解決)
+      └───────┬───────┘
+              ▼ (DNSSEC 検証時)
+      ┌───────────────┐
+      │ Validator Pool│  Ractor×K (CPU bound)
+      └───────────────┘
+
+┌─────────────────┐    ┌────────────────────┐
+│ Telemetry Ractor│    │ Control Plane Ractor│  (Unix socket, JSON-RPC)
+└────────┬────────┘    └────────────────────┘
+         ▼                       ▲
+      SQLite (WAL モード)         │
+         ▲                       │
+         └───────────────────────┘
+   ┌─────────────────────────────────────┐
+   │  別リポジトリ・別プロセス:           │
+   │  carbuncle-web backend              │
+   │   - SQLite を読んで集計              │
+   │   - Control Plane Ractor を IPC で叩く│
+   └─────────────────────────────────────┘
+```
+
+Web UI は別リポジトリ・別プロセス。RactorEngine が公開するのは Control Plane Ractor (IPC) と telemetry SQLite だけ。
+
+### 7.2 Listener Ractor
+
+- `SO_REUSEPORT` で CPU コア数ぶん起動 (Linux)
+- 受信 → 純粋層で decode → `Query` 構造体生成 → Policy Gate に送信
+- 応答受信用の correlation ID を管理し、戻り値を待つ
+- レスポンスを encode して送信
+
+```ruby
+Query = Data.define(
+  :txid, :qname, :qtype, :qclass, :flags,
+  :edns_opts, :client_addr, :transport, :recv_at,
+  :listener_id, :correlation_id
+)
+```
+
+### 7.3 Policy Gate Ractor
+
+Denylist の owner。`Pure::Policy::Snapshot` を保持して `match` を呼ぶだけのシンプルな Ractor。リロードは新 snapshot を別 Ractor で作って参照差し替え。
+
+**代替案**: snapshot は frozen なので全 Listener/Iterator に shareable として配り、各自で直接 match させる方が速い。Gate Ractor を介す意味は「単一の更新ポイントを持つ」ことだけ。**両方の実装を試す**。
+
+### 7.4 Cache Ractor + Worker Local
+
+#### 2 層構造
+
+- 各 Iterator Ractor が小さな LRU をローカル保持 (ホットエントリ用)
+- 中央 Cache Ractor がフル LRU を保持
+- ローカル miss → 中央へ問い合わせ
+- 中央の更新時はブロードキャストで invalidation を流す (簡易実装は全 worker flush)
+
+#### キャッシュエントリ
+
+純粋層の `Pure::Cache::Entry` をそのまま使う。`Data.define` で immutable、shareable。
+
+#### Negative cache
+
+SOA の MINIMUM (RFC 2308) を上限に別領域で保持。
+
+### 7.5 Iterator Ractor Pool
+
+- Pool サイズは CPU コア数の 2-4 倍
+- 各 Iterator が upstream 用 socket を所有
+- 状態機械は `Pure::Iterative` を使う
+- effect の実行 (NS への問い合わせ) のみ Ractor 内で行う
+- Validator が必要な場合は Validator Pool に依頼
+
+```ruby
+# Ractor 内
+state = Pure::Iterative.initial(query, limits: LIMITS_V0)
+loop do
+  case Pure::Iterative.next_action(state)
+  in [:query_ns, addr, packet]
+    response = send_recv_with_timeout(addr, packet)
+    state = Pure::Iterative.apply_response(state, response, addr)
+  in [:need_dnssec, payload]
+    Ractor.send(@validator_pool, [payload, Ractor.current])
+    result = Ractor.receive
+    state = Pure::Iterative.apply_dnssec_result(state, result)
+  in [:done, response]
+    Ractor.send(@cache_ractor, [:put, ...])
+    return response
+  end
+end
+```
+
+### 7.6 Validator Ractor Pool
+
+- CPU bound、コア数ぶん起動
+- `Pure::DNSSEC.validate` を呼ぶだけ
+- 結果を返却
+
+`OpenSSL::PKey` の Ractor 互換性は **Phase 4 着手前にスパイクで検証する**。動かなければ FFI で薄く包む手段あり。
+
+### 7.7 Telemetry Ractor
+
+- 全 Ractor からイベントを非同期受信
+- SQLite (WAL モード) にバッチ書き込み
+
+```sql
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA cache_size = -64000;
+PRAGMA mmap_size = 268435456;
+```
+
+- 100 件または 1 秒のいずれか早い方でバッチコミット
+- 日次パーティション (`queries_YYYYMMDD`)、retention 超過分は DROP
+
+### 7.8 Control Plane Ractor
+
+- Unix domain socket を listen し、`carbuncle-web` の backend からの JSON-RPC を受ける
+- `reload_policy` / `flush_cache` / `stats` / `get_config` / `set_config` / `engine_info` を処理
+- `reload_policy` は Policy Gate に新 snapshot を作らせ、`flush_cache` は Cache Ractor に flush を送る、といった形で他 Ractor へメッセージを中継する
+- リッチな問い合わせ (時系列、ログ検索) はここに載せない。Web UI backend が telemetry SQLite を直接読む
+- 契約は `control/openapi.yaml`。実装との一致は `test/control/` で検証
+
+### 7.9 Supervisor
+
+- 全 Ractor を監視
+- 死んだら再生成
+- メッセージプロトコル: `{:component_died, name, reason}`
+
+### 7.10 Ractor 間メッセージプロトコル
+
+```ruby
+PolicyRequest   = Data.define(:query, :listener_id, :correlation_id)
+ResolveRequest  = Data.define(:query, :listener_id, :correlation_id)
+IterateRequest  = Data.define(:query, :listener_id, :correlation_id, :cached_delegation)
+ValidateRequest = Data.define(:rrset, :rrsig, :dnskey_chain, :requester_id)
+TelemetryEvent  = Data.define(:event)
+ResolveReply    = Data.define(:listener_id, :correlation_id, :response_bytes)
+```
+
+Ractor 参照は直接渡せないので、`listener_id` + `correlation_id` の組で応答先を表す。各 Listener Ractor は応答待ち table を持ち、correlation ID で照合。
+
+---
+
+## 8. 周辺コンポーネント: 設定 / Telemetry / Control Plane / Web UI
+
+設定と Telemetry は resolver リポジトリ内の Engine 非依存コンポーネント。Web UI は **別リポジトリ** に切り出し、両者は Control Plane (IPC) と Telemetry DB スキーマという 2 つの契約だけで結合する。
+
+### 8.1 設定 (resolver リポジトリ)
+
+YAML で起動時にロード。本書では **トップレベルセクションとその責務** までを契約として規定し、各セクション配下のキー定義・型・デフォルト値は Phase 1/2 の実装 spec で確定する。
+
+| セクション | 責務 |
+|------------|------|
+| `engine` | 起動する Engine 種別 (`ractor` / `fiber`) |
+| `listen` | バインドする UDP/TCP のアドレスとポート、Listener 並列度 |
+| `upstream` | iterative / forwarding モード、forwarder 一覧 |
+| `cache` | サイズ・TTL の上限、worker-local キャッシュ設定 (Ractor 専用) |
+| `dnssec` | enabled、trust anchor のパス |
+| `policy` | blocklist 取得元、allowlist ファイル、`block_mode` (NXDOMAIN/null/REFUSED) |
+| `control` | Control Plane IPC socket のパス、認証 token |
+| `telemetry` | telemetry DB パス、retention 日数 |
+| `limits` | §9.5 Limits v0 を上書きしたい場合の値。省略時は v0 |
+| `logging` | ログ出力先、レベル、形式 (§9.x ログ設計) |
+
+**hot-reload 範囲**: `policy` / `logging` / `telemetry.retention_days` のみ Control Plane 経由で hot reload 可。それ以外 (`engine` / `listen` / `cache` サイズ / `dnssec.enabled` / `upstream` の構造変更 / Ractor pool 数) は restart-only とし、`set_config` は受付時に弾く。
+
+**検証**: 起動時に YAML を JSON Schema (相当の Ruby スキーマ) で検証し、不正値ならエラー詳細を stderr に出して非ゼロ exit。Control Plane の `set_config` は **同一スキーマを再利用** して検証し、IPC 側で不正値を受け取って resolver がクラッシュする事故を構造的に防ぐ。スキーマは `control/openapi.yaml` (もしくは関連 schema ファイル) に集約。
+
+参考のための YAML サンプル:
+
+```yaml
+engine: ractor              # or "fiber"
+
+listen:
+  udp: ["0.0.0.0:53", "[::]:53"]
+  tcp: ["0.0.0.0:53", "[::]:53"]
+  # ractor 専用
+  workers_per_listener: 4
+
+upstream:
+  mode: iterative           # or "forwarding"
+  forwarders: []
+
+cache:
+  max_entries: 100000
+  # ractor 専用
+  worker_local_size: 1000
+  negative_max_ttl: 3600
+
+dnssec:
+  enabled: true
+  trust_anchor: /etc/unbound/root.key
+
+policy:
+  blocklists:
+    - https://someonewhocares.org/hosts/zero/hosts
+    - https://adaway.org/hosts.txt
+  allowlist_file: /etc/resolver/allow.txt
+  block_mode: nxdomain
+  refresh_interval: 86400        # 秒。HTTP 取得の周期
+  cache_dir: /var/lib/resolver/blocklists
+
+control:
+  # Web UI リポジトリの backend が接続する IPC ソケット
+  ipc_socket: /run/resolver/control.sock
+  token_file: /run/resolver/control.token
+
+telemetry:
+  db_path: /var/lib/resolver/stats.db
+  retention_days: 30
+```
+
+Engine 固有設定は対応する Engine のみが参照し、もう一方は無視。`web_ui` セクションは resolver リポジトリの設定からは消える (Web UI リポジトリが自前の設定を持つ)。
+
+### 8.2 Telemetry (resolver リポジトリ)
+
+SQLite ファイルへの書き込みは resolver 側。読み出しは Web UI リポジトリの backend が行う。**このスキーマは 2 リポジトリ間の契約**なので、`control/schema/` でバージョン管理し、破壊的変更はマイグレーション付きで行う。スキーマのバージョン番号は **§8.5 の `contract_version` と 1 対 1 で連動** させ、DB schema と IPC スキーマを一体の契約として扱う (Web UI は数値を 1 つ見るだけで互換判定できる)。
+
+```sql
+-- contract_version: 1
+CREATE TABLE queries_YYYYMMDD (
+  ts INTEGER NOT NULL,        -- epoch ms
+  client TEXT NOT NULL,
+  qname TEXT NOT NULL,
+  qtype INTEGER NOT NULL,
+  decision TEXT NOT NULL,     -- enum (下表)
+  upstream TEXT,
+  cache TEXT NOT NULL,        -- enum (下表)
+  latency_ms REAL NOT NULL,
+  dnssec_state TEXT,          -- enum (下表)
+  rcode INTEGER NOT NULL
+);
+
+CREATE TABLE stats_hourly (
+  hour INTEGER PRIMARY KEY,
+  total INTEGER, blocked INTEGER, cached INTEGER,
+  avg_latency_ms REAL, p99_latency_ms REAL
+);
+
+CREATE TABLE meta (
+  key TEXT PRIMARY KEY,
+  value TEXT
+);
+-- meta に contract_version を入れ、Web UI 側が起動時に互換性チェック
+```
+
+**列挙値 (contract v1)**: Web UI 含む外部はこの列挙だけを覆えばよい。追加時は contract_version を上げる。
+
+| 列 | 値 | 意味 |
+|----|-----|------|
+| `decision` | `allow` | 通常解決 |
+| `decision` | `block_nxdomain` | denylist 一致 → NXDOMAIN |
+| `decision` | `block_null` | denylist 一致 → 0.0.0.0 / :: |
+| `decision` | `block_refused` | denylist 一致 → REFUSED |
+| `decision` | `rate_limited` | per-client レート超過で REFUSED |
+| `decision` | `refused` | 上記以外の REFUSED (許可外クライアント等) |
+| `cache` | `hit` | positive/negative cache から応答 |
+| `cache` | `miss` | iterative resolution を実施 |
+| `cache` | `stale` | TTL 切れだが暫定で返した (将来的な serve-stale 用、v1 では未使用) |
+| `cache` | `coalesced` | §5.3 の in-flight 待ち合わせから応答を共有 |
+| `dnssec_state` | `secure` | DNSSEC 検証成功 |
+| `dnssec_state` | `insecure` | 該当ゾーンに DNSSEC なし (chain of trust 上は OK) |
+| `dnssec_state` | `bogus` | 検証失敗、SERVFAIL を返した |
+| `dnssec_state` | `indeterminate` | 検証可否を判定できない (DNSSEC 無効化時を含む) |
+
+**stats_hourly の集計主体**: resolver 側の Telemetry Ractor / fiber が **1 時間ごとに `queries_*` をロールアップして書き込む**。Web UI backend は `stats_hourly` を読むだけで集計済みデータを得られる。直近 1 時間 (未確定) の値だけは on-the-fly 計算が必要になるが、それも resolver 側が provisional 行として上書きするか Web UI backend が独自集計するかは Phase 2 spec で決める。集計が重くなったら DuckDB の `sqlite_scanner` を Web UI リポジトリ側で使う案も残す。
+
+**パーティション作成・retention 削除の責務**: 日次の `queries_YYYYMMDD` 作成と retention 超過分の DROP は Phase 2 spec で実装場所を確定する (Telemetry Ractor 内のジョブか、systemd timer による外部スクリプトか)。本書はスキーマ契約だけを規定する。
+
+### 8.3 Control Plane — Web UI との公開境界
+
+resolver リポジトリが公開するのは、状態変更を伴う操作のための **狭くて安定した IPC** のみ。Unix domain socket + JSON-RPC 2.0。
+
+```
+{"jsonrpc": "2.0", "method": "reload_policy",          "id": 1}
+{"jsonrpc": "2.0", "method": "flush_cache",            "id": 2}
+{"jsonrpc": "2.0", "method": "stats",                  "id": 3}   # 即時スナップショット (telemetry DB とは別)
+{"jsonrpc": "2.0", "method": "get_config",             "id": 4}
+{"jsonrpc": "2.0", "method": "set_config", "params": {...full config...}, "id": 5}
+{"jsonrpc": "2.0", "method": "engine_info",            "id": 6}   # どの engine で動作中か / contract_version
+```
+
+- スキーマは `control/openapi.yaml` (JSON-RPC でも OpenAPI 風に記述) で定義し、これを契約の単一の正とする
+- **認証**: socket のファイルパーミッション + token の二重防御。token は resolver 起動時に `SecureRandom` で生成し、設定の `control.token_file` で指定したパスに mode 0640 で書き出す。Web UI backend は同じファイルを読んで `Authorization: Bearer <token>` 相当をフレームに乗せる。LAN 内前提、Web UI backend 以外からは叩かれない設計
+- **エラー形式**: JSON-RPC 2.0 のエラーオブジェクト `{jsonrpc, error: {code, message, data}, id}` 準拠。標準エラーコード (-32600〜-32603) に加え、アプリ固有コードは `-32001` 以下を Phase 2 で割り当てる
+- **set_config の粒度**: 引数は **設定全体 (YAML をオブジェクト化した形)** を都度送る。部分更新はサポートしない。受付時に §8.1 と同じスキーマで検証し、hot-reload 不能フィールド (`engine` / `listen` / `cache.max_entries` 等) が現行値と異なる場合は受付を拒否
+- このインターフェースは **意図的に小さく保つ**。リッチな問い合わせ (時系列、ログ検索など) は Web UI backend が telemetry DB を直接読んで実現し、IPC には載せない
+
+### 8.3.1 Blocklist の取得とライフサイクル
+
+- **取得タイミング**: resolver 起動時に 1 回、その後 `policy.refresh_interval` (デフォルト 24h) ごとに background fetch
+- **永続化**: ダウンロードした生ファイルは `policy.cache_dir` に URL のハッシュをファイル名として保存。次回起動時はまずこのキャッシュから snapshot を構築 → ネットワーク取得は別途裏で走らせる (起動時に upstream 死んでいても resolver は動く)
+- **HTTP コンディショナル取得**: `ETag` / `Last-Modified` をキャッシュ脇に保存し、`If-None-Match` / `If-Modified-Since` を付けて再取得。304 ならキャッシュ流用
+- **取得失敗時**: 直近成功時のキャッシュ ファイルをそのまま使い続ける。リトライは指数バックオフで最大 1 時間間隔。失敗は warn ログ + telemetry イベント
+- **適用**: 全リストの取得を待ち、`Pure::Policy.load` で新 `Snapshot` を作って参照差し替え (Phase 1 では all-or-nothing でアトミック更新)
+- **Control Plane `reload_policy`**: 即時に再取得 + snapshot 構築をトリガ。fire-and-forget セマンティクス (§5.1) に合わせ、受付の戻り値は ack のみ
+
+### 8.4 Web UI (別リポジトリ)
+
+`carbuncle-web` として独立したリポジトリで開発する。pi-hole の `pi-hole/web` と同じ立ち位置。
+
+**構成**:
+- **backend**: telemetry SQLite を読み出し、Control Plane IPC を呼び出して、リッチな HTTP API に変換する薄い層。Ruby である必要すらない (resolver 本体と疎結合なので Go や Node でも可) が、契約テストを共有する都合で Ruby が無難
+- **frontend**: Vite + 任意のフレームワークの SPA
+
+**backend が提供する HTTP API** (これは Web UI リポジトリの所有物):
+
+```
+GET    /api/stats/summary           telemetry DB から集計
+GET    /api/stats/timeline?range=1h telemetry DB から集計
+GET    /api/queries?limit=100       telemetry DB から読み出し
+GET    /api/blocklists              IPC: get_config
+POST   /api/blocklists              IPC: set_config → reload_policy
+DELETE /api/blocklists/:id          IPC: set_config → reload_policy
+POST   /api/blocklists/reload       IPC: reload_policy
+GET    /api/allowlist               IPC: get_config
+POST   /api/allowlist               IPC: set_config → reload_policy
+GET    /api/cache/stats             IPC: stats
+POST   /api/cache/flush             IPC: flush_cache
+GET    /api/config                  IPC: get_config
+PUT    /api/config                  IPC: set_config
+GET    /api/engine                  IPC: engine_info
+```
+
+**この分割の利点**:
+- フロントエンドが通常の SPA プロジェクトとして独立した JS toolchain・リリースサイクル・コントリビュータを持てる
+- resolver 本体のリリースと UI のリリースが疎結合 (契約バージョンが合っていればよい)
+- Rack/Sinatra/Rails や Ractor 互換性の懸念が resolver 本体に一切入らない
+- resolver 単体でもヘッドレス運用できる (UI は完全にオプショナル)
+- resolver の再起動と独立して UI が生き続ける
+
+**トレードオフ**:
+- 契約 (IPC スキーマ + DB スキーマ) を明示的にバージョン管理・テストする必要がある
+- 2 リポジトリ + 2 systemd unit で運用がやや複雑
+- ローカル開発時に 2 リポジトリを並べて動かす手間 (docker compose で吸収)
+
+### 8.5 リポジトリ間コントラクトとリリース調整
+
+**契約となる成果物** (resolver リポジトリが所有、変更には慎重を期す):
+1. `control/openapi.yaml` — Control Plane IPC のスキーマ
+2. `control/schema/` — telemetry DB スキーマ (バージョン付き)
+
+**バージョニング**:
+- 契約に `contract_version` (整数) を持たせる。`engine_info` と telemetry `meta` テーブルの両方で公開
+- **DB schema 版数と IPC 版数を分けず、`contract_version` の単一値で連動** させる。どちらか片方を破壊的に変えるときも contract_version を上げる
+- Web UI backend は起動時に resolver の `contract_version` を確認し、非互換なら警告を出して degraded mode (読めるものだけ表示) で動く
+- 破壊的変更は contract_version を上げ、resolver 側は 1 つ前のバージョンを最低 1 リリース分は併存サポート
+
+**互換性マトリクス** (pi-hole 同様、README に明記):
+
+| resolver | `carbuncle-web` | contract |
+|----------|-----------------|----------|
+| 0.3.x    | 0.3.x – 0.4.x   | v1       |
+| 0.5.x    | 0.4.x – 0.6.x   | v1, v2   |
+
+**契約テスト**:
+- resolver リポジトリの `test/control/` で `openapi.yaml` と実装の一致を検証
+- Web UI リポジトリの契約テスト側で、resolver の `openapi.yaml` (git submodule か published artifact として取得) に対するクライアント側の契約テスト
+- CI で両者を突き合わせる仕組みを Phase 3 までに用意
+
+**開発環境**:
+- resolver リポジトリに docker compose を置き、resolver + `carbuncle-web` を一発で立ち上げられるようにする
+- フロント開発時は Vite dev server から backend API に proxy、backend は実 resolver か mock IPC サーバに接続
+
+---
+
+## 9. 横断的な設計事項
+
+### 9.1 エラーハンドリング
+
+**FiberEngine**: 例外は fiber 内で捕捉。1 クエリの失敗は他に波及しないように `Async::Task` 単位で隔離。
+
+**RactorEngine**: Ractor 内の例外は親 Ractor に伝播する。Supervisor が pool を監視して死んだ Ractor を再生成。
+
+両 Engine 共通:
+- Iterator 失敗 → SERVFAIL
+- Validator が bogus → SERVFAIL
+- タイムアウト → SERVFAIL
+- 致命的エラー → ログ + プロセス終了 (systemd で再起動)
+
+### 9.2 観測性
+
+- `/metrics` で Prometheus 形式メトリクス
+- 主要メトリクス: クエリ数 (decision 別)、レイテンシ histogram、キャッシュヒット率、upstream ごとの RTT、validator 結果別、**engine type ラベル**
+- 既存の Mackerel / Grafana Cloud と連携可能
+
+### 9.3 セキュリティ
+
+DNS resolver は「攻撃者が内容を制御できる入力 (権威サーバの応答、クライアントのクエリ) を、信頼境界を越えて処理し続ける」という性質上、攻撃対象が広い。BIND の CVE 履歴を見ると、その大半は (a) リソース枯渇 / 到達可能な assertion による DoS、(b) メモリ安全性バグ、(c) キャッシュ汚染を許すプロトコルロジックの誤り、の 3 つに集約される。本節はこの 3 カテゴリを軸に、アーキテクチャ上の対策を整理する。
+
+#### 9.3.1 脅威モデル
+
+| 攻撃者 | できること | 主な脅威 |
+|--------|-----------|---------|
+| Off-path attacker | 自分のトラフィックは見えない。応答を偽造して注入を試みる | キャッシュ汚染、Kaminsky 型スプーフィング |
+| On-path attacker | upstream 経路上で観測・改竄 | 応答改竄 (DNSSEC で完全性は守れる)、プライバシー漏洩 |
+| 悪意ある権威サーバ | resolver からの問い合わせに細工した応答を返す | KeyTrap、water torture 増幅、解凍爆弾、CNAME ループ、巨大応答、bailiwick 外データ注入 |
+| LAN 内の悪意ある / 侵害されたクライアント | resolver に大量・異常なクエリを送る | リソース枯渇、per-client DoS |
+| 管理面を狙う攻撃者 | Control Plane ソケット / Web UI を狙う | 設定改竄、情報漏洩 |
+
+「悪意ある権威サーバ」が最も厄介で、BIND の DoS 系 CVE の多くもここを起点とする。家庭内利用でも、広告ドメインやマルウェア配布ドメインの権威サーバは攻撃者の制御下にあると想定すべき。
+
+#### 9.3.2 アーキテクチャがもたらすセキュリティ特性
+
+このプロジェクトの設計は、いくつかの点で BIND 型の実装より構造的に有利になる。これは「おまけ」ではなく、セキュリティ上の主要な設計根拠として位置づける。
+
+- **Ractor によるメモリ隔離**: コンポーネント間でメモリを共有しないため、ある Iterator Ractor がクラッシュ・破壊されても Cache Ractor や他の Iterator のメモリは無傷。BIND の典型的な DoS パターンである「細工パケットで `named` が assertion に到達してプロセスごと死ぬ」は、本設計では「1 つの Iterator Ractor が死に、Supervisor が再生成する」に縮小される。到達可能な assertion が **全体停止ではなく局所的な再起動** に留まる。
+- **frozen / shareable 規律**: コンポーネント間で受け渡すデータは `Data.define` の immutable な値のみ。あるコンポーネントが別コンポーネントの保持データを書き換えて状態を壊す、という攻撃経路が型レベルで塞がれている。
+- **純粋層が fuzzing 対象として理想的**: 「細工された入力 → 不正な状態遷移」という BIND バグの主要クラスは、まさに `Pure::Iterative` / `Pure::Wire` / `Pure::DNSSEC` が扱う領域。これらは I/O も ambient authority も持たない純粋関数・状態機械なので、ネットワークなしで網羅的に fuzzing できる。Phase 0 の同期リファレンスドライバはそのまま fuzzing harness になる (11.5 参照)。
+- **resolver ロジックが engine 非依存**: bailiwick check、CNAME ループ検出、再帰深度制限といったセキュリティ上重要な判定は純粋層に一元化されるため、両 Engine で必ず同一に効く。Engine ごとに別実装すると「片方だけ制限が漏れる」事故が起きうるが、それを構造的に防ぐ。
+
+#### 9.3.3 キャッシュ汚染・スプーフィング対策
+
+7.5 で挙げた対策をセキュリティ要件として再掲・整理する。すべて純粋層または Iterator が担う。
+
+- **TxID randomization** (`SecureRandom`)、**source port randomization** (Iterator ごとに ephemeral port を都度 randomize)
+- **0x20 case randomization**: query 名のケースをランダム化し、off-path 攻撃者の推測難度を上げる
+- **DNS Cookies** (RFC 7873): off-path スプーフィングへの追加防御。Phase 4
+- **bailiwick check**: 応答に含まれる RR が、問い合わせたゾーンの権限範囲内かを純粋層で厳格に検証。範囲外データはキャッシュに入れない。これはキャッシュ汚染の主要防御線
+- **DNSSEC validation**: 検証可能なゾーンについては署名検証が最終防御 (9.3.6)
+- **QNAME minimization** (RFC 9156): 中間の権威サーバに完全な QNAME を見せないことで、漏洩と攻撃面の両方を減らす
+- **negative cache poisoning 対策**: NXDOMAIN/NODATA 応答も SOA の bailiwick を検証してからキャッシュ
+
+#### 9.3.4 リソース枯渇 / DoS 対策
+
+BIND CVE の最大カテゴリ。**すべての「上限」を純粋層で強制する** (ADR-006)。Engine 側ではなく純粋層に置くことで、両 Engine が同一の制限を必ず継承する。`Pure::Iterative` は上限超過時に `[:fail, :servfail]` を返す。
+
+- **再帰深度の上限**: 委任チェーンを辿る深さに hard limit
+- **CNAME / DNAME チェーン長の上限**: ループ検出に加え、長さ自体にも上限
+- **sidequery 予算**: 1 つのクエリ解決のために発生する補助問い合わせ (NS アドレス解決など) の総数に上限。**water torture / random subdomain 攻撃** (`<random>.victim.com` を大量に投げて再帰を強制する) への主防御
+- **応答サイズ・RR 数の上限**: 解凍爆弾や巨大応答への対策
+- **per-client レートリミット**: クライアント IP 単位の token bucket (`qps` + `burst`)。bucket は固定間隔でリフィル、超過したクエリは即座に REFUSED で応答。デフォルトは §9.5 の Limits v0。IoT 機器などからの flood を抑制
+- **fetch limit**: 同一ネームサーバ / 同一ゾーンに対する同時 in-flight クエリ数の上限
+- **タイムアウトの 2 階層**: (a) **per-upstream timeout** — 個々の NS への問い合わせに上限、超過したら別 NS にフォールバック (b) **total resolve timeout** — クライアントへの最終応答までの上限、超過は SERVFAIL。検証単独のタイムアウトは設けず、検証コスト上限 (9.3.6) と total timeout の組み合わせで暴走を打ち切る。値は §9.5 の Limits v0
+- **DNSSEC 検証コストの上限** (KeyTrap, CVE-2023-50387 対策): 9.3.6 に詳述
+- **キャッシュのメモリ会計**: エントリ数上限 (設定済み) に加え、negative cache・NSAS など補助構造にも上限。「ghost domain」対策として失効 NS の扱いも明確化
+
+Ractor 構成では、暴走した Iterator / Validator Ractor を Supervisor が kill できることが、上限超過に対する最後のセーフティネットになる。
+
+#### 9.3.5 メモリ安全性と依存コードの攻撃面
+
+- **Ruby であること自体が大きな防御**: BIND CVE の一角を占めるバッファオーバーフロー・use-after-free の類は、純粋な Ruby コードでは原理的に発生しにくい。hickory-dns が Rust で主張するのと同じ利点を、Ruby でも (GC 言語として) 享受する。
+- **wire パースを `Resolv::DNS::Message` に委譲する効果**: 最も攻撃者入力に晒される wire codec を、枯れた標準添付ライブラリに委ねることで、自前パーサのバグ表面積を減らせる (ADR-005)。**ただし** `resolv` の CVE は本プロジェクトの CVE になる。Ruby 本体のセキュリティアドバイザリを継続追跡し、速やかに更新する運用が前提 (9.3.8)。
+- **自前補完部分は自前の攻撃面**: `resolv` がカバーしない EDNS0/OPT・DNSSEC RR パースは自前実装であり、ここは fuzzing 必須 (11.5)。
+- **C 拡張が memory-unsafe surface を再導入する**: `openssl`、`sqlite3`、そして Phase 5 の QUIC/nghttp3 関連は C 拡張であり、Ruby の安全性の外側。特に **DoH/DoQ (Phase 5) は TLS スタック・HTTP/2/3 状態機械という、それ自体が CVE 履歴の長いコンポーネント** を攻撃面に加える。Phase 5 着手時にこの攻撃面拡大を改めて評価する。
+
+#### 9.3.6 DNSSEC 検証の健全性
+
+- **fail closed**: 検証が bogus なら必ず SERVFAIL を返し、検証失敗の応答をクライアントに渡さない。検証ロジックの誤り (bogus を secure と誤判定) は最悪のバグなので、`Pure::DNSSEC` は test vector ベースで網羅的にテストする。
+- **検証コストの上限 (KeyTrap 対策)**: CVE-2023-50387 (KeyTrap) は、多数の鍵・署名・衝突を仕込んだゾーンで検証側の CPU を枯渇させる攻撃で、2024 年時点でほぼ全 resolver が影響を受けた。対策として `Pure::DNSSEC` 内で 3 種のカウンタを持ち、いずれかが上限を超えたら bogus 扱い (= SERVFAIL) で打ち切る:
+  1. **署名検証回数**: 1 クエリの解決全体で実行する RRSIG 検証の累計
+  2. **鍵試行回数**: 1 RRset の検証で試行する DNSKEY の数
+  3. **NSEC3 反復回数**: NSEC3 ハッシュ計算の iterations 値
+  値の初期値は §9.5 の Limits v0 に集約する。
+- **Validator Pool による時間隔離**: RactorEngine では検証は Validator Ractor 上で動くため、検証が暴走しても Listener / Iterator はブロックされず、Supervisor が暴走 Validator を kill できる。CPU 枯渇攻撃の被害を 1 Ractor に閉じ込められる。
+- **trust anchor の保護**: trust anchor ファイルは resolver 専用 UID のみ読み書き可能。RFC 5011 自動更新の検証も厳格に。
+
+#### 9.3.7 管理面 (Control Plane / Web UI) の攻撃面
+
+- resolver が外部に開くのは **DNS ポートと Control Plane の Unix domain socket のみ**。HTTP ポートは持たない (Web UI リポジトリの backend が持つ)。
+- Control Plane ソケットはファイルパーミッション + token で保護し、Web UI backend 以外から叩かれない設計。`rndc` 型の管理チャネル脆弱性の表面積を、ローカルの Unix socket に限定する。
+- Control Plane の JSON-RPC は入力を厳格にバリデーションする (`set_config` の値域チェックなど)。契約は `control/openapi.yaml` で定義され、契約テストで実装との一致を保証 (8.5)。
+- Web UI が別リポジトリ・別プロセス・別 UID であることで、Web フロントエンドの脆弱性が resolver の権限に直結しない。
+
+#### 9.3.8 権限・サンドボックス・更新ポリシー
+
+- **最小権限**: 53 番 bind のため `CAP_NET_BIND_SERVICE` のみ付与し、それ以外は非 root の専用 UID (`carbuncle`) で実行。bind 完了後に capability を drop する。resolver と `carbuncle-web` backend は別 UID (`carbuncle-web`)。
+- **systemd によるサンドボックス**: `NoNewPrivileges=yes`、`ProtectSystem=strict`、`ProtectHome=yes`、`PrivateTmp=yes`、`SystemCallFilter` で syscall を絞る、書き込み可能パスを telemetry DB とソケットのディレクトリのみに限定。Phase 2 で unit ファイルと合わせて整備。
+- **unit の同梱**: systemd unit テンプレートは `deploy/systemd/carbuncle-resolver.service` として resolver リポジトリに同梱する。gem インストール時のセットアップは手動 (cp + `systemctl daemon-reload`)。後日 `carbuncle-resolver install-unit` サブコマンドの追加は ADR を経て検討。
+- **更新ポリシー (BIND の教訓)**: BIND 運用の教訓の半分は「速やかにパッチを当てる体制が要る」こと。依存 (Ruby 本体、`resolv`、`openssl`、`sqlite3`、Phase 5 以降の QUIC 関連) のセキュリティアドバイザリを追跡し、更新手順を文書化する。設計済みの hot-swap 機構 (新旧バージョンを別 port で並走、9.4) は、無停止でのセキュリティ更新適用にそのまま使える。
+- **fail open の自覚**: ルータの secondary DNS に public resolver を置く構成 (9.4) は、本 resolver が落ちたとき名前解決を継続させる「ネットワークレベルの fail open」。可用性と引き換えに「resolver を落とせば denylist を迂回できる」状態を許容しているという認識を持つ。厳格にしたい場合は secondary を置かない選択もある。
+
+#### 9.3.9 プライバシー
+
+- DNS query logging は機微情報。デフォルトで「ブロック判定された問い合わせのみ詳細記録」「allow されたものは集計のみ」とし、フル query log はオプトイン。
+- telemetry DB は resolver 専用 UID のみアクセス可。retention 期間 (デフォルト 30 日) を超えたデータは削除。
+- QNAME minimization により upstream への問い合わせ内容の露出を最小化。
+- Phase 5 の DoT/DoQ upstream は、upstream 経路上の盗聴に対するクライアント側プライバシー対策でもある。
+
+### 9.4 家庭内運用の SPOF 対策
+
+- systemd unit で `Restart=on-failure`, `RestartSec=2s` (resolver と `carbuncle-web` backend で別々の unit)
+- ルータの DHCP で配る DNS を `primary=自作, secondary=Cloudflare or Quad9` にしておく
+- 新旧バージョン or 新旧 Engine を別 port で並走させ hot swap
+- ヘルスチェック (自己問い合わせで応答を確認) して NG なら自殺 → systemd 再起動
+- Web UI は別リポジトリ・別プロセスなので、`carbuncle-web` が落ちても DNS 解決には一切影響しない。逆も同様で、resolver の再起動中も UI は degraded mode で生存する
+
+### 9.4.1 ログ設計
+
+- **ロガー**: Ruby 標準の `Logger` をベースに、JSON 1 行出力するフォーマッタを自前定義 (`Carbuncle::Resolver::Shared::JsonLogger` 等)。Ractor 内でも `Logger#add` を直接呼ばず、Telemetry Ractor / fiber に投げる形にして書き出しは単一プロセスから
+- **出力先**: stdout / stderr に出して **systemd-journald が拾う前提** (12-factor)。ファイル出力は持たない (必要なら journald → rsyslog → ファイルで運用側が処理)
+- **レベル方針**: `DEBUG` は開発時のみ、`INFO` は起動・停止・reload・blocklist 取得結果、`WARN` は再試行 / 一時的な失敗、`ERROR` は致命的でないバグ・上限超過、`FATAL` は起動不能・即時 exit 相当
+- **既定の DNS クエリログ**: §9.3.9 のプライバシー方針に従い、**ブロック判定されたクエリのみ詳細レコード** (qname / client / decision / rcode) をログに出す。`allow` されたクエリは telemetry の集計対象になるだけで、個別ログには出さない。フルクエリログは設定 `logging.query_log: full` でオプトイン
+- **PII 取り扱い**: client IP は構造化フィールドにそのまま入れる (LAN 内利用前提)。OPT サブネット (ECS) を受け取った場合は記録しない (将来 ECS をサポートしたら ADR を起こす)
+- **構造化フィールド**: 最低限 `ts` (ISO8601 UTC) / `level` / `component` (例 `iterator.ractor.3`) / `event` (例 `query.blocked`) / `payload`。`event` 名は dotted lowercase、`payload` 内のキーは snake_case で固定
+
+### 9.4.2 ファイルシステムレイアウト (Linux, FHS 準拠)
+
+| パス | 内容 | 所有者 / 権限 (推奨) |
+|------|------|---------------------|
+| `/etc/carbuncle/resolver.yaml` | 設定ファイル | `root:carbuncle`, 0640 |
+| `/etc/carbuncle/allow.txt` | allowlist | `root:carbuncle`, 0644 |
+| `/etc/carbuncle/root.key` | DNSSEC trust anchor | `carbuncle:carbuncle`, 0640 (RFC 5011 自動更新で書く) |
+| `/var/lib/carbuncle/stats.db` | telemetry SQLite (WAL ファイル含む) | `carbuncle:carbuncle`, 0640 |
+| `/var/lib/carbuncle/blocklists/` | blocklist HTTP キャッシュ | `carbuncle:carbuncle`, 0750 |
+| `/run/carbuncle/control.sock` | Control Plane IPC socket | `carbuncle:carbuncle-web`, 0660 (mode 0660 + 専用 group) |
+| `/run/carbuncle/control.token` | IPC token | `carbuncle:carbuncle-web`, 0640 |
+
+これらは `/etc/carbuncle/resolver.yaml` で上書き可能。systemd unit の `ReadWritePaths=` / `RuntimeDirectory=` はこのパス前提で書く。
+
+**サポート OS**: 公式サポートは **Linux のみ** (Ubuntu LTS / Debian stable を CI でカバー)。macOS は開発時の best-effort、`SO_REUSEPORT` の挙動差や systemd 不在は許容しない。FreeBSD などは Phase 5 以降に評価。
+
+### 9.5 リソース上限の初期値 (Limits v0)
+
+ADR-006 の方針に対応する具体値。**Unbound の既定値を出発点として流用** し、運用フィードバックで調整する。値は本書のバージョンに紐づく v0 であり、Phase 1 着手時の `Pure::Iterative.initial(query, limits:)` のデフォルトとしてコード化する。
+
+| 上限 | 値 (v0) | 強制レイヤ | 出所・備考 |
+|------|--------|-----------|------------|
+| 再帰深度 (委任チェーン) | 30 hops | `Pure::Iterative` | Unbound の内部上限を参考 |
+| CNAME / DNAME チェーン長 | 11 | `Pure::Iterative` | Unbound `max-cname-count` 既定値 |
+| Sidequery 予算 (1 クエリの送出総数) | 32 | `Pure::Iterative` | Unbound `max-sent-count` 既定値 |
+| Out-of-bailiwick target fetch | 12 | `Pure::Iterative` | Unbound `max-target-count` |
+| Target-fetch policy (深さ別) | `3 2 1 0 0` | `Pure::Iterative` | Unbound `target-fetch-policy` 既定 |
+| 応答メッセージ最大サイズ (UDP, EDNS なし) | 512 B | `Pure::Wire` | RFC 1035 |
+| 応答メッセージ最大サイズ (UDP, EDNS あり) | 4096 B | `Pure::Wire` / EDNS | Unbound `edns-buffer-size` 既定 |
+| 1 メッセージあたりの RR 総数 | 64 | `Pure::Wire` | 解凍爆弾対策 |
+| Negative cache 最大 TTL | 3600 s | `Pure::Cache` | §8.1 で既出 |
+| Positive cache 最大 TTL | 86400 s | `Pure::Cache` | Unbound `cache-max-ttl` 既定 |
+| DNSSEC 署名検証回数 / 1 クエリ | 32 | `Pure::DNSSEC` | KeyTrap (CVE-2023-50387) 対策 |
+| DNSSEC 鍵試行回数 / 1 RRset | 4 | `Pure::DNSSEC` | 同上 |
+| NSEC3 反復回数 (上限) | 150 | `Pure::DNSSEC` | RFC 9276 (>100 で insecure 推奨だが暫定 150 を bogus 境界に) |
+| Per-client レートリミット (qps) | 200 | Engine | token bucket。`burst` と組で運用 |
+| Per-client レートリミット (burst) | 400 | Engine | 上記 bucket の容量 |
+| 同一 NS への同時 in-flight | 4 | Engine | fetch limit。water torture 緩和 |
+| Per-upstream タイムアウト | 1500 ms | Engine | 個々の NS への 1 回問い合わせ。失敗時は別 NS にフォールバック |
+| Total resolve タイムアウト | 5000 ms | Engine | クライアントへの応答最終期限。超過は SERVFAIL |
+
+`Pure::Iterative` / `Pure::Wire` / `Pure::DNSSEC` の上限は **両 Engine で必ず同一に効く**。Engine 層の上限 (rate / fetch / timeout) は Engine の状態が必要なので Engine 側に置くが、設定値は両 Engine 共通の `limits` config から渡す。
+
+これらの値は **Phase 1 で計測しながら調整可能** とし、変更時は本書の `LIMITS_V0` を `v1` に上げて履歴を残す。仕様変更扱い (contract_version とは別)。
+
+---
+
+## 10. 段階的実装プラン
+
+### Phase 0: 基盤・純粋層・スパイク (3-4 週間)
+
+- `Pure::Wire` (`Resolv::DNS::Message` をラップ、bytes ⇄ frozen `Message` struct のマッピング、golden test)
+- `Pure::Iterative::StateMachine` (状態機械、効果記述子)。**再帰深度・CNAME チェーン長・sidequery 予算の上限を最初から `State` に組み込む** (ADR-006)
+- `Pure::Policy::Matcher` (denylist 判定、pi-hole 互換リストパーサ)
+- `Pure::Cache::LRU`
+- **同期リファレンスドライバ**: 純粋層を素の単一スレッドループで駆動する最小実装 (Engine なし、Ractor なし、async なし)。`Pure::Iterative` をそのまま回して dig が通るところまで。これが以降の全 Phase で resolver ロジックのデバッグ環境兼 conformance の基準実装兼 fuzzing harness になる
+- **fuzzing harness の骨組み**: 同期リファレンスドライバ経由で `Pure::Wire` / `Pure::Iterative` に細工入力を流す仕組みを用意 (11.5)
+- **Ractor 互換性スパイク** (RactorEngine 着手前に必須): `Resolv::DNS::Message`、`OpenSSL::PKey` 系、`sqlite3` gem、`BasicSocket`、`Ractor.make_shareable` の制約を Ractor 内で検証。`Resolv::DNS::Message` が Ractor 内で動かない場合は `Pure::Wire` の内部を自前 codec に差し替える判断をここで下す。ダメな場合のフォールバック (FFI 包み、専用 thread 隔離) の目処を立てる
+- 依存のセキュリティアドバイザリ追跡体制を決める (Ruby 本体・`resolv`・`openssl`・`sqlite3`)
+
+**完了基準**: 純粋層のテストが揃い、同期リファレンスドライバで `dig @localhost example.com` が iterative resolution で通る。各種上限が効くことが fuzzing で確認できる。Ractor 互換性スパイクの結果が出揃い、特に `Pure::Wire` の内部実装方針 (`resolv` 流用 or 自前) が確定している。
+
+### Phase 1: RactorEngine (4-5 週間)
+
+最初の Engine。参照実装がない状態で Ractor の罠を踏み抜くフェーズなので、見積もりは厚めに取る。
+
+- RactorEngine の Listener / Iterator / Cache / Policy Gate / Supervisor
+- メッセージプロトコル確定 (correlation ID 方式の最終形)
+- Ractor の罠を一通り潰す (gem 互換性、socket 取り扱い、shareable 制約)
+- スプーフィング対策 (TxID/source port randomization、0x20、bailiwick check) を Iterator に組み込む
+- per-client レートリミット・fetch limit を Engine 側に実装 (クエリ横断の上限、ADR-006)
+- Supervisor による暴走 Ractor の kill (リソース枯渇への最後のセーフティネット)
+- 同期リファレンスドライバと同じ conformance test を通し、差分比較で resolver ロジックのリグレッションを切り分ける
+
+**完了基準**: RactorEngine が家のテスト機で動き、dig で iterative resolution が成功する。同期リファレンスドライバと挙動が一致する。
+
+### Phase 2: Telemetry + Control Plane (1-2 週間)
+
+- SQLite への telemetry 書き込み (resolver 側)
+- Control Plane IPC サーバ (Unix domain socket + JSON-RPC)。入力バリデーションを厳格に
+- `control/openapi.yaml` と `control/schema/` の初版を確定
+- `carbuncle-web` リポジトリを作成し、backend + 最小ダッシュボードを実装
+- docker compose で resolver + Web UI を並べて起動できるようにする
+- systemd unit のサンドボックス設定 (`NoNewPrivileges`、`ProtectSystem=strict` 等)、専用 UID、capability drop を整備 (9.3.8)
+
+**完了基準**: RactorEngine + `carbuncle-web` で家のネットワークに繋いで日常運用開始できる ← **最初の実用マイルストーン**
+
+### Phase 3: FiberEngine (2-3 週間)
+
+既に RactorEngine と同期ドライバで証明済みの純粋層に対する 2 つ目の Engine。実装が単純なので短期間で済む。
+
+- FiberEngine + Iterator (`Pure::Iterative` を使用)
+- `async` gem ベース、単一プロセス、Hash ベースキャッシュ
+- denylist 判定統合、Control Plane fiber
+- 同一 conformance test を両 Engine + 同期ドライバで通す
+- 性能比較を実施
+
+**完了基準**: 同一の機能セットで両 Engine が動作、QPS / レイテンシ / CPU 使用率を比較したレポートが書ける
+
+### Phase 4: DNSSEC (3-4 週間)
+
+- `Pure::DNSSEC::Validator` の実装 (両 Engine + 同期ドライバで共有)
+- **検証コストの hard limit (KeyTrap / CVE-2023-50387 対策)** を `Pure::DNSSEC` に組み込む (9.3.6)
+- `Pure::Wire` の DNSSEC RR パース補完 (DNSKEY/RRSIG/NSEC/NSEC3/DS)
+- RactorEngine の Validator Pool (検証の時間隔離、暴走時は Supervisor が kill)
+- FiberEngine では同期呼び出し
+- Trust anchor の RFC 5011 自動更新
+- NSEC/NSEC3、aggressive NSEC (RFC 8198)
+- Extended DNS Errors (RFC 8914)
+- KeyTrap 型細工ゾーンの fuzzing / 回帰テスト (11.5)
+
+**完了基準**: `dnssec-failed.org` で SERVFAIL、`internetsociety.org` で AD bit が立つ。両 Engine で同一結果。KeyTrap 型入力で検証コスト上限が効く。
+
+### Phase 5: モダン拡張 (任意、随時)
+
+- DoT (RFC 7858) upstream
+- DoH (RFC 8484) upstream
+- DoQ (RFC 9250) upstream ← QUIC/HTTP3 ネタと地続き
+- ローカルゾーン
+- **per-client policy / 複数 trust profile** — §4.3 で示した future-proofing の延長として、client IP / サブネット / DHCP リース名で別 `Policy::Snapshot` を選べる仕組みを追加。実装着手時は ADR を起こす
+- DNS Cookies、Padding (RFC 8467)
+
+**セキュリティ上の注意**: DoT/DoH/DoQ は TLS スタック・HTTP/2/3 状態機械・QUIC スタックという、それ自体が CVE 履歴の長い (かつ多くが C 拡張の) コンポーネントを攻撃面に加える。Phase 5 着手時に 9.3.5 の観点で攻撃面拡大を改めて評価し、必要なら対応する transport を絞る。
+
+**戦略判断**: Phase 4 までに「Ractor が production、Fiber が reference」役割が固まれば、Phase 5 は production engine (Ractor) のみに実装、Fiber Engine は機能凍結という選択もあり。
+
+---
+
+## 11. テスト戦略
+
+### 11.1 純粋層のテスト
+
+Engine 非依存。`test/pure/` 配下:
+
+- wire codec の golden test (RFC 例 + 実トラフィック キャプチャ)
+- 状態機械のステップ実行テスト
+- policy matcher の境界ケース
+- DNSSEC validator のチェーン検証 (test vector ベース)
+
+### 11.2 Engine 個別テスト
+
+`test/engines/fiber/`、`test/engines/ractor/`:
+
+- Engine 起動 / 停止
+- ホットリロード
+- エラー時の挙動
+- リソース管理 (socket、Ractor、Fiber がリークしないか)
+
+### 11.3 Conformance テスト (両 Engine 共通)
+
+`test/engines/conformance/` を両 Engine + 同期リファレンスドライバの 3 つで実行:
+
+- ローカルで権威 DNS を立てた E2E。**規定実装は Knot DNS** (公式 docker イメージを `docker compose` で起動)。テスト fixture (ゾーンファイル、KSK/ZSK) は repo 同梱、Knot の自動署名機能を使って起動時に署名
+- 故意に壊れた応答を返す test harness (Ruby 実装、純粋層を駆動)
+- DNSSEC 正常系・異常系 (`dnssec-failed.org` 相当のゾーンも fixture で再現)
+- denylist 判定の E2E
+
+**等価性の定義**: 同一 conformance test ケースに対する **Pass/Fail 集合が両 Engine + 同期ドライバで完全一致** することを「同じ resolver」の指標とする (§5.1 参照)。
+
+### 11.4 負荷試験
+
+- **規定ツール**: `dnsperf` (UDP/TCP DNS)。Phase 5 で DoT/DoH/DoQ を追加するときに `flamethrower` を併用するか改めて評価
+- 両 Engine + 同期ドライバで同じシナリオを流して QPS / 平均レイテンシ / p99 を計測
+- 目標: 家庭内用途で 5000 qps を捌けて p99 < 50ms (キャッシュヒット時 < 1ms)
+- CI には組み込まず、Phase 3 完了時の比較レポートと、その後の節目だけ手動実行
+
+### 11.5 fuzzing / セキュリティテスト
+
+「細工された入力 → 不正な状態」という DNS resolver の主要バグクラスを、純粋層が I/O を持たない性質を活かして集中的に攻める。
+
+- **ツール**: Ruby ベースの fuzzer (`ruzzy` / `kisaten` 等) を Phase 1 着手時に評価し、1 つに絞って常時化。C 経由の AFL++ は当面不採用 (セットアップコストに見合わない)
+- **wire codec の fuzzing**: `Pure::Wire.decode` にランダム・準正常な byte 列を流す。特に自前補完部分 (EDNS0/OPT、DNSSEC RR パース) を重点的に。crash・無限ループ・異常メモリ消費がないこと
+- **状態機械の fuzzing**: `Pure::Iterative` に対し、`apply_response` へ細工された応答を与え続けるシナリオ fuzzing。再帰深度・CNAME チェーン・sidequery 予算の上限が必ず効くこと、bailiwick 外データが弾かれることを確認
+- **DNSSEC 検証の fuzzing**: `Pure::DNSSEC` に KeyTrap 型の細工ゾーン (多数の鍵・署名・NSEC3 反復) を与え、検証コスト上限が効いて bogus 扱いになることを確認
+- **悪意ある権威サーバのシミュレーション**: 11.3 の「故意に壊れた応答を返す test harness」を攻撃寄りに拡張 — water torture、解凍爆弾、巨大応答、CNAME ループ、ghost domain
+- 同期リファレンスドライバを fuzzing harness として使う (Engine 非依存に純粋層を叩ける)
+- 既知 CVE の再現テスト: 代表的な resolver CVE (Kaminsky、KeyTrap 等) を回帰テスト化し、対策が将来も効き続けることを保証
+
+---
+
+## 12. 主要な未決事項 / 検証が必要な項目
+
+本書で確定した方針 (Engine 抽象・契約スキーマ・Limits v0 等) を **前提とした上で残る** 検証・実験事項。Phase 別 spec を起こす際の入力になる。
+
+| 項目 | 内容 | タイミング | フォールバック |
+|------|------|-----------|----------------|
+| `Resolv::DNS::Message` の Ractor 互換性 | モジュールレベル状態・内部 thread を持つ `resolv` が Ractor 内で `decode`/`encode` できるか | Phase 0 でスパイク | `Pure::Wire` の内部を自前 codec に差し替え (ADR-005 既定) |
+| `Resolv::DNS::Message` のカバレッジ | EDNS0/OPT・DNSSEC RR の非対応範囲を確定し、自前補完の量を見積もる | Phase 0 | 補完量が多すぎれば全面自前化 |
+| OpenSSL の Ractor 互換性 | `OpenSSL::PKey::EC` / `Ed25519` 等が Ractor 内で動くか | Phase 0 でスパイク (RactorEngine 着手前) | FFI で薄く包む |
+| SQLite gem の Ractor 互換性 | `sqlite3` gem が Ractor で使えるか (telemetry 書き込み) | Phase 0 でスパイク | 書き込みを専用 Ractor/thread に隔離 |
+| socket + Ractor の制約 | `BasicSocket` の Ractor 内利用、`SO_REUSEPORT` の挙動 | Phase 0 でスパイク | Listener 構成の見直し (macOS fallback 含む) |
+| Ractor 間メッセージング overhead | 1 クエリあたりの往復数と latency | Phase 1 完了時に計測 | shareable snapshot を多用、Gate を pass-through 化 |
+| `Pure::Iterative` の effect 粒度 | closed set v0 (§4.2) で過不足が出ないか | Phase 0 で同期ドライバ実装中に検証 | ADR を起こして effect 追加 |
+| `async` gem の安定性 | Fiber.scheduler ベースの大規模利用例 | Phase 3 着手時 | スケジューラ自作 |
+| 契約テストの CI 連携 | 2 リポジトリ間で `openapi.yaml` をどう共有・突き合わせるか (submodule か published artifact か) | Phase 2 で整備 | 手動でのバージョン確認 |
+| Limits v0 の妥当性 | §9.5 Limits v0 を実運用に晒したときに緩すぎ/厳しすぎが出ないか | Phase 1 で実機計測、v1 への昇格判断 | Unbound の値に揃え直す / 個別調整 |
+| fuzzing ツール最終選定 | `ruzzy` / `kisaten` 等の候補から 1 つに絞る | Phase 1 着手時 | golden test + 手動の細工入力で代替 |
+| `resolv` の CVE 追跡体制 | Ruby 本体のセキュリティアドバイザリの監視運用 | Phase 0 で運用を決める | 定期的な手動チェック |
+| Telemetry partition 管理の実装場所 | 日次パーティション作成 / retention DROP を resolver 内 vs systemd timer | Phase 2 spec で確定 | どちらでも動くがシステム複雑度のトレードオフ |
+| stats_hourly の provisional 行扱い | 直近 1 時間 (確定前) の値を resolver が provisional で書くか、UI 側で別途集計するか | Phase 2 spec で確定 | UI 側集計に倒す |
+| Worker-local cache の per-key invalidation 化 | 全 flush の broadcast 量が問題になるか | Phase 1 計測 | per-key 化を ADR で導入 |
+| Query coalescing の実装場所 | Cache Ractor 集約 vs Iterator 横断 table | Phase 1 着手時 | Cache Ractor 集約を既定 (§5.3) |
+
+---
+
+## 13. アーキテクチャ判断の根拠 (ADR 風)
+
+### ADR-001: Engine 抽象を導入する
+
+**背景**: 当初は Ractor 一本だったが、Fiber も含めて切り替え可能にする提案あり。
+
+**決定**: 純粋層を切り出し、`RactorEngine` と `FiberEngine` の 2 つを実装する。
+
+**根拠**:
+- 純粋層の切り出しは Engine 切り替えがなくても良い設計 (テストしやすい、状態機械として表現できる)
+- 同期リファレンスドライバを早期に動かせるので、resolver ロジックのデバッグと dogfooding を Engine 完成前に前倒しできる
+- Ractor 起因のバグと resolver ロジック起因のバグを切り分けられる
+- 「Ractor と Fiber で同じ resolver を実装した」は技術的に意味のある比較データ
+
+**トレードオフ**:
+- 実装量 1.5-1.8 倍
+- メンテナンスコスト
+- Phase 4 以降の機能は両 Engine 実装が必要 (DNSSEC 等)
+
+**緩和策**:
+- Telemetry を Engine 非依存に保ち、Web UI は別リポジトリに切り出して Engine の都合から完全に隔離する
+- Phase 5 以降は片 Engine 凍結も視野
+- conformance test を共通化し、挙動の同一性を機械的に保証
+
+### ADR-002: RactorEngine を先に作る
+
+**背景**: 両 Engine を作るとき、どちらから着手するか。当初は FiberEngine 先行を採用していたが、RactorEngine 先行に変更した。
+
+**決定**: RactorEngine を Phase 1 で先に完成させる。FiberEngine は Phase 3 に回す。resolver ロジックのデバッグ環境は、Phase 0 で作る「純粋層を素の単一スレッドループで駆動する同期リファレンスドライバ」が担う。
+
+**根拠**:
+- RactorEngine は production ターゲット。reference 用の Engine を先に作ってから本命を作るのは、確信があるなら順序が逆
+- プロジェクトの未知数 (OpenSSL / sqlite3 の Ractor 互換性、socket の扱い、shareable 制約、メッセージング overhead) はすべて RactorEngine 側にある。先に作れば「Ractor で詰むかどうか」が最序盤で判明し、de-risk が早い
+- プロジェクトの新規性と RubyKaigi 的価値は Ractor の角度にある。最も面白い部分に最も多くのイテレーション時間を割ける
+- 純粋層と Engine の境界は、難しい方の consumer で先に検証した方が設計の歪みが早く出る。FiberEngine を先に作ると、純粋層の API が単一スレッド・共有メモリ前提の仮定を静かに取り込み、それが遅れて発覚するリスクがある
+
+**却下した代替案 (旧 ADR-002): FiberEngine 先行**。実装が単純で resolver ロジックのバグを早期発見でき、RactorEngine の参照実装になる、という利点があった。だが「resolver ロジックのバグを早期発見」という最大の利点は、Phase 0 の同期リファレンスドライバで代替できる。`Pure::Iterative` は Engine 非依存なので、Ractor も async もなしに純粋層を dig が通るまで駆動でき、これがデバッグ環境兼 conformance の基準実装になる。よって FiberEngine を先に作る必然性は薄い。
+
+**トレードオフ**:
+- Phase 1 で resolver ロジックのバグと Ractor の罠が絡む期間がある → 同期リファレンスドライバとの差分比較で切り分ける
+- 最初の実用マイルストーン (dogfooding 開始) が後ろにずれる → ただしずれた先は production engine なので、マイルストーンとしてはむしろ正直
+- 最初の Engine には比較対象がなく conformance を differential にできない → 同期リファレンスドライバを「第 3 の実装」として基準に使う
+
+**緩和策**:
+- Ractor 互換性スパイクを Phase 0 に前倒し (旧プランでは Phase 2-3 着手前に分散していた)
+- Phase 0 の同期リファレンスドライバを最後まで保守し、全 Phase で conformance の基準として使い続ける
+
+### ADR-003: Web UI を別リポジトリにする
+
+**背景**: Rack/Sinatra/Rails は Ractor との相性が悪い。加えて、フロントエンドは Ruby resolver とは独立した toolchain・リリースサイクルで開発したい。
+
+**決定**: Web UI を `carbuncle-web` という別リポジトリに切り出す (pi-hole の `pi-hole/pi-hole` と `pi-hole/web` と同じ方針)。resolver リポジトリは Control Plane IPC (Unix domain socket + JSON-RPC) と telemetry DB スキーマという 2 つの契約だけを公開する。
+
+**根拠**:
+- フロントエンドが通常の SPA プロジェクトとして独立して進化できる
+- resolver 本体に Web フレームワークや Ractor 互換性の懸念が一切入らない
+- resolver 単体でヘッドレス運用でき、UI は完全にオプショナル
+- resolver と UI のリリースが疎結合 (契約バージョンの一致のみが条件)
+- 別プロセスなので Engine の再起動と独立して UI が生き続ける
+
+**トレードオフ**:
+- 契約 (IPC スキーマ + DB スキーマ) を明示的にバージョン管理・契約テストする必要がある
+- 2 リポジトリ + 2 systemd unit で運用がやや複雑
+- ローカル開発時に 2 リポジトリを並べる手間 (docker compose で吸収)
+
+**却下した代替案**: resolver リポジトリ内に Web UI を同梱 (AdGuard Home 方式)。単一リポジトリで完結する利点はあるが、Ractor 互換性の懸念が resolver に入り込み、フロントの toolchain がリポジトリに混在する。Engine 抽象で resolver 本体を綺麗に保つ方針と相反するため却下。
+
+### ADR-004: 純粋層の effect は記述子として返す
+
+**背景**: 状態機械の effect (NS 問い合わせ、cache lookup) をどう表現するか。
+
+**決定**: `[:query_ns, addr, packet]` のような Symbol タグ付きタプルを返し、Engine 側が解釈して実行。
+
+**根拠**:
+- callback / 継続より単純
+- 純粋層が完全に副作用フリーになる
+- テストで任意の effect 結果を inject できる
+
+**代替案**: Algebraic effects 風 (`raise Effect`、Engine が `rescue`)。Ruby の例外メカニズムを使う手もあるが、過度に技巧的。
+
+### ADR-005: wire codec の内部実装に `Resolv::DNS::Message` を使う
+
+**背景**: プロジェクトは「フルスクラッチ」を掲げているが、wire format の encode/decode (圧縮ポインタ、共通 RR 型) は定型的で、自前実装してもバグの温床になるだけで技術的な学びは薄い。
+
+**決定**: `Pure::Wire` の **内部実装** として標準添付の `Resolv::DNS::Message` を使う。ただし表現 (プロジェクト所有の frozen な `Message` struct) と `Pure::Wire` のモジュール境界はプロジェクトが所有し続ける。
+
+**根拠**:
+- 「フルスクラッチ」はプロジェクトの本質 (並行性モデル、iterative resolution、DNSSEC 検証、denylist) に適用すべきで、全バイトを手で書くことではない
+- 圧縮ポインタ展開のような「正しく書けて当たり前・バグると地獄」のコードを持たずに済む
+- `resolv` は標準添付なので Ractor 内 gem 非互換問題の多くを回避できる (ただし `resolv` 自体の Ractor 互換性は別途スパイクが必要)
+- `Pure::Wire` のモジュール境界が seam になっているので、`resolv` が不適と分かれば内部だけ自前 codec に差し替えられる。決定の可逆性が高い
+
+**トレードオフ / 制約**:
+- `resolv` は DNSSEC RR (DNSKEY/RRSIG/NSEC/NSEC3/DS) を持たない → Phase 4 で自前補完
+- `resolv` は EDNS0/OPT が弱い → 自前補完
+- `resolv` の Ractor 互換性が未確認 → Phase 0 スパイク。動かなければ「`Pure::Wire` 内部の自前化」がフォールバック (表現と境界は変わらないので影響は `Pure::Wire` 内に閉じる)
+- `Resolv::DNS::Message` は mutable → `Pure::Wire` の境界で必ず frozen な `Message` に変換し、可変オブジェクトを純粋層・メッセージングに漏らさない
+
+**却下した代替案**: wire codec を全面自前実装。学びは薄くバグ表面積が大きい。ただし Phase 0 スパイクの結果次第ではこちらに倒れる余地を残す。
+
+### ADR-006: リソース制限を純粋層で強制する
+
+**背景**: DNS resolver の DoS 系脆弱性 (BIND CVE の最大カテゴリ) の多くは、再帰深度・CNAME チェーン長・sidequery 数・検証コストといった「上限の欠如または不備」に起因する。これらの上限をどのレイヤで強制するかを決める必要がある。
+
+**決定**: 再帰深度、CNAME/DNAME チェーン長、sidequery 予算、応答サイズ/RR 数、DNSSEC 検証コスト (署名検証回数・鍵試行回数・NSEC3 反復回数) の上限を、すべて **純粋層** (`Pure::Iterative` / `Pure::Wire` / `Pure::DNSSEC`) で強制する。上限超過は純粋層が `[:fail, :servfail]` (または bogus) を返すことで表現する。per-client レートリミットと fetch limit のように I/O 状態に依存するものだけは Engine 側に置く。
+
+**根拠**:
+- 純粋層に置けば両 Engine が同一の制限を必ず継承する。Engine ごとに実装すると「片方だけ制限が漏れる」事故が起きうる
+- 純粋層は I/O を持たないので、上限ロジックをネットワークなしで網羅的に fuzzing・テストできる (11.5)。DoS 耐性が回帰テストで保証できる
+- 上限が状態機械の遷移として表現されるため、「どの条件で解決を打ち切るか」がコードを読めば自明になる
+
+**トレードオフ**:
+- 純粋層の `State` 構造体が、各種カウンタ (depth、chain length、sidequery 数) を持つ必要があり、状態がやや膨らむ
+- per-client レートや fetch limit は I/O 状態依存なので純粋層に置けず、Engine 側との二箇所管理になる → 「純粋層 = 1 クエリ内の上限、Engine = クエリ横断の上限」と責務を明確に分ける
+
+**関連**: 上限の具体値は §9.5「リソース上限の初期値 (Limits v0)」に集約。Unbound の既定値を初期値として流用し、Phase 1 で運用しながら調整する。
+
+### ADR-007: Limits v0 を本書に表として持つ
+
+**背景**: ADR-006 で「上限を純粋層で強制する」枠組みは決めたが、具体値が散ると Engine ごとに微妙な差異が入りやすい。
+
+**決定**: §9.5 に `LIMITS_V0` 表を集約し、Phase 1 着手時のデフォルト定数として `Pure::Iterative.initial(query, limits:)` などに渡す形でコード化する。値の更新は本書のバージョンに紐づき、`v0 → v1` 昇格は ADR を伴う仕様変更扱いとする。
+
+**根拠**: 「両 Engine + 同期ドライバ」が同一の上限を必ず継承するための最も単純な仕掛け。値が 1 箇所にあるので fuzzing と回帰テストの基準も自明。
+
+**トレードオフ**: 値の更新ごとに本書 PR が必要になる。逆に「コードを読んで初期値を探し回る」状況を作らない利点が勝つと判断。
+
+### ADR-008: Effect descriptor を closed set で凍結する
+
+**背景**: `Pure::Iterative.next_action` の戻り値は当初例示にとどまり、Engine 実装者が新 effect を追加できる余地があった。Engine ごとに対応 effect 集合が分かれると「片方だけ動く挙動」が生まれる。
+
+**決定**: §4.2 の表に列挙した effect 集合を v0 として **凍結** し、追加には ADR を必須とする。`:random_bytes` と `:now` を明示的に effect 化したことで、`Pure` 層から非決定性ソースを完全に追い出す。
+
+**根拠**: Engine 等価性 (§5.1) の構造的保証。Engine 実装者は v0 の closed set だけを完全に覆えばよく、対応漏れがテストで検出可能。
+
+**トレードオフ**: 新しい挙動の導入に ADR を 1 本起こす重さを許容する。
+
+### ADR-009: Allowlist が常に Blocklist より優先する
+
+**背景**: pi-hole / Blocky / Unbound RPZ など先行実装は実質「allowlist 優先」で揃っているが、構文的に明示しない実装もある。
+
+**決定**: `Pure::Policy.match` は **`snapshot.allow` 一致を最優先** し、blocklist 側の一致を上書きする。per-rule のオーバーライドは持たない。
+
+**根拠**: 設定の足し算で `*.example.com` を block しつつ `safe.example.com` を救う、というユースケースが自然に書ける。先行実装と挙動を揃えることで運用上の驚きを減らす。
+
+**トレードオフ**: longest-match による細かな制御 (例: より specific な block で allow を再度上書き) はできない。必要なら ADR を起こして per-rule mode を導入する。
+
+### ADR-010: Control Plane IPC は token + socket permission で認証
+
+**背景**: Unix domain socket だけでも UID 隔離はできるが、resolver と Web UI backend を別 UID にする構成 (§9.3.8) では、Web UI backend を侵害された攻撃者が IPC を叩ける状態になる。多層防御として token も持つ。
+
+**決定**: resolver 起動時に `SecureRandom` で生成した token を `control.token_file` に書き、IPC では `Authorization: Bearer <token>` 相当をフレームヘッダで送る。socket は専用 group + mode 0660、token ファイルは mode 0640。再起動ごとに token はローテーションされる。
+
+**根拠**: 認可コンテキストが明示的になり、token ファイルへの読み取り許可で「誰が IPC を叩けるか」を group とは独立に制御できる。
+
+**トレードオフ**: 再起動で token が変わるため、Web UI backend は token ファイルを常時 watch するか毎リクエスト読み直す必要がある。LAN 内利用なので運用負担は小さい。
+
+### ADR-011: 同一クエリの coalescing を Engine 側で実装する
+
+**背景**: 同一 in-flight クエリが重複すると、cache miss → 同じ NS への重複クエリ → cache 多重書き込み、と cache stampede が起きる。
+
+**決定**: 両 Engine とも「Key → 待機キュー」の in-flight table を持ち、同一 `Cache::Key` の解決が in-flight である間に来た新クエリは新規 iterative を開始せず、既存解決の完了を待ってから同一応答を返す (§5.3)。実装場所は Cache Ractor (RactorEngine) / `Async::Condition` (FiberEngine)。
+
+**根拠**: ロジック自体は単純で、Cache を所有するコンポーネントに置けば二重管理にならない。両 Engine とも cache の前段に位置するので競合解決の自然な置き場所。
+
+**トレードオフ**: 1 つの遅い iterative に他クライアントがブロックされる。タイムアウトは total resolve timeout (§9.5) で打ち切られるため、最悪 5s 程度の待ち。home use 想定では許容範囲。
+
+---
+
+## 14. 参考実装 / 仕様
+
+### RFC
+
+- 1034, 1035 (DNS 基本)
+- 2181 (clarifications)
+- 2308 (negative caching)
+- 4033-4035, 5155, 6840 (DNSSEC)
+- 6891 (EDNS0)
+- 7766 (TCP)
+- 7873 (DNS Cookies)
+- 8198 (aggressive NSEC)
+- 8467 (padding)
+- 8914 (Extended DNS Errors)
+- 9156 (QNAME minimization)
+- 9250 (DoQ)
+
+### 既存実装
+
+- Unbound (C、~10 万行) — recursive resolver の参照実装
+- Knot Resolver (Lua + C) — モジュラー設計の参考
+- PowerDNS Recursor (C++) — Lua スクリプタブル
+- pi-hole (PHP + dnsmasq) — UI と blocklist 管理の UX 参考
+- Blocky (Go) — モダンな pi-hole 代替
+
+### Ruby/並行性関連
+
+- `ruby/ruby` の `ractor.rb`
+- Koichi Sasada の Ractor 関連発表
+- `socketry/async` (Fiber.scheduler 実装)
+- `socketry/falcon` (async ベースの Rack server)
+
+### Ruby DNS 実装
+
+- **`ruby/resolv` (標準添付)** — `Resolv::DNS::Message` を `Pure::Wire` の内部実装として **依存** する (ADR-005)。wire format の参照実装でもある
+- `dnsruby` — Ruby で DNSSEC RR・recursive resolution を実装した数少ない例。Phase 4 の DNSSEC RR 補完と `Recursor` クラスが参考になる
+- `async-dns` (socketry) — FiberEngine 設計の参考。`async` ベースの DNS サーバ実装
+- net-dns — pure Ruby の DNS ライブラリ。BIND zone 形式の取り扱いの参考
+
+---
+
+## 15. ロードマップサマリ
+
+```
+Phase 0: 基盤 + 純粋層 + スパイク   ░░░░░░░░ (3-4w)
+Phase 1: RactorEngine               ░░░░░░░░░░ (4-5w)
+Phase 2: Telemetry + Control Plane  ░░░░ (1-2w)   ◀ RactorEngine + carbuncle-web で家庭内運用開始
+Phase 3: FiberEngine                ░░░░░░ (2-3w)
+Phase 4: DNSSEC (両 Engine)         ░░░░░░░░ (3-4w)
+Phase 5: モダン拡張                 (随時)
+```
+
+Phase 0 で同期リファレンスドライバと Ractor 互換性スパイクを済ませてから RactorEngine に入る。Phase 2 と並行して別リポジトリ `carbuncle-web` の初期開発が走る (resolver 側の `control/openapi.yaml` 確定が前提)。
+
+Phase 2 完了で RactorEngine による実用品質。Phase 3 完了で「両 Engine の比較研究」が成立。Phase 4 完了で「フル機能の full service resolver」を名乗れる。Phase 5 (特に DoQ) は RubyKaigi 2026 の HTTP/3 ネタとも地続き。
+
+---
+
+## 16. Phase 別 spec の書き方規則
+
+本書 (design doc) は Phase 横断の大方針を扱う。実装着手時はこれを **上位参照点** として Phase 別の実装 spec を起こす。Phase spec の構成と本書との関係を以下に統一する。
+
+### 配置とファイル名
+
+- 場所: リポジトリルート (本書と同階層)
+- 名前: `dns-resolver-phaseN-spec.md` (N は数字)。複数トラックを並行させる必要が出たら `dns-resolver-phaseN-<topic>-spec.md` でサフィックスを足す
+
+### 規定される要素 (Phase spec が決め、本書が決めないもの)
+
+Phase spec は実装者がコードに落とせるレベルまで具体化する。最低限カバーするべきもの:
+
+1. **対象 Phase の goal** (本書 §10 の `Phase X` 節を引用 + 細分化)
+2. **完了基準** (テストで検証可能な観測条件にブレークダウン)
+3. **クラス・モジュール・関数のシグネチャ** (RBS 込み)
+4. **メッセージプロトコル** (RactorEngine の場合) の具体的 schema
+5. **設定キーの最終形** (本書 §8.1 のセクションを埋める)
+6. **テストケースの一覧** (conformance / unit / fuzz harness)
+7. **本書のどの ADR / Limits v0 / 列挙値に依存するか** の明示
+8. **Current Status** セクション (進捗チェックリスト)
+
+### 規定されない要素 (Phase spec で扱わない / 本書を見るべきもの)
+
+- 横断的なアーキテクチャ判断 (Engine 抽象、契約、ADR) → 本書を更新
+- リソース上限の値 → §9.5 Limits v0 を更新 (バージョン昇格は ADR 必須)
+- 外部契約 (`control/openapi.yaml`、telemetry スキーマ、列挙値) → §8 を更新
+- 設定 YAML のトップレベルセクション構造 → §8.1 を更新
+
+Phase spec で大方針を覆す決定を入れたくなったら、それは本書側に新しい ADR を起こす合図。
+
+### 既存 Phase spec の対応関係 (起案予定)
+
+| Phase | spec ファイル名 | 主な決定対象 |
+|-------|------------------|-------------|
+| 0 | `dns-resolver-phase0-spec.md` | 純粋層 RBS、`Message` ツリーの最終形、同期ドライバ、Ractor 互換性スパイクの手順 |
+| 1 | `dns-resolver-phase1-spec.md` | RactorEngine の全コンポーネント schema、Limits v0 の Ruby 定数化、coalescing 実装 |
+| 2 | `dns-resolver-phase2-spec.md` | Telemetry / Control Plane の最終 schema、`carbuncle-web` 契約 |
+| 3 | `dns-resolver-phase3-spec.md` | FiberEngine 実装、Engine 比較レポート手順 |
+| 4 | `dns-resolver-phase4-spec.md` | DNSSEC RR / validator / KeyTrap 対策の test vector |
+| 5 | `dns-resolver-phase5-*-spec.md` | DoT/DoH/DoQ、per-client policy 等を topic 別 |
+
+---
+
+## 17. Current Status
+
+本書 (design doc) は **インタビュー完了、設計大方針として有効** の状態。実装は Phase 0 spec の起案待ち。
+
+### 確定済み (本書で固定された決定)
+
+- [x] gem 名・トップレベル namespace (`Carbuncle::Resolver::*`)
+- [x] C 拡張は当面空のまま保持
+- [x] テストフレームワークは Minitest、`test/` 配下
+- [x] §3.2 リポジトリレイアウト
+- [x] §4.1 `Message` ツリー方針、0x20 randomization 責務分担
+- [x] §4.2 Effect descriptor の closed set v0 (ADR-008)
+- [x] §4.3 Allowlist precedence + AdBlock 形式サブセット (ADR-009)
+- [x] §4.4 サポートする DNSSEC algorithm / DS digest / Trust anchor ソース
+- [x] §4.5 Cache Key / Negative cache / AD 状態キャッシュ方針 / Worker-local 整合性
+- [x] §5.1 Engine#stats は即時スナップショット (詳細は Phase 2)、reload/flush/set_config は fire-and-forget
+- [x] §5.1 Engine 等価性は conformance Pass/Fail 一致
+- [x] §5.3 同一クエリ coalescing (ADR-011)
+- [x] §8.1 設定 YAML のトップレベル構造と hot-reload 範囲
+- [x] §8.2 telemetry スキーマ + 列挙値 + contract_version 連動
+- [x] §8.3 IPC JSON-RPC 2.0 + token 認証 (ADR-010) + set_config 全置換
+- [x] §8.3.1 Blocklist ライフサイクル (起動時 + 24h ポーリング、失敗時キャッシュ流用)
+- [x] §9.3.6 KeyTrap カウンタ 3 種
+- [x] §9.4.1 ログ設計 (JSON 構造化、stdout、ブロックのみ詳細)
+- [x] §9.4.2 FHS パス表 / Linux のみ公式
+- [x] §9.5 Limits v0 (ADR-007)
+- [x] §13 ADR-007〜011 追加
+- [x] §16 Phase 別 spec の書き方規則
+
+### 残課題 (Phase spec / 別検証で扱う)
+
+- [ ] §12 表に残った Phase 0 スパイク項目 (resolv / OpenSSL / sqlite3 / socket の Ractor 互換性)
+- [ ] Phase 0 spec の起案
+- [ ] Phase 0 完了後、Limits v0 の Ruby 定数化と effect closed set の RBS 化を Phase 1 spec へ持ち越す
+- [ ] Phase 2 spec で stats Hash / IPC method 引数・結果スキーマを確定し `control/openapi.yaml` を初版化
+- [ ] Telemetry の partition 管理実装場所 (resolver 内 vs systemd timer) を Phase 2 spec で決定
+
+### 更新ルール (本書を変える人へ)
+
+- 大方針を変える PR は ADR を 1 本足す
+- Limits v0 を変える PR は §9.5 を `v1` 表に昇格し、ADR で差分理由を記載
+- 列挙値や IPC method を増やす PR は contract_version を上げ、§8.5 互換性マトリクスにも追記
+- 本セクションの「確定済み」「残課題」リストを同 PR で更新

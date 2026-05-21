@@ -1,0 +1,43 @@
+{
+  "header": {
+    "id": 4,
+    "qr": 1,
+    "opcode": 0,
+    "aa": 1,
+    "tc": 0,
+    "rd": 1,
+    "ra": 1,
+    "z": 0,
+    "ad": 0,
+    "cd": 0,
+    "rcode": 0,
+    "qd_count": 1,
+    "an_count": 2,
+    "ns_count": 0,
+    "ar_count": 0
+  },
+  "questions": [
+    {
+      "qname": "www.example.com.",
+      "qtype": 1,
+      "qclass": 1
+    }
+  ],
+  "answers": [
+    {
+      "class": "CNAME",
+      "name": "www.example.com.",
+      "ttl": 60,
+      "target": "example.com."
+    },
+    {
+      "class": "A",
+      "name": "example.com.",
+      "ttl": 60,
+      "addr": "1.2.3.4"
+    }
+  ],
+  "authority": [],
+  "additional": [],
+  "edns": null
+}

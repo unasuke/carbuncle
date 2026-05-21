@@ -1,0 +1,38 @@
+module Carbuncle
+  module Resolver
+    module Pure
+      module Policy
+        type block_mode = :nxdomain | :null | :refused
+        type decision = :allow | :block_nxdomain | :block_null | :block_refused
+
+        BLOCK_MODES: Array[block_mode]
+        DEFAULT_BLOCK_MODE: block_mode
+        BLOCK_DECISION: Hash[block_mode, decision]
+
+        class Snapshot < Data
+          attr_reader exact: Hash[String, bool]
+          attr_reader suffix_trie: Hash[String, untyped]
+          attr_reader allow_exact: Hash[String, bool]
+          attr_reader allow_suffix_trie: Hash[String, untyped]
+          attr_reader version: Integer
+          attr_reader block_mode: block_mode
+          def self.new: (
+            exact: Hash[String, bool],
+            suffix_trie: Hash[String, untyped],
+            allow_exact: Hash[String, bool],
+            allow_suffix_trie: Hash[String, untyped],
+            version: Integer,
+            block_mode: block_mode
+          ) -> Snapshot
+        end
+
+        def self.load: (sources: Array[{type: Symbol, path: String}], allowlist: {path: String}?, block_mode: block_mode, ?logger: Shared::JsonLogger?) -> Snapshot
+        def self.build: (?block_exact: Array[String], ?block_suffix: Array[String], ?allow_exact: Array[String], ?allow_suffix: Array[String], ?block_mode: block_mode) -> Snapshot
+        def self.match: (Snapshot, String) -> decision
+        def self.suffix_insert!: (Hash[String, untyped], String) -> void
+        def self.suffix_match?: (Hash[String, untyped], String) -> bool
+        def self.normalize!: (String) -> String
+      end
+    end
+  end
+end

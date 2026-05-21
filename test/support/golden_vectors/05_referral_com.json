@@ -1,0 +1,44 @@
+{
+  "header": {
+    "id": 5,
+    "qr": 1,
+    "opcode": 0,
+    "aa": 0,
+    "tc": 0,
+    "rd": 1,
+    "ra": 1,
+    "z": 0,
+    "ad": 0,
+    "cd": 0,
+    "rcode": 0,
+    "qd_count": 1,
+    "an_count": 0,
+    "ns_count": 1,
+    "ar_count": 1
+  },
+  "questions": [
+    {
+      "qname": "example.com.",
+      "qtype": 1,
+      "qclass": 1
+    }
+  ],
+  "answers": [],
+  "authority": [
+    {
+      "class": "NS",
+      "name": "com.",
+      "ttl": 86400,
+      "nsdname": "a.gtld-servers.net."
+    }
+  ],
+  "additional": [
+    {
+      "class": "A",
+      "name": "a.gtld-servers.net.",
+      "ttl": 86400,
+      "addr": "192.5.6.30"
+    }
+  ],
+  "edns": null
+}

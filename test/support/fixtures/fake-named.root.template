@@ -1,0 +1,7 @@
+; Phase 0 BIND-format root hints fixture template.
+; The Phase 0 CLI loader recognizes "; port N" trailing comments on glue lines
+; so tests can attach an ephemeral port to the otherwise port-53 root server.
+; (Real named.root parsers strip these as comments.)
+.                        3600  IN  NS    a.root-servers.test.
+a.root-servers.test.     3600  IN  A     127.0.0.1
+; port __ROOT_PORT__

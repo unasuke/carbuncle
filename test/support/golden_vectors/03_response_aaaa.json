@@ -1,0 +1,37 @@
+{
+  "header": {
+    "id": 3,
+    "qr": 1,
+    "opcode": 0,
+    "aa": 1,
+    "tc": 0,
+    "rd": 1,
+    "ra": 1,
+    "z": 0,
+    "ad": 0,
+    "cd": 0,
+    "rcode": 0,
+    "qd_count": 1,
+    "an_count": 1,
+    "ns_count": 0,
+    "ar_count": 0
+  },
+  "questions": [
+    {
+      "qname": "example.com.",
+      "qtype": 28,
+      "qclass": 1
+    }
+  ],
+  "answers": [
+    {
+      "class": "AAAA",
+      "name": "example.com.",
+      "ttl": 300,
+      "addr": "2606:2800:220:1:248:1893:25c8:1946"
+    }
+  ],
+  "authority": [],
+  "additional": [],
+  "edns": null
+}

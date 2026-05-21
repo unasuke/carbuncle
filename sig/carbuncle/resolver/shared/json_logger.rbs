@@ -1,0 +1,27 @@
+module Carbuncle
+  module Resolver
+    module Shared
+      class JsonLogger
+        type level = :debug | :info | :warn | :error
+
+        LEVELS: Hash[Symbol, Integer]
+        SEVERITY_LABELS: Hash[Integer, String]
+
+        attr_reader component: String
+        attr_reader io: IO
+        attr_reader level: level
+
+        def initialize: (?io: IO, ?level: level, ?component: String) -> void
+        def debug: (String | Symbol event, **untyped payload) -> void
+        def info: (String | Symbol event, **untyped payload) -> void
+        def warn: (String | Symbol event, **untyped payload) -> void
+        def error: (String | Symbol event, **untyped payload) -> void
+        def with: (component: String) -> JsonLogger
+
+        private
+        def encode: (String | Symbol, Hash[Symbol, untyped]) -> [String | Symbol, Hash[Symbol, untyped]]
+        def format_entry: (String, Time, untyped, [String | Symbol, Hash[Symbol, untyped]]) -> String
+      end
+    end
+  end
+end

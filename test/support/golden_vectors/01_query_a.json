@@ -1,0 +1,30 @@
+{
+  "header": {
+    "id": 1,
+    "qr": 0,
+    "opcode": 0,
+    "aa": 0,
+    "tc": 0,
+    "rd": 1,
+    "ra": 0,
+    "z": 0,
+    "ad": 0,
+    "cd": 0,
+    "rcode": 0,
+    "qd_count": 1,
+    "an_count": 0,
+    "ns_count": 0,
+    "ar_count": 0
+  },
+  "questions": [
+    {
+      "qname": "example.com.",
+      "qtype": 1,
+      "qclass": 1
+    }
+  ],
+  "answers": [],
+  "authority": [],
+  "additional": [],
+  "edns": null
+}

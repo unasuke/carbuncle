@@ -1,0 +1,154 @@
+module Carbuncle
+  module Resolver
+    module Pure
+      module Wire
+        TYPE: Hash[Symbol, Integer]
+        TYPE_NAMES: Hash[Integer, Symbol]
+        CLASS_IN: Integer
+        RCODE: Hash[Symbol, Integer]
+        RCODE_NAMES: Hash[Integer, Symbol]
+
+        class Header < Data
+          attr_reader id: Integer
+          attr_reader qr: Integer
+          attr_reader opcode: Integer
+          attr_reader aa: Integer
+          attr_reader tc: Integer
+          attr_reader rd: Integer
+          attr_reader ra: Integer
+          attr_reader z: Integer
+          attr_reader ad: Integer
+          attr_reader cd: Integer
+          attr_reader rcode: Integer
+          attr_reader qd_count: Integer
+          attr_reader an_count: Integer
+          attr_reader ns_count: Integer
+          attr_reader ar_count: Integer
+
+          def self.new: (
+            id: Integer, qr: Integer, opcode: Integer,
+            aa: Integer, tc: Integer, rd: Integer, ra: Integer,
+            z: Integer, ad: Integer, cd: Integer, rcode: Integer,
+            qd_count: Integer, an_count: Integer, ns_count: Integer, ar_count: Integer
+          ) -> Header
+        end
+
+        class Question < Data
+          attr_reader qname: String
+          attr_reader qtype: Integer
+          attr_reader qclass: Integer
+
+          def self.new: (qname: String, qtype: Integer, qclass: Integer) -> Question
+        end
+
+        class Message < Data
+          attr_reader header: Header
+          attr_reader questions: Array[Question]
+          attr_reader answers: Array[untyped]
+          attr_reader authority: Array[untyped]
+          attr_reader additional: Array[untyped]
+          attr_reader edns: Edns?
+
+          def self.new: (
+            header: Header,
+            questions: Array[Question],
+            answers: Array[untyped],
+            authority: Array[untyped],
+            additional: Array[untyped],
+            edns: Edns?
+          ) -> Message
+        end
+
+        module RR
+          class A < Data
+            attr_reader name: String
+            attr_reader ttl: Integer
+            attr_reader addr: IPAddr
+            def self.new: (name: String, ttl: Integer, addr: IPAddr) -> A
+          end
+
+          class AAAA < Data
+            attr_reader name: String
+            attr_reader ttl: Integer
+            attr_reader addr: IPAddr
+            def self.new: (name: String, ttl: Integer, addr: IPAddr) -> AAAA
+          end
+
+          class NS < Data
+            attr_reader name: String
+            attr_reader ttl: Integer
+            attr_reader nsdname: String
+            def self.new: (name: String, ttl: Integer, nsdname: String) -> NS
+          end
+
+          class CNAME < Data
+            attr_reader name: String
+            attr_reader ttl: Integer
+            attr_reader target: String
+            def self.new: (name: String, ttl: Integer, target: String) -> CNAME
+          end
+
+          class SOA < Data
+            attr_reader name: String
+            attr_reader ttl: Integer
+            attr_reader mname: String
+            attr_reader rname: String
+            attr_reader serial: Integer
+            attr_reader refresh: Integer
+            attr_reader retry: Integer
+            attr_reader expire: Integer
+            attr_reader minimum: Integer
+            def self.new: (
+              name: String, ttl: Integer, mname: String, rname: String,
+              serial: Integer, refresh: Integer, retry: Integer,
+              expire: Integer, minimum: Integer
+            ) -> SOA
+          end
+
+          class PTR < Data
+            attr_reader name: String
+            attr_reader ttl: Integer
+            attr_reader ptrdname: String
+            def self.new: (name: String, ttl: Integer, ptrdname: String) -> PTR
+          end
+
+          class MX < Data
+            attr_reader name: String
+            attr_reader ttl: Integer
+            attr_reader preference: Integer
+            attr_reader exchange: String
+            def self.new: (name: String, ttl: Integer, preference: Integer, exchange: String) -> MX
+          end
+
+          class TXT < Data
+            attr_reader name: String
+            attr_reader ttl: Integer
+            attr_reader strings: Array[String]
+            def self.new: (name: String, ttl: Integer, strings: Array[String]) -> TXT
+          end
+
+          class SRV < Data
+            attr_reader name: String
+            attr_reader ttl: Integer
+            attr_reader priority: Integer
+            attr_reader weight: Integer
+            attr_reader port: Integer
+            attr_reader target: String
+            def self.new: (
+              name: String, ttl: Integer, priority: Integer,
+              weight: Integer, port: Integer, target: String
+            ) -> SRV
+          end
+
+          class Unknown < Data
+            attr_reader name: String
+            attr_reader ttl: Integer
+            attr_reader type: Integer
+            attr_reader rdata: String
+            def self.new: (name: String, ttl: Integer, type: Integer, rdata: String) -> Unknown
+          end
+        end
+      end
+    end
+  end
+end

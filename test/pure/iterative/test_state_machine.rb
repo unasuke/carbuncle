@@ -1,0 +1,74 @@
+# frozen_string_literal: true
+
+require "test_helper"
+
+class TestIterativeStateMachine < Minitest::Test
+  W = Carbuncle::Resolver::Pure::Wire
+  I = Carbuncle::Resolver::Pure::Iterative
+  C = Carbuncle::Resolver::Pure::Cache
+  S = Carbuncle::Resolver::Shared
+
+  def root_hints
+    [I::NSCandidate.new(name: "a.root-servers.test.", addr: IPAddr.new("127.0.0.1").freeze, ttl: 3600, zone_cut: ".")]
+  end
+
+  def query
+    WireBuilder.query(qname: "example.com.", qtype: W::TYPE[:A])
+  end
+
+  def fresh_state
+    I.initial(query: query, limits: S::LIMITS_V0, root_hints: root_hints)
+  end
+
+  def test_initial_emits_cache_lookup
+    action = I.next_action(fresh_state)
+    assert_equal :cache_lookup, action[0]
+    assert_equal "example.com.", action[1].name_lc
+    assert_equal W::TYPE[:A], action[1].qtype
+  end
+
+  def test_cache_miss_then_now
+    state = I.apply_cache_hit(fresh_state, nil)
+    assert_equal [:now], I.next_action(state)
+  end
+
+  def test_now_then_random_bytes
+    state = fresh_state
+    state = I.apply_cache_hit(state, nil)
+    state = I.apply_clock(state, 1.0)
+    assert_equal [:random_bytes, 18], I.next_action(state)
+  end
+
+  def test_random_then_query_ns
+    state = fresh_state
+    state = I.apply_cache_hit(state, nil)
+    state = I.apply_clock(state, 1.0)
+    state = I.apply_random_bytes(state, "\x00" * 18)
+    action = I.next_action(state)
+    assert_equal :query_ns, action[0]
+    refute_nil action[1]
+    refute_nil action[2]
+  end
+
+  def test_done_payload_echoes_client_txid
+    state = fresh_state
+    entry = C::Entry.new(
+      owner: "example.com.", type: W::TYPE[:A],
+      rdata: [W::RR::A.new(name: "example.com.", ttl: 60, addr: IPAddr.new("1.2.3.4").freeze)].freeze,
+      ttl: 60, inserted_at: 100.0, dnssec_state: :indeterminate,
+      rrsig: nil, negative: false, negative_soa: nil
+    )
+    state = I.apply_cache_hit(state, entry)
+    action = I.next_action(state)
+    assert_equal :done, action[0]
+    response = action[1]
+    assert_equal query.header.id, response.header.id
+    assert_equal 1, response.header.qr
+  end
+
+  def test_fail_response_builds_correct_rcode
+    msg = I.fail_response(fresh_state, :servfail)
+    assert_equal W::RCODE[:servfail], msg.header.rcode
+    assert_equal query.header.id, msg.header.id
+  end
+end

@@ -1,0 +1,267 @@
+# frozen_string_literal: true
+
+require "socket"
+require "securerandom"
+
+module Carbuncle
+  module Resolver
+    module Reference
+      # Single-threaded UDP+TCP driver that calls Pure layer in a loop.
+      # All response Messages are constructed by the Pure layer; this driver
+      # only owns I/O and orchestration.
+      class SyncDriver
+        attr_reader :listen_host, :listen_port, :listen_tcp_port
+
+        # @param upstream_port_map [Hash<String,Integer>, nil] test-only override
+        #   mapping bare IP strings to non-53 ports. Used by the E2E harness so
+        #   stub authoritative servers can bind ephemeral ports without root.
+        def initialize(listen:, root_hints:, limits:, policy_snapshot:, cache:, logger:, block_mode: :nxdomain, upstream_port_map: nil)
+          host, port = listen.split(":")
+          @listen_host = host
+          @listen_port = Integer(port)
+          @root_hints = root_hints.dup.freeze
+          @limits = limits
+          @policy_snapshot = policy_snapshot
+          @cache = cache
+          @logger = logger
+          @block_mode = block_mode
+          @upstream_port_map = upstream_port_map
+          @stop = false
+          @udp_sock = nil
+          @tcp_sock = nil
+        end
+
+        def start
+          if @listen_port == 0
+            # Ephemeral mode for tests: pick TCP port first (more constrained),
+            # then bind UDP to the same number. Easier than reconciling two
+            # independent ephemeral picks.
+            @tcp_sock = TCPServer.new(@listen_host, 0)
+            chosen = @tcp_sock.addr[1]
+            @udp_sock = UDPSocket.new
+            @udp_sock.bind(@listen_host, chosen)
+            @listen_port = chosen
+            @listen_tcp_port = chosen
+          else
+            @udp_sock = UDPSocket.new
+            @udp_sock.bind(@listen_host, @listen_port)
+            @tcp_sock = TCPServer.new(@listen_host, @listen_port)
+            @listen_tcp_port = @listen_port
+          end
+          install_signal_handlers
+          @logger.info("driver.started", host: @listen_host, port: @listen_port)
+          loop do
+            break if @stop
+            serve_once
+          end
+          @logger.info("driver.stopped")
+        ensure
+          @udp_sock&.close
+          @tcp_sock&.close
+        end
+
+        def stop
+          @stop = true
+        end
+
+        private
+
+        def install_signal_handlers
+          %w[INT TERM].each do |sig|
+            old_handler = Signal.trap(sig) {
+              @stop = true
+            }
+            # Don't override custom handlers in tests
+            (@previous_handlers ||= {})[sig] = old_handler
+          end
+        rescue ArgumentError
+          # Signal not available; ignore.
+        end
+
+        def serve_once
+          ready, = IO.select([@udp_sock, @tcp_sock], nil, nil, 1.0)
+          return unless ready
+          ready.each do |io|
+            if io.equal?(@udp_sock)
+              handle_udp
+            elsif io.equal?(@tcp_sock)
+              handle_tcp
+            end
+          end
+        rescue => e
+          @logger.warn("driver.loop_error", error: e.class.name, message: e.message)
+        end
+
+        def handle_udp
+          packet, from = @udp_sock.recvfrom(4096)
+          response_bytes = handle(packet)
+          return if response_bytes.nil?
+          @udp_sock.send(response_bytes, 0, from[3], from[1])
+        end
+
+        def handle_tcp
+          conn, = @tcp_sock.accept
+          begin
+            len_bytes = conn.read(2)
+            return if len_bytes.nil? || len_bytes.bytesize < 2
+            length = len_bytes.unpack1("n")
+            packet = conn.read(length)
+            return if packet.nil? || packet.bytesize < length
+            response_bytes = handle(packet)
+            return if response_bytes.nil?
+            conn.write([response_bytes.bytesize].pack("n") + response_bytes)
+          ensure
+            begin
+              conn.close
+            rescue
+              nil
+            end
+          end
+        end
+
+        def handle(packet)
+          query = Pure::Wire.decode(packet)
+          q = query.questions.first
+
+          if query.header.qd_count != 1
+            formerr = Pure::Iterative.fail_response(stub_state(query), :formerr)
+            return Pure::Wire.encode(formerr)
+          end
+
+          if q.nil?
+            return nil
+          end
+
+          decision = Pure::Policy.match(@policy_snapshot, q.qname)
+          if decision != :allow
+            @logger.info("query.blocked", qname: q.qname, qtype: q.qtype, decision: decision.to_s)
+            blocked = Pure::Iterative.block_response(query: query, decision: decision)
+            return Pure::Wire.encode(blocked)
+          end
+
+          state = Pure::Iterative.initial(query: query, limits: @limits, root_hints: @root_hints)
+          response = run_state_machine(state)
+          Pure::Wire.encode(response)
+        rescue Pure::Wire::DecodeError => e
+          @logger.warn("query.decode_error", error: e.message)
+          nil
+        rescue => e
+          @logger.error("query.error", error: e.class.name, message: e.message)
+          nil
+        end
+
+        def stub_state(query)
+          Pure::Iterative.initial(query: query, limits: @limits, root_hints: @root_hints)
+        end
+
+        def run_state_machine(state)
+          deadline = monotonic + (@limits.total_resolve_timeout_ms / 1000.0)
+          loop do
+            if monotonic > deadline
+              return Pure::Iterative.fail_response(state, :servfail)
+            end
+            action = Pure::Iterative.next_action(state)
+            case action.first
+            when :cache_lookup
+              entry = @cache.get(action[1], now: monotonic)
+              state = Pure::Iterative.apply_cache_hit(state, entry)
+            when :now
+              state = Pure::Iterative.apply_clock(state, monotonic)
+            when :random_bytes
+              state = Pure::Iterative.apply_random_bytes(state, SecureRandom.bytes(action[1]))
+            when :query_ns
+              addr = action[1]
+              packet = action[2]
+              bytes = udp_send_recv(addr, packet, @limits.upstream_timeout_ms)
+              state = Pure::Iterative.apply_response(state, bytes, addr)
+            when :done
+              cache_put_from(state, action[1])
+              return action[1]
+            when :fail
+              return Pure::Iterative.fail_response(state, action[1])
+            else
+              raise "unknown effect: #{action.first.inspect}"
+            end
+          end
+        end
+
+        def udp_send_recv(addr, packet, timeout_ms)
+          ip, port = unwrap_addr(addr)
+          sock = UDPSocket.new(ip.ipv6? ? Socket::AF_INET6 : Socket::AF_INET)
+          begin
+            sock.send(packet, 0, ip.to_s, port)
+            ready, = IO.select([sock], nil, nil, timeout_ms / 1000.0)
+            return nil unless ready
+            data, = sock.recvfrom(4096)
+            data
+          rescue
+            nil
+          ensure
+            begin
+              sock.close
+            rescue
+              nil
+            end
+          end
+        end
+
+        def unwrap_addr(addr)
+          if addr.respond_to?(:ip) && addr.respond_to?(:port)
+            return [addr.ip, addr.port]
+          end
+          port = 53
+          if @upstream_port_map
+            override = @upstream_port_map[addr.to_s]
+            port = override if override
+          end
+          [addr, port]
+        end
+
+        def monotonic
+          Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        end
+
+        def cache_put_from(state, response_message)
+          q = state.client_query.questions.first
+          key = Pure::Cache::Key.new(name_lc: state.qname, qtype: state.qtype, qclass: state.qclass)
+          rcode = response_message.header.rcode
+          now = monotonic
+
+          if rcode == Pure::Wire::RCODE[:nxdomain] || (rcode == Pure::Wire::RCODE[:noerror] && response_message.answers.empty?)
+            soa = response_message.authority.find { |rr| rr.is_a?(Pure::Wire::RR::SOA) }
+            ttl_candidates = [@limits.negative_max_ttl]
+            ttl_candidates << soa.minimum << soa.ttl if soa
+            ttl = ttl_candidates.min
+            entry = Pure::Cache::Entry.new(
+              owner: q.qname,
+              type: q.qtype,
+              rdata: [].freeze,
+              ttl: ttl,
+              inserted_at: now,
+              dnssec_state: :indeterminate,
+              rrsig: nil,
+              negative: true,
+              negative_soa: soa
+            )
+            @cache.put(key, entry)
+          elsif rcode == Pure::Wire::RCODE[:noerror] && !response_message.answers.empty?
+            ttl = response_message.answers.map(&:ttl).min
+            ttl = [ttl, @limits.positive_max_ttl].min
+            entry = Pure::Cache::Entry.new(
+              owner: q.qname,
+              type: q.qtype,
+              rdata: response_message.answers,
+              ttl: ttl,
+              inserted_at: now,
+              dnssec_state: :indeterminate,
+              rrsig: nil,
+              negative: false,
+              negative_soa: nil
+            )
+            @cache.put(key, entry)
+          end
+        end
+      end
+    end
+  end
+end

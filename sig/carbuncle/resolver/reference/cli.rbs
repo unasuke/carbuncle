@@ -1,0 +1,32 @@
+module Carbuncle
+  module Resolver
+    module Reference
+      module CLI
+        DEFAULT_LISTEN: String
+        BLOCK_MODES: Array[String]
+        LOG_LEVELS: Array[String]
+
+        class Options < Struct[untyped]
+          attr_accessor listen: String
+          attr_accessor root_hints: String?
+          attr_accessor blocklists: Array[{type: Symbol, path: String}]
+          attr_accessor allowlist: {path: String}?
+          attr_accessor block_mode: String
+          attr_accessor log_level: String
+        end
+
+        class AddrPort
+          attr_reader ip: IPAddr
+          attr_reader port: Integer
+          def initialize: (IPAddr, Integer) -> void
+          def to_s: () -> String
+          def ipv6?: () -> bool
+        end
+
+        def self?.run: (Array[String], ?out: IO, ?err: IO) -> Integer
+        def self?.parse: (Array[String], ?err: IO) -> Options?
+        def self?.load_root_hints: (String?) -> Array[Pure::Iterative::NSCandidate]
+      end
+    end
+  end
+end

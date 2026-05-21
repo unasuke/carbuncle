@@ -1,0 +1,18 @@
+module Carbuncle
+  module Resolver
+    module Pure
+      module Policy
+        module Loader
+          BOM: String
+
+          def self?.parse_hosts: (String) -> Array[String]
+          def self?.parse_adblock: (String, ?logger: Shared::JsonLogger?) -> {block: Array[String], allow: Array[String]}
+          def self?.parse_plain: (String) -> Array[String]
+          def self?.normalize_domain: (String?) -> String?
+          def self?.each_line: (String) { (String) -> void } -> void
+                              | (String) -> Enumerator[String, void]
+        end
+      end
+    end
+  end
+end

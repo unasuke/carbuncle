@@ -23,10 +23,16 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Install dig (needed by rake e2e:dig)
+        run: sudo apt-get update && sudo apt-get install -y dnsutils
       - name: Set up Ruby
         uses: ruby/setup-ruby@v1
         with:
           ruby-version: ${{ matrix.ruby }}
           bundler-cache: true
-      - name: Run the default task
+      - name: Run the default task (clobber compile test standard steep)
         run: bundle exec rake
+      - name: Run dig-based E2E
+        run: bundle exec rake e2e:dig
+      - name: Run fuzz harness smoke
+        run: bundle exec rake fuzz:wire fuzz:iterative

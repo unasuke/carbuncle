@@ -1,0 +1,2 @@
+# Phase 0 E2E fixture: per ADR-009, allow precedence overrides blocklist
+allow.example.com

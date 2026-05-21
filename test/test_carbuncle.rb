@@ -7,7 +7,12 @@ class TestCarbuncle < Minitest::Test
     refute_nil ::Carbuncle::VERSION
   end
 
-  def test_it_does_something_useful
-    assert false
+  def test_resolver_namespace_is_defined
+    assert defined?(Carbuncle::Resolver::Pure::Wire)
+    assert defined?(Carbuncle::Resolver::Pure::Iterative)
+    assert defined?(Carbuncle::Resolver::Pure::Policy)
+    assert defined?(Carbuncle::Resolver::Pure::Cache)
+    assert defined?(Carbuncle::Resolver::Shared::LIMITS_V0)
+    assert defined?(Carbuncle::Resolver::Reference::SyncDriver)
   end
 end

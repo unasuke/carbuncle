@@ -1,0 +1,49 @@
+module Carbuncle
+  module Resolver
+    module Shared
+      class Limits < Data
+        attr_reader max_depth: Integer
+        attr_reader max_cname_chain: Integer
+        attr_reader sidequery_budget: Integer
+        attr_reader max_out_of_bailiwick_target: Integer
+        attr_reader target_fetch_policy: Array[Integer]
+        attr_reader max_response_bytes_no_edns: Integer
+        attr_reader max_response_bytes_edns: Integer
+        attr_reader max_rrs_per_message: Integer
+        attr_reader negative_max_ttl: Integer
+        attr_reader positive_max_ttl: Integer
+        attr_reader dnssec_max_sig_verify: Integer
+        attr_reader dnssec_max_key_try: Integer
+        attr_reader nsec3_max_iterations: Integer
+        attr_reader per_client_qps: Integer
+        attr_reader per_client_burst: Integer
+        attr_reader per_ns_inflight: Integer
+        attr_reader upstream_timeout_ms: Integer
+        attr_reader total_resolve_timeout_ms: Integer
+
+        def self.new: (
+          max_depth: Integer,
+          max_cname_chain: Integer,
+          sidequery_budget: Integer,
+          max_out_of_bailiwick_target: Integer,
+          target_fetch_policy: Array[Integer],
+          max_response_bytes_no_edns: Integer,
+          max_response_bytes_edns: Integer,
+          max_rrs_per_message: Integer,
+          negative_max_ttl: Integer,
+          positive_max_ttl: Integer,
+          dnssec_max_sig_verify: Integer,
+          dnssec_max_key_try: Integer,
+          nsec3_max_iterations: Integer,
+          per_client_qps: Integer,
+          per_client_burst: Integer,
+          per_ns_inflight: Integer,
+          upstream_timeout_ms: Integer,
+          total_resolve_timeout_ms: Integer
+        ) -> Limits
+      end
+
+      LIMITS_V0: Limits
+    end
+  end
+end

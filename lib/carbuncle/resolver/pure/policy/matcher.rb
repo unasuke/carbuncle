@@ -1,0 +1,137 @@
+# frozen_string_literal: true
+
+module Carbuncle
+  module Resolver
+    module Pure
+      module Policy
+        Snapshot = Data.define(
+          :exact,
+          :suffix_trie,
+          :allow_exact,
+          :allow_suffix_trie,
+          :version,
+          :block_mode
+        )
+
+        BLOCK_MODES = [:nxdomain, :null, :refused].freeze
+
+        DEFAULT_BLOCK_MODE = :nxdomain
+
+        BLOCK_DECISION = {
+          nxdomain: :block_nxdomain,
+          null: :block_null,
+          refused: :block_refused
+        }.freeze
+
+        # Build a Snapshot from raw blocklist sources + an optional allowlist.
+        # @param sources [Array<{type: :hosts|:adblock|:plain, path: String}>]
+        # @param allowlist [{path: String}, nil]
+        # @param block_mode [Symbol]
+        # @param logger [Shared::JsonLogger, nil]
+        # @return [Snapshot]
+        def self.load(sources:, allowlist:, block_mode:, logger: nil)
+          raise ArgumentError, "unknown block_mode: #{block_mode}" unless BLOCK_MODES.include?(block_mode)
+
+          exact = {}
+          suffix = {}
+          allow_exact = {}
+          allow_suffix = {}
+
+          sources.each do |src|
+            text = File.binread(src[:path])
+            case src[:type]
+            when :hosts
+              Loader.parse_hosts(text).each { |d| exact[d] = true }
+            when :plain
+              Loader.parse_plain(text).each { |d| exact[d] = true }
+            when :adblock
+              parsed = Loader.parse_adblock(text, logger: logger)
+              parsed[:block].each { |d| suffix_insert!(suffix, d) }
+              parsed[:allow].each { |d| suffix_insert!(allow_suffix, d) }
+            else
+              raise ArgumentError, "unknown source type: #{src[:type]}"
+            end
+          end
+
+          if allowlist
+            text = File.binread(allowlist[:path])
+            Loader.parse_plain(text).each { |d| allow_exact[d] = true }
+          end
+
+          Snapshot.new(
+            exact: exact.freeze,
+            suffix_trie: suffix.freeze,
+            allow_exact: allow_exact.freeze,
+            allow_suffix_trie: allow_suffix.freeze,
+            version: 1,
+            block_mode: block_mode
+          )
+        end
+
+        # Build a Snapshot directly from in-memory rule arrays (test helper / non-file path).
+        def self.build(block_exact: [], block_suffix: [], allow_exact: [], allow_suffix: [], block_mode: DEFAULT_BLOCK_MODE)
+          raise ArgumentError, "unknown block_mode: #{block_mode}" unless BLOCK_MODES.include?(block_mode)
+
+          ex = {}
+          su = {}
+          ae = {}
+          as = {}
+          block_exact.each { |d| ex[normalize!(d)] = true }
+          block_suffix.each { |d| suffix_insert!(su, normalize!(d)) }
+          allow_exact.each { |d| ae[normalize!(d)] = true }
+          allow_suffix.each { |d| suffix_insert!(as, normalize!(d)) }
+
+          Snapshot.new(
+            exact: ex.freeze,
+            suffix_trie: su.freeze,
+            allow_exact: ae.freeze,
+            allow_suffix_trie: as.freeze,
+            version: 1,
+            block_mode: block_mode
+          )
+        end
+
+        # @param snapshot [Snapshot]
+        # @param qname [String] fully-qualified, lowercase (trailing dot required)
+        # @return [:allow | :block_nxdomain | :block_null | :block_refused]
+        def self.match(snapshot, qname)
+          name = qname.end_with?(".") ? qname.downcase : "#{qname.downcase}."
+          return :allow if snapshot.allow_exact[name]
+          return :allow if suffix_match?(snapshot.allow_suffix_trie, name)
+          return BLOCK_DECISION.fetch(snapshot.block_mode) if snapshot.exact[name]
+          return BLOCK_DECISION.fetch(snapshot.block_mode) if suffix_match?(snapshot.suffix_trie, name)
+          :allow
+        end
+
+        # Insert into a simple Hash-of-Hash trie keyed by reversed labels.
+        # `example.com.` becomes `{"com" => {"example" => {leaf: true}}}`.
+        def self.suffix_insert!(trie, domain)
+          labels = domain.chomp(".").split(".").reverse
+          node = trie
+          labels.each do |label|
+            node[label] ||= {}
+            node = node[label]
+          end
+          node[:leaf] = true
+        end
+
+        def self.suffix_match?(trie, qname)
+          labels = qname.chomp(".").split(".").reverse
+          node = trie
+          labels.each do |label|
+            node = node[label]
+            return false if node.nil?
+            return true if node[:leaf]
+          end
+          false
+        end
+
+        def self.normalize!(name)
+          normalized = Loader.normalize_domain(name)
+          raise ArgumentError, "invalid domain: #{name.inspect}" if normalized.nil?
+          normalized
+        end
+      end
+    end
+  end
+end

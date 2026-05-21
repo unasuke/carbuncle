@@ -1,0 +1,30 @@
+module Carbuncle
+  module Resolver
+    module Pure
+      module Wire
+        EDNS_OPTION_CODES: Hash[Symbol, Integer]
+
+        class EdnsOption < Data
+          attr_reader code: Integer
+          attr_reader data: String
+          def self.new: (code: Integer, data: String) -> EdnsOption
+        end
+
+        class Edns < Data
+          attr_reader udp_size: Integer
+          attr_reader extended_rcode: Integer
+          attr_reader version: Integer
+          attr_reader do_flag: bool
+          attr_reader options: Array[EdnsOption]
+          def self.new: (
+            udp_size: Integer,
+            extended_rcode: Integer,
+            version: Integer,
+            do_flag: bool,
+            options: Array[EdnsOption]
+          ) -> Edns
+        end
+      end
+    end
+  end
+end

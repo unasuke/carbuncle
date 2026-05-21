@@ -1,0 +1,20 @@
+module Carbuncle
+  module Resolver
+    module Pure
+      module Iterative
+        class NSCandidate < Data
+          attr_reader name: String
+          attr_reader addr: IPAddr?
+          attr_reader ttl: Integer
+          attr_reader zone_cut: String
+          def self.new: (name: String, addr: IPAddr?, ttl: Integer, zone_cut: String) -> NSCandidate
+        end
+
+        module Delegation
+          def self?.bailiwick?: (zone: String, name: String) -> bool
+          def self?.candidates_from_referral: (zone_cut: String, authority_ns: Array[untyped], additional: Array[untyped]) -> Array[NSCandidate]
+        end
+      end
+    end
+  end
+end

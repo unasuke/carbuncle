@@ -1,0 +1,43 @@
+{
+  "header": {
+    "id": 6,
+    "qr": 1,
+    "opcode": 0,
+    "aa": 1,
+    "tc": 0,
+    "rd": 1,
+    "ra": 1,
+    "z": 0,
+    "ad": 0,
+    "cd": 0,
+    "rcode": 3,
+    "qd_count": 1,
+    "an_count": 0,
+    "ns_count": 1,
+    "ar_count": 0
+  },
+  "questions": [
+    {
+      "qname": "missing.example.com.",
+      "qtype": 1,
+      "qclass": 1
+    }
+  ],
+  "answers": [],
+  "authority": [
+    {
+      "class": "SOA",
+      "name": "example.com.",
+      "ttl": 3600,
+      "mname": "ns.example.com.",
+      "rname": "admin.example.com.",
+      "serial": 2024010100,
+      "refresh": 3600,
+      "retry": 600,
+      "expire": 1209600,
+      "minimum": 300
+    }
+  ],
+  "additional": [],
+  "edns": null
+}

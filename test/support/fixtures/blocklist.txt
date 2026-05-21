@@ -1,0 +1,3 @@
+# Phase 0 E2E fixture: minimal plain blocklist
+blocked.example.com
+allow.example.com

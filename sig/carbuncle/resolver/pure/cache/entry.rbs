@@ -1,0 +1,31 @@
+module Carbuncle
+  module Resolver
+    module Pure
+      module Cache
+        class Key < Data
+          attr_reader name_lc: String
+          attr_reader qtype: Integer
+          attr_reader qclass: Integer
+          def self.new: (name_lc: String, qtype: Integer, qclass: Integer) -> Key
+        end
+
+        class Entry < Data
+          attr_reader owner: String
+          attr_reader type: Integer
+          attr_reader rdata: Array[untyped]
+          attr_reader ttl: Integer
+          attr_reader inserted_at: Float
+          attr_reader dnssec_state: Symbol
+          attr_reader rrsig: untyped
+          attr_reader negative: bool
+          attr_reader negative_soa: untyped
+          def self.new: (
+            owner: String, type: Integer, rdata: Array[untyped], ttl: Integer,
+            inserted_at: Float, dnssec_state: Symbol, rrsig: untyped,
+            negative: bool, negative_soa: untyped
+          ) -> Entry
+        end
+      end
+    end
+  end
+end

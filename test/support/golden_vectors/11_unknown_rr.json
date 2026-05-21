@@ -1,0 +1,38 @@
+{
+  "header": {
+    "id": 11,
+    "qr": 1,
+    "opcode": 0,
+    "aa": 1,
+    "tc": 0,
+    "rd": 1,
+    "ra": 1,
+    "z": 0,
+    "ad": 0,
+    "cd": 0,
+    "rcode": 0,
+    "qd_count": 1,
+    "an_count": 1,
+    "ns_count": 0,
+    "ar_count": 0
+  },
+  "questions": [
+    {
+      "qname": "example.com.",
+      "qtype": 65535,
+      "qclass": 1
+    }
+  ],
+  "answers": [
+    {
+      "class": "Unknown",
+      "name": "example.com.",
+      "ttl": 60,
+      "type": 65535,
+      "rdata": "\u0000\u0001\u0002\u0003"
+    }
+  ],
+  "authority": [],
+  "additional": [],
+  "edns": null
+}

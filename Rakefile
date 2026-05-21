@@ -17,4 +17,38 @@ Rake::ExtensionTask.new("carbuncle", GEMSPEC) do |ext|
   ext.lib_dir = "lib/carbuncle"
 end
 
-task default: %i[clobber compile test standard]
+namespace :fuzz do
+  desc "Smoke-fuzz Pure::Wire.decode against the seed corpus"
+  task :wire do
+    ruby "-Ilib", "-Itest/support", "test/fuzz/test_fuzz_wire.rb"
+  end
+
+  desc "Smoke-fuzz Pure::Iterative.apply_response against the seed corpus"
+  task :iterative do
+    ruby "-Ilib", "-Itest/support", "test/fuzz/test_fuzz_iterative.rb"
+  end
+end
+
+namespace :e2e do
+  desc "Run the dig-based E2E (stub authoritative server + sync resolver + dig). Requires dig on PATH."
+  task :dig do
+    require_relative "test/e2e/dig_runner"
+    E2EDigRunner.run!
+  end
+end
+
+steep_loaded =
+  begin
+    require "steep/rake_task"
+    true
+  rescue LoadError
+    false
+  end
+
+if steep_loaded
+  Steep::RakeTask.new
+end
+
+default_tasks = %i[clobber compile test standard]
+default_tasks << :steep if steep_loaded
+task default: default_tasks

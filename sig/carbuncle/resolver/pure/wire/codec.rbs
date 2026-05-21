@@ -1,0 +1,43 @@
+module Carbuncle
+  module Resolver
+    module Pure
+      module Wire
+        class DecodeError < StandardError
+        end
+
+        class EncodeError < StandardError
+        end
+
+        module Codec
+          HEADER_SIZE: Integer
+          MAX_NAME_LENGTH: Integer
+          MAX_LABEL_LENGTH: Integer
+          POINTER_MASK: Integer
+          OPT_TYPE: Integer
+
+          def self?.decode: (String bytes) -> Message
+          def self?.encode: (Message message) -> String
+          def self?.estimate_size: (Message message) -> Integer
+
+          def self?.decode_header: (Integer, Integer, Integer, Integer, Integer, Integer) -> Header
+          def self?.decode_name: (String, Integer) -> [String, Integer]
+          def self?.decode_rrs: (String, Integer, Integer) -> [Array[untyped], Integer]
+          def self?.decode_rr: (String, Integer, Integer, String, String, Integer) -> untyped
+          def self?.decode_edns: (String, Integer, Integer, String) -> Edns
+
+          def self?.validate_counts!: (Message) -> void
+          def self?.pack_flags: (Header) -> Integer
+          def self?.encode_name: (String) -> String
+          def self?.encode_rr: (untyped) -> String
+          def self?.encode_rr_frame: (String, Integer, Integer, Integer, String) -> String
+          def self?.encode_edns: (Edns, Integer) -> String
+          def self?.ascii_downcase: (String) -> String
+        end
+
+        def self.decode: (String) -> Message
+        def self.encode: (Message) -> String
+        def self.estimate_size: (Message) -> Integer
+      end
+    end
+  end
+end
