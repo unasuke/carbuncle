@@ -1,0 +1,26 @@
+module Carbuncle
+  module Resolver
+    module Engines
+      module Ractor
+        module Listener
+          def self?.spawn: (
+            id: Integer | String,
+            transport: Symbol,
+            host: String,
+            port: Integer,
+            iterators: Array[::Ractor],
+            telemetry: ::Ractor?,
+            rate_limit_qps: Integer,
+            rate_limit_burst: Integer,
+            ?bucket_capacity: Integer
+          ) -> ::Ractor
+
+          def self?.build_socket: (Symbol, String, Integer) -> untyped
+          def self?.addr_family: (String) -> Integer
+          def self?.send_back: (Symbol, untyped, untyped, untyped, String) -> Integer
+          def self?.build_refused: (String) -> String?
+        end
+      end
+    end
+  end
+end

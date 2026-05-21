@@ -1,0 +1,26 @@
+module Carbuncle
+  module Resolver
+    module Engines
+      module Ractor
+        class Supervisor
+          MAX_RESTARTS_PER_MINUTE: Integer
+          @monitored: Hash[::Ractor, untyped]
+          @thread: Thread?
+          @stop: bool
+          @on_respawn: untyped
+          @disabled: bool
+
+          def initialize: () -> void
+          def monitor: (Symbol role, ::Ractor, ^() -> ::Ractor) -> ::Ractor
+          def on_respawn: () { (Symbol, ::Ractor, untyped, bool) -> void } -> void
+          def start: () -> self
+          def disable!: () -> void
+          def stop: () -> void
+
+          private
+          def handle_death: (untyped info, untyped msg, exception: bool) -> void
+        end
+      end
+    end
+  end
+end

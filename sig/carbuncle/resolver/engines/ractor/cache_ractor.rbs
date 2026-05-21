@@ -1,0 +1,11 @@
+module Carbuncle
+  module Resolver
+    module Engines
+      module Ractor
+        module CacheRactor
+          def self?.spawn: (capacity: Integer) -> ::Ractor
+        end
+      end
+    end
+  end
+end

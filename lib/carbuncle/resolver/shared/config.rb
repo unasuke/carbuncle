@@ -1,0 +1,196 @@
+# frozen_string_literal: true
+
+require "yaml"
+
+module Carbuncle
+  module Resolver
+    module Shared
+      # Phase 1 spec §6.19 / Q8 / Q30 / Q34 / Q42.
+      # Plain Ruby Hash schema validator (no dry-schema/json-schema). Used by
+      # exe/carbuncle-resolver and (Phase 2) by Control Plane set_config.
+      class Config
+        DEFAULT_CONTROL_SOCKET = "/run/carbuncle/control.sock"
+        DEFAULT_CACHE_DIR = "/var/lib/carbuncle/blocklists"
+
+        # Engine-facing struct: the duck Engines::Ractor::Engine expects.
+        # All accessors return either explicit values from YAML or sensible
+        # Phase 1 defaults.
+        attr_reader :raw, :listen_specs, :limits, :initial_snapshot, :root_hints,
+          :iterator_count, :workers_per_listener, :worker_local_size,
+          :cache_max_entries, :refresh_interval, :log_level, :control_socket,
+          :engine
+
+        def initialize(raw, listen_specs:, limits:, initial_snapshot:, root_hints:,
+          iterator_count:, workers_per_listener:, worker_local_size:,
+          cache_max_entries:, refresh_interval:, log_level:, control_socket:, engine:)
+          @raw = raw
+          @listen_specs = listen_specs.freeze
+          @limits = limits
+          @initial_snapshot = initial_snapshot
+          @root_hints = root_hints.freeze
+          @iterator_count = iterator_count
+          @workers_per_listener = workers_per_listener
+          @worker_local_size = worker_local_size
+          @cache_max_entries = cache_max_entries
+          @refresh_interval = refresh_interval
+          @log_level = log_level
+          @control_socket = control_socket
+          @engine = engine
+        end
+
+        class ValidationError < StandardError
+          attr_reader :errors
+
+          def initialize(errors)
+            @errors = errors
+            super(errors.map { |e| "#{e[:path]}: #{e[:message]}" }.join("; "))
+          end
+        end
+
+        SCHEMA = {
+          engine: {required: false, type: String, in: %w[ractor]},
+          listen: {required: false, type: Hash},
+          cache: {required: false, type: Hash},
+          policy: {required: false, type: Hash},
+          limits: {required: false, type: Hash},
+          logging: {required: false, type: Hash},
+          control: {required: false, type: Hash},
+          dnssec: {required: false, type: Hash},
+          telemetry: {required: false, type: Hash},
+          upstream: {required: false, type: Hash}
+        }.freeze
+
+        # @param path [String]
+        # @return [Hash{Symbol=>Object}] raw validated config (before Engine struct construction)
+        def self.load_yaml(path)
+          raw = YAML.load_file(path, aliases: true)
+          raw = stringify_keys(raw)
+          h = symbolize_top(raw)
+          validate!(h)
+          h
+        end
+
+        def self.validate!(hash)
+          errors = []
+          SCHEMA.each do |key, spec|
+            value = hash[key]
+            if spec[:required] && value.nil?
+              errors << {path: key.to_s, message: "required"}
+              next
+            end
+            next if value.nil?
+            if spec[:type] && !value.is_a?(spec[:type])
+              errors << {path: key.to_s, message: "expected #{spec[:type]}, got #{value.class}"}
+              next
+            end
+            if spec[:in] && !spec[:in].include?(value)
+              errors << {path: key.to_s, message: "must be one of #{spec[:in].inspect}"}
+              next
+            end
+          end
+          raise ValidationError.new(errors) unless errors.empty?
+          hash
+        end
+
+        # @param hash [Hash{Symbol=>Object}] result of #load_yaml
+        # @param overrides [Hash] CLI flags that take precedence over YAML
+        # @return [Config]
+        def self.build(hash, overrides: {})
+          listen_specs = build_listen_specs(hash, overrides)
+          policy_block = hash[:policy] || {}
+          cache_block = hash[:cache] || {}
+          logging_block = hash[:logging] || {}
+          limits_block = hash[:limits] || {}
+          control_block = hash[:control] || {}
+
+          limits = build_limits(limits_block, overrides)
+          initial_snapshot = build_initial_snapshot(policy_block, overrides)
+          root_hints = build_root_hints(hash[:upstream] || {}, overrides)
+
+          new(
+            hash,
+            listen_specs: listen_specs,
+            limits: limits,
+            initial_snapshot: initial_snapshot,
+            root_hints: root_hints,
+            iterator_count: overrides[:iterator_count] || hash.dig(:engine, :iterator_count),
+            workers_per_listener: overrides[:workers] || (hash[:listen] && hash[:listen][:workers_per_listener]),
+            worker_local_size: cache_block[:worker_local_size] || 1000,
+            cache_max_entries: cache_block[:max_entries] || 100_000,
+            refresh_interval: policy_block[:refresh_interval] || 86400,
+            log_level: (overrides[:log_level] || logging_block[:level] || "info").to_sym,
+            control_socket: control_block[:ipc_socket] || DEFAULT_CONTROL_SOCKET,
+            engine: overrides[:engine] || hash[:engine] || "ractor"
+          )
+        end
+
+        def self.build_listen_specs(hash, overrides)
+          if overrides[:listen]
+            return parse_listen_entry(:udp, overrides[:listen]) + parse_listen_entry(:tcp, overrides[:listen])
+          end
+          listen_block = hash[:listen] || {}
+          specs = []
+          Array(listen_block[:udp] || []).each { |entry| specs.concat(parse_listen_entry(:udp, entry)) }
+          Array(listen_block[:tcp] || []).each { |entry| specs.concat(parse_listen_entry(:tcp, entry)) }
+          specs.empty? ? [{transport: :udp, host: "127.0.0.1", port: 5353}, {transport: :tcp, host: "127.0.0.1", port: 5353}] : specs
+        end
+
+        def self.parse_listen_entry(transport, entry)
+          host, port = entry.to_s.rpartition(":").then { |h, _, p| [h.empty? ? nil : h, p] }
+          host = host.tr("[]", "") if host
+          [{transport: transport, host: host || "127.0.0.1", port: Integer(port)}]
+        end
+
+        def self.build_limits(limits_block, _overrides)
+          base = Carbuncle::Resolver::Shared::LIMITS_V0
+          return base if limits_block.empty?
+          Carbuncle::Resolver::Shared::Limits.new(**base.to_h.merge(limits_block))
+        end
+
+        def self.build_initial_snapshot(policy_block, overrides)
+          sources = []
+          if overrides[:blocklists]
+            sources.concat(overrides[:blocklists])
+          elsif policy_block[:blocklists]
+            Array(policy_block[:blocklists]).each do |entry|
+              # In Phase 1 each blocklist entry is a Hash {type:, path:}; URL fetching is wired separately.
+              sources << (entry.is_a?(Hash) ? entry : {type: :plain, path: entry})
+            end
+          end
+          allowlist = nil
+          if overrides[:allowlist_path]
+            allowlist = {path: overrides[:allowlist_path]}
+          elsif policy_block[:allowlist_file]
+            allowlist = {path: policy_block[:allowlist_file]}
+          end
+          block_mode = (overrides[:block_mode] || policy_block[:block_mode] || "nxdomain").to_sym
+          Carbuncle::Resolver::Pure::Policy.load(sources: sources, allowlist: allowlist, block_mode: block_mode)
+        end
+
+        def self.build_root_hints(_upstream_block, overrides)
+          if overrides[:root_hints_path]
+            Carbuncle::Resolver::Reference::CLI.load_root_hints(overrides[:root_hints_path])
+          else
+            []
+          end
+        end
+
+        def self.stringify_keys(obj)
+          case obj
+          when Hash then obj.transform_keys(&:to_s).transform_values { |v| stringify_keys(v) }
+          when Array then obj.map { |v| stringify_keys(v) }
+          else obj
+          end
+        end
+
+        def self.symbolize_top(obj)
+          case obj
+          when Hash then obj.transform_keys(&:to_sym).transform_values { |v| symbolize_top(v) }
+          when Array then obj.map { |v| symbolize_top(v) }
+          else obj
+          end
+        end
+      end
+    end
+  end
+end

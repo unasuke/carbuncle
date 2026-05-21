@@ -1,0 +1,76 @@
+module Carbuncle
+  module Resolver
+    module Engines
+      module Ractor
+        module Messages
+          class Query < Data
+            attr_reader txid: Integer
+            attr_reader qname: String
+            attr_reader qtype: Integer
+            attr_reader qclass: Integer
+            attr_reader flags: Integer
+            attr_reader edns_opts: untyped
+            attr_reader client_addr: String
+            attr_reader transport: Symbol
+            attr_reader recv_at: Float
+            attr_reader listener_id: String
+            attr_reader correlation_id: String
+            def self.new: (
+              txid: Integer, qname: String, qtype: Integer, qclass: Integer,
+              flags: Integer, edns_opts: untyped, client_addr: String,
+              transport: Symbol, recv_at: Float,
+              listener_id: String, correlation_id: String
+            ) -> Query
+          end
+
+          class ResolveRequest < Data
+            attr_reader query: Carbuncle::Resolver::Pure::Wire::Message
+            attr_reader listener_id: String
+            attr_reader correlation_id: String
+            def self.new: (
+              query: Carbuncle::Resolver::Pure::Wire::Message,
+              listener_id: String,
+              correlation_id: String
+            ) -> ResolveRequest
+          end
+
+          class ResolveReply < Data
+            attr_reader listener_id: String
+            attr_reader correlation_id: String
+            attr_reader response_bytes: String
+            def self.new: (
+              listener_id: String,
+              correlation_id: String,
+              response_bytes: String
+            ) -> ResolveReply
+          end
+
+          class ValidateRequest < Data
+            attr_reader rrset: untyped
+            attr_reader rrsig: untyped
+            attr_reader dnskey_chain: untyped
+            attr_reader requester_id: String
+            def self.new: (
+              rrset: untyped, rrsig: untyped, dnskey_chain: untyped, requester_id: String
+            ) -> ValidateRequest
+          end
+
+          class TelemetryEvent < Data
+            attr_reader event: untyped
+            def self.new: (event: untyped) -> TelemetryEvent
+          end
+
+          class PolicyReload < Data
+            attr_reader reason: String
+            def self.new: (reason: String) -> PolicyReload
+          end
+
+          class CacheFlush < Data
+            attr_reader reason: String
+            def self.new: (reason: String) -> CacheFlush
+          end
+        end
+      end
+    end
+  end
+end

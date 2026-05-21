@@ -1,0 +1,23 @@
+module Carbuncle
+  module Resolver
+    module Engines
+      module Ractor
+        module ControlPlaneRactor
+          def self?.spawn: (
+            socket_path: String,
+            policy_gate: ::Ractor?,
+            cache: ::Ractor?,
+            telemetry: ::Ractor?
+          ) -> ::Ractor
+
+          def self?.handle_method: (
+            Hash[String, untyped],
+            ::Ractor?,
+            ::Ractor?,
+            ::Ractor?
+          ) -> Hash[Symbol, untyped]
+        end
+      end
+    end
+  end
+end

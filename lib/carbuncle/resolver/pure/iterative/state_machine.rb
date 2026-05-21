@@ -37,11 +37,16 @@ module Carbuncle
         # @param query [Wire::Message]
         # @param limits [Shared::Limits]
         # @param root_hints [Array<NSCandidate>]
+        # @param qname_minimization [Boolean] true to enable RFC 9156 QNAME
+        #   minimization (Phase 1 RactorEngine default). false (the historical
+        #   default) keeps the State at "final stage" so the outgoing query is
+        #   always the full qname — compatible with Phase 0 SyncDriver and tests.
         # @return [State]
-        def self.initial(query:, limits:, root_hints:)
+        def self.initial(query:, limits:, root_hints:, qname_minimization: false)
           q = query.questions.first
           raise ArgumentError, "no question" if q.nil?
           qname_lc = q.qname.downcase
+          initial_progress = qname_minimization ? 0 : (qname_lc.chomp(".").split(".").length - 1)
           State.new(
             client_query: query,
             qname: qname_lc,
@@ -50,7 +55,7 @@ module Carbuncle
             current_ns_candidates: root_hints.dup.freeze,
             tried_ns: [].freeze,
             cname_chain: [].freeze,
-            minimization_progress: 0,
+            minimization_progress: initial_progress,
             pending_validation: nil,
             expected_case: nil,
             depth: 0,
@@ -63,6 +68,27 @@ module Carbuncle
             last_sent_tx: nil,
             inflight_addr: nil
           )
+        end
+
+        # Derive the (qname, qtype) the resolver should send for the current
+        # minimization step. Intermediate stages truncate the qname to the
+        # rightmost (progress + 1) labels and use NS qtype; the final stage
+        # uses the full qname and the client-supplied qtype.
+        # @return [Array(String, Integer)]
+        def self.outgoing_question(state)
+          full_labels = state.qname.chomp(".").split(".")
+          progress = state.minimization_progress
+          if progress >= full_labels.length - 1
+            [state.qname, state.qtype]
+          else
+            labels = full_labels.last(progress + 1)
+            ["#{labels.join(".")}.", Wire::TYPE[:NS]]
+          end
+        end
+
+        def self.intermediate_stage?(state)
+          full_labels = state.qname.chomp(".").split(".")
+          state.minimization_progress < full_labels.length - 1
         end
 
         # Decide the next effect descriptor based on the current State.
@@ -110,7 +136,8 @@ module Carbuncle
           raise ArgumentError, "need >= 4 random bytes" if bytes.bytesize < 4
           tx = bytes.byteslice(0, 2).unpack1("n")
           entropy = bytes.byteslice(4, bytes.bytesize - 4) || +""
-          expected_case = randomize_case(state.qname, entropy)
+          outgoing_qname, outgoing_qtype = outgoing_question(state)
+          expected_case = randomize_case(outgoing_qname, entropy)
           next_candidate = pick_candidate(state)
           if next_candidate.nil?
             return state.with(phase: :failed, final: :servfail)
@@ -119,7 +146,7 @@ module Carbuncle
             # Need to resolve NS address first; Phase 0 simplification: skip such candidate.
             return apply_random_bytes(advance_past_candidate(state), bytes)
           end
-          packet = build_query_packet(tx, expected_case, state.qtype, state.qclass)
+          packet = build_query_packet(tx, expected_case, outgoing_qtype, state.qclass)
           state.with(
             expected_case: expected_case,
             last_sent_tx: tx,
@@ -150,8 +177,11 @@ module Carbuncle
           end
           q = msg.questions.first
           # Compare raw byte form for 0x20 case-randomization check (codec preserves
-          # Question.qname case on decode). Type must also match the outgoing query.
-          if q.nil? || q.qname != state.expected_case || q.qtype != state.qtype
+          # Question.qname case on decode). The expected qtype comes from
+          # outgoing_question — for QMin intermediate stages this is NS, not the
+          # client-supplied state.qtype.
+          _, outgoing_qtype = outgoing_question(state)
+          if q.nil? || q.qname != state.expected_case || q.qtype != outgoing_qtype
             return retry_or_fallback(state, reason: :case_or_question_mismatch)
           end
 
@@ -199,6 +229,17 @@ module Carbuncle
         def self.fail_response(state, rcode_symbol)
           rcode = Wire::RCODE.fetch(rcode_symbol)
           build_response(state, rcode: rcode, answers: [], authority: [], additional: [])
+        end
+
+        # Build a fail Message from a query alone (no State). Used by RactorEngine's
+        # Listener and SyncDriver-style code when rate_limited / fetch_limit_timeout /
+        # FORMERR happens before iteration begins, so building a State is overkill.
+        # @param query [Wire::Message]
+        # @param rcode_symbol [:servfail | :nxdomain | :formerr | :refused]
+        # @return [Wire::Message]
+        def self.fail_response_for_query(query, rcode_symbol)
+          rcode = Wire::RCODE.fetch(rcode_symbol)
+          response_skeleton(query, rcode: rcode)
         end
 
         # Construct a block response Message from a client query + policy decision.
@@ -409,11 +450,16 @@ module Carbuncle
           if remaining_budget < 0
             return state.with(phase: :failed, final: :servfail)
           end
+          # QMin: advance one progress label every time an intermediate stage
+          # produced a referral. At final stage the progress stays put so we
+          # continue iterating the same qname/qtype against the deeper NS.
+          new_progress = intermediate_stage?(state) ? state.minimization_progress + 1 : state.minimization_progress
           state.with(
             current_ns_candidates: candidates.freeze,
             tried_ns: [].freeze,
             depth: new_depth,
             sidequery_budget: remaining_budget,
+            minimization_progress: new_progress,
             expected_case: nil,
             phase: :need_clock
           )

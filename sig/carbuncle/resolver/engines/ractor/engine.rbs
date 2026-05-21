@@ -1,0 +1,45 @@
+module Carbuncle
+  module Resolver
+    module Engines
+      module Ractor
+        class Engine < Carbuncle::Resolver::Engines::Base
+          DEFAULT_ITERATOR_FACTOR: Integer
+          DEFAULT_LISTENER_WORKERS_PER_LISTENER: untyped
+          DEFAULT_WL_CACHE_SIZE: Integer
+          DEFAULT_CACHE_SIZE: Integer
+
+          attr_reader config: untyped
+
+          @config: untyped
+          @ractors: Hash[Symbol, untyped]
+          @supervisor: Carbuncle::Resolver::Engines::Ractor::Supervisor?
+          @stop_queue: Queue
+          @stopped: bool
+          @started_at: Float?
+
+          def initialize: (untyped) -> void
+          def start: () -> void
+          def stop: () -> void
+          def stats: () -> Hash[Symbol, untyped]
+          def reload_policy: () -> void
+          def flush_cache: () -> void
+
+          private
+          def shutdown_sequence: () -> void
+          def install_signal_traps: () -> void
+          def monotonic: () -> Float
+          def limits: () -> Carbuncle::Resolver::Shared::Limits
+          def log_level: () -> Symbol
+          def iterator_count: () -> Integer
+          def workers_per_listener: () -> Integer
+          def wl_cache_size: () -> Integer
+          def cache_size: () -> Integer
+          def refresh_interval: () -> Integer
+          def initial_snapshot: () -> Carbuncle::Resolver::Pure::Policy::Snapshot
+          def root_hints: () -> Array[Carbuncle::Resolver::Pure::Iterative::NSCandidate]
+          def listen_specs: () -> Array[Hash[Symbol, untyped]]
+        end
+      end
+    end
+  end
+end

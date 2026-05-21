@@ -1,0 +1,18 @@
+module Carbuncle
+  module Resolver
+    module Engines
+      module Ractor
+        class WorkerLocalCache
+          @capacity: Integer
+          @lru: Carbuncle::Resolver::Pure::Cache::LRU
+
+          def initialize: (capacity: Integer) -> void
+          def get: (Carbuncle::Resolver::Pure::Cache::Key, now: Float) -> Carbuncle::Resolver::Pure::Cache::Entry?
+          def put: (Carbuncle::Resolver::Pure::Cache::Key, Carbuncle::Resolver::Pure::Cache::Entry) -> nil
+          def flush!: () -> void
+          def size: () -> Integer
+        end
+      end
+    end
+  end
+end

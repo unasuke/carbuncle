@@ -1,0 +1,36 @@
+module Carbuncle
+  module Resolver
+    module Pure
+      module Policy
+        module Fetcher
+          DEFAULT_OPEN_TIMEOUT: Integer
+          DEFAULT_READ_TIMEOUT: Integer
+
+          class Result < Data
+            attr_reader body: String?
+            attr_reader etag: String?
+            attr_reader last_modified: String?
+            attr_reader status: Symbol
+            def self.new: (body: String?, etag: String?, last_modified: String?, status: Symbol) -> Result
+          end
+
+          def self?.fetch: (
+            String url,
+            ?prior_etag: String?,
+            ?prior_last_modified: String?,
+            ?user_agent: String
+          ) -> Result
+        end
+
+        class FetchCache
+          @cache_dir: String?
+          def initialize: (String?) -> void
+          def read: (String) -> Hash[Symbol, untyped]?
+          def write: (String, body: String?, etag: String?, last_modified: String?, fetched_at: Numeric) -> bool
+          private
+          def key: (String) -> String
+        end
+      end
+    end
+  end
+end

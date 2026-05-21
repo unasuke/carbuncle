@@ -1,0 +1,62 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require "carbuncle"
+require "optparse"
+
+overrides = {
+  blocklists: []
+}
+config_path = nil
+options = OptionParser.new do |o|
+  o.banner = "usage: carbuncle-resolver [options]"
+  o.on("--config PATH", "YAML config file") { |v| config_path = v }
+  o.on("--engine NAME", %w[ractor], "engine (ractor only in Phase 1)") { |v| overrides[:engine] = v }
+  o.on("--listen HOST:PORT", "override listen") { |v| overrides[:listen] = v }
+  o.on("--workers N", Integer, "workers per Listener") { |v| overrides[:workers] = v }
+  o.on("--iterators N", Integer, "iterator count") { |v| overrides[:iterator_count] = v }
+  o.on("--root-hints PATH", "BIND root hints file") { |v| overrides[:root_hints_path] = v }
+  o.on("--blocklist TYPE:PATH", "blocklist source (hosts|adblock|plain)") do |v|
+    type, path = v.split(":", 2)
+    raise OptionParser::InvalidArgument, "--blocklist requires TYPE:PATH" unless type && path && !path.empty?
+    raise OptionParser::InvalidArgument, "unknown TYPE: #{type}" unless %w[hosts adblock plain].include?(type)
+    overrides[:blocklists] << {type: type.to_sym, path: path}
+  end
+  o.on("--allowlist PATH") { |v| overrides[:allowlist_path] = v }
+  o.on("--block-mode MODE", %w[nxdomain null refused]) { |v| overrides[:block_mode] = v }
+  o.on("--log-level LEVEL", %w[debug info warn error]) { |v| overrides[:log_level] = v }
+  o.on("--version") do
+    puts Carbuncle::VERSION
+    exit 0
+  end
+  o.on("--help") do
+    puts o
+    exit 0
+  end
+end
+
+begin
+  options.parse!(ARGV)
+rescue OptionParser::ParseError => e
+  warn "carbuncle-resolver: #{e.message}"
+  warn options
+  exit 2
+end
+
+raw = if config_path
+  Carbuncle::Resolver::Shared::Config.load_yaml(config_path)
+else
+  {}
+end
+overrides[:blocklists] = nil if overrides[:blocklists].empty?
+
+config = Carbuncle::Resolver::Shared::Config.build(raw, overrides: overrides.compact)
+
+engine = case config.engine
+when "ractor"
+  Carbuncle::Resolver::Engines::Ractor::Engine.new(config)
+else
+  abort "unsupported engine: #{config.engine.inspect}"
+end
+
+engine.start

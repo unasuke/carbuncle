@@ -1,0 +1,14 @@
+module Carbuncle
+  module Resolver
+    module Engines
+      class Base
+        def initialize: (untyped config) -> void
+        def start: () -> void
+        def stop: () -> void
+        def stats: () -> Hash[Symbol, untyped]
+        def reload_policy: () -> void
+        def flush_cache: () -> void
+      end
+    end
+  end
+end

@@ -26,6 +26,11 @@ module Carbuncle
 
     module Reference
     end
+
+    module Engines
+      module Ractor
+      end
+    end
   end
 end
 
@@ -39,7 +44,23 @@ require_relative "carbuncle/resolver/pure/cache/entry"
 require_relative "carbuncle/resolver/pure/cache/lru"
 require_relative "carbuncle/resolver/pure/policy/loader"
 require_relative "carbuncle/resolver/pure/policy/matcher"
+require_relative "carbuncle/resolver/pure/policy/fetcher"
 require_relative "carbuncle/resolver/pure/iterative/delegation"
 require_relative "carbuncle/resolver/pure/iterative/state_machine"
 require_relative "carbuncle/resolver/reference/sync_driver"
 require_relative "carbuncle/resolver/reference/cli"
+require_relative "carbuncle/resolver/engines/base"
+require_relative "carbuncle/resolver/engines/ractor/messages"
+require_relative "carbuncle/resolver/engines/ractor/token_bucket"
+require_relative "carbuncle/resolver/engines/ractor/telemetry_ractor"
+require_relative "carbuncle/resolver/engines/ractor/fetch_limiter"
+require_relative "carbuncle/resolver/engines/ractor/worker_local_cache"
+require_relative "carbuncle/resolver/engines/ractor/cache_ractor"
+require_relative "carbuncle/resolver/engines/ractor/policy_gate_ractor"
+require_relative "carbuncle/resolver/engines/ractor/validator_pool"
+require_relative "carbuncle/resolver/engines/ractor/iterator"
+require_relative "carbuncle/resolver/engines/ractor/listener"
+require_relative "carbuncle/resolver/engines/ractor/supervisor"
+require_relative "carbuncle/resolver/engines/ractor/control_plane_ractor"
+require_relative "carbuncle/resolver/engines/ractor/engine"
+require_relative "carbuncle/resolver/shared/config"

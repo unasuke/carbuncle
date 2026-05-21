@@ -1,0 +1,253 @@
+# frozen_string_literal: true
+
+require "securerandom"
+require "socket"
+
+module Carbuncle
+  module Resolver
+    module Engines
+      module Ractor
+        # Phase 1 spec §6.4 / §6.9 / §6.12 / §6.15.
+        # Iterator Ractor — wraps Pure::Iterative + WorkerLocalCache + the
+        # outbound UDP socket. One Iterator services one ResolveRequest at a
+        # time (matching the Listener's 1 socket 1 Ractor serial design, Q2).
+        #
+        # Inbound messages:
+        #   ResolveRequest                        → resolve and reply to Listener
+        #   [:snapshot, new_snapshot]             → swap policy snapshot
+        #   [:wl_cache_flush]                     → reset worker-local LRU
+        #   :stop                                 → exit
+        #
+        # Outbound messages (per request):
+        #   to Cache:    [:get,key,self], [:put,key,entry], [:iterate_failed,key]
+        #   to FetchLim: [:acquire,addr,self], [:release,addr]
+        #   to Telemetry [:increment, key], [:event, level, name, payload]
+        #   to Listener  ResolveReply
+        module Iterator
+          # @return [::Ractor]
+          def self.spawn(id:, limits:, root_hints:, cache:, fetch_limiter:, telemetry:, initial_snapshot:, wl_capacity: 1000)
+            ::Ractor.new(id, limits, root_hints, cache, fetch_limiter, telemetry, initial_snapshot, wl_capacity, name: "iterator-#{id}") do |iter_id, lim, hints, cache_r, fl_r, tel_r, snap, wl_cap|
+              snapshot = snap
+              wl_cache = Carbuncle::Resolver::Engines::Ractor::WorkerLocalCache.new(capacity: wl_cap)
+              # Mutable listener_id => Ractor map; populated by the Engine
+              # via [:register_listener, id, ractor] messages after spawn.
+              listener_pool = {}
+
+              loop do
+                msg = ::Ractor.receive
+                break if msg == :stop
+                case msg
+                when Carbuncle::Resolver::Engines::Ractor::Messages::ResolveRequest
+                  reply_bytes = ::Carbuncle::Resolver::Engines::Ractor::Iterator.handle_request(msg, snapshot, wl_cache, lim, hints, cache_r, fl_r, tel_r)
+                  listener = listener_pool[msg.listener_id]
+                  if listener
+                    listener << Carbuncle::Resolver::Engines::Ractor::Messages::ResolveReply.new(
+                      listener_id: msg.listener_id,
+                      correlation_id: msg.correlation_id,
+                      response_bytes: reply_bytes
+                    )
+                  end
+                when Array
+                  case msg.first
+                  when :snapshot
+                    snapshot = msg[1]
+                  when :wl_cache_flush
+                    wl_cache.flush!
+                  when :register_listener
+                    _, lid, ractor = msg
+                    listener_pool[lid] = ractor
+                  when :unregister_listener
+                    listener_pool.delete(msg[1])
+                  end
+                end
+              end
+            end
+          end
+
+          # @return [String] encoded response bytes
+          def self.handle_request(req, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r)
+            tel_r << [:increment, :queries_received] if tel_r
+            query = req.query
+            q = query.questions.first
+
+            if query.header.qd_count != 1 || q.nil?
+              tel_r << [:increment, :queries_servfail] if tel_r
+              return Pure::Wire.encode(Pure::Iterative.fail_response_for_query(query, :formerr))
+            end
+
+            decision = Pure::Policy.match(snapshot, q.qname)
+            if decision != :allow
+              tel_r << [:increment, :queries_blocked] if tel_r
+              blocked = Pure::Iterative.block_response(query: query, decision: decision)
+              return Pure::Wire.encode(blocked)
+            end
+
+            response = run_state_machine(query, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r)
+            Pure::Wire.encode(response)
+          rescue => e
+            tel_r << [:event, :error, "iterator.unexpected_error", {error_class: e.class.name, message: e.message}] if tel_r
+            Pure::Wire.encode(Pure::Iterative.fail_response_for_query(req.query, :servfail))
+          end
+
+          def self.run_state_machine(query, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r)
+            state = Pure::Iterative.initial(
+              query: query,
+              limits: limits,
+              root_hints: root_hints,
+              qname_minimization: true
+            )
+            deadline = monotonic + (limits.total_resolve_timeout_ms / 1000.0)
+            acquired_addrs = []
+            key = Pure::Cache::Key.new(name_lc: state.qname, qtype: state.qtype, qclass: state.qclass)
+            succeeded = false
+
+            begin
+              loop do
+                if monotonic > deadline
+                  tel_r << [:increment, :queries_servfail] if tel_r
+                  return Pure::Iterative.fail_response(state, :servfail)
+                end
+
+                action = Pure::Iterative.next_action(state)
+                case action.first
+                when :cache_lookup
+                  cache_key = action[1]
+                  now = monotonic
+                  entry = wl_cache.get(cache_key, now: now)
+                  if entry
+                    tel_r << [:increment, :cache_hits] if tel_r
+                    state = Pure::Iterative.apply_cache_hit(state, entry)
+                    next
+                  end
+                  cache_r << [:get, cache_key, ::Ractor.current]
+                  msg = ::Ractor.receive
+                  case msg.first
+                  when :cache_hit
+                    tel_r << [:increment, :cache_hits] if tel_r
+                    wl_cache.put(cache_key, msg[2])
+                    state = Pure::Iterative.apply_cache_hit(state, msg[2])
+                  when :wait
+                    drained = ::Ractor.receive
+                    if drained.first == :resolved
+                      tel_r << [:increment, :cache_hits] if tel_r
+                      wl_cache.put(cache_key, drained[2])
+                      state = Pure::Iterative.apply_cache_hit(state, drained[2])
+                    else
+                      tel_r << [:increment, :queries_servfail] if tel_r
+                      return Pure::Iterative.fail_response_for_query(query, :servfail)
+                    end
+                  when :iterate
+                    tel_r << [:increment, :cache_misses] if tel_r
+                    state = Pure::Iterative.apply_cache_hit(state, nil)
+                  end
+                when :now
+                  state = Pure::Iterative.apply_clock(state, monotonic)
+                when :random_bytes
+                  state = Pure::Iterative.apply_random_bytes(state, SecureRandom.bytes(action[1]))
+                when :query_ns
+                  addr, packet = action[1], action[2]
+                  addr_str = unwrap_addr(addr).first.to_s
+                  fl_r << [:acquire, addr_str, ::Ractor.current] if fl_r
+                  ::Ractor.receive if fl_r # :granted
+                  acquired_addrs << addr_str
+                  bytes = udp_send_recv(addr, packet, limits.upstream_timeout_ms)
+                  fl_r << [:release, addr_str] if fl_r
+                  acquired_addrs.delete(addr_str)
+                  state = Pure::Iterative.apply_response(state, bytes, addr)
+                when :done
+                  succeeded = true
+                  put_entry = build_cache_entry(query, action[1], limits, monotonic)
+                  cache_r << [:put, key, put_entry] if put_entry
+                  return action[1]
+                when :fail
+                  tel_r << [:increment, :queries_servfail] if tel_r && action[1] == :servfail
+                  return Pure::Iterative.fail_response(state, action[1])
+                else
+                  return Pure::Iterative.fail_response(state, :servfail)
+                end
+              end
+            ensure
+              if fl_r
+                acquired_addrs.each { |a|
+                  begin
+                    fl_r << [:release, a]
+                  rescue
+                    nil
+                  end
+                }
+              end
+              cache_r << [:iterate_failed, key] if !succeeded && !cache_r.nil?
+            end
+          end
+
+          def self.monotonic
+            Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          end
+
+          def self.unwrap_addr(addr)
+            if addr.respond_to?(:ip) && addr.respond_to?(:port)
+              [addr.ip, addr.port]
+            else
+              [addr, 53]
+            end
+          end
+
+          def self.udp_send_recv(addr, packet, timeout_ms)
+            ip, port = unwrap_addr(addr)
+            sock = UDPSocket.new(ip.ipv6? ? Socket::AF_INET6 : Socket::AF_INET)
+            sock.send(packet, 0, ip.to_s, port)
+            ready, = IO.select([sock], nil, nil, timeout_ms / 1000.0)
+            return nil unless ready
+            data, = sock.recvfrom(4096)
+            data
+          rescue
+            nil
+          ensure
+            begin
+              sock.close
+            rescue
+              nil
+            end
+          end
+
+          def self.build_cache_entry(query, response, limits, now)
+            return nil unless response.is_a?(Pure::Wire::Message)
+            q = query.questions.first
+            return nil unless q
+            rcode = response.header.rcode
+
+            if rcode == Pure::Wire::RCODE[:nxdomain] || (rcode == Pure::Wire::RCODE[:noerror] && response.answers.empty?)
+              soa = response.authority.find { |rr| rr.is_a?(Pure::Wire::RR::SOA) }
+              ttls = [limits.negative_max_ttl]
+              ttls << soa.minimum << soa.ttl if soa
+              Pure::Cache::Entry.new(
+                owner: q.qname,
+                type: q.qtype,
+                rdata: [].freeze,
+                ttl: ttls.min,
+                inserted_at: now,
+                dnssec_state: :indeterminate,
+                rrsig: nil,
+                negative: true,
+                negative_soa: soa
+              )
+            elsif rcode == Pure::Wire::RCODE[:noerror] && !response.answers.empty?
+              ttl = [response.answers.map(&:ttl).min, limits.positive_max_ttl].min
+              Pure::Cache::Entry.new(
+                owner: q.qname,
+                type: q.qtype,
+                rdata: response.answers,
+                ttl: ttl,
+                inserted_at: now,
+                dnssec_state: :indeterminate,
+                rrsig: nil,
+                negative: false,
+                negative_soa: nil
+              )
+            end
+          end
+        end
+      end
+    end
+  end
+end

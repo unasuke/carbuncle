@@ -1,0 +1,12 @@
+module Carbuncle
+  module Resolver
+    module Engines
+      module Ractor
+        module TelemetryRactor
+          KNOWN_KEYS: Array[Symbol]
+          def self?.spawn: (?level: Symbol) -> ::Ractor
+        end
+      end
+    end
+  end
+end

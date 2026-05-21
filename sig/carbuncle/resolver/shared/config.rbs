@@ -1,0 +1,57 @@
+module Carbuncle
+  module Resolver
+    module Shared
+      class Config
+        DEFAULT_CONTROL_SOCKET: String
+        DEFAULT_CACHE_DIR: String
+        SCHEMA: Hash[Symbol, Hash[Symbol, untyped]]
+
+        attr_reader raw: Hash[Symbol, untyped]
+        attr_reader listen_specs: Array[Hash[Symbol, untyped]]
+        attr_reader limits: Carbuncle::Resolver::Shared::Limits
+        attr_reader initial_snapshot: Carbuncle::Resolver::Pure::Policy::Snapshot
+        attr_reader root_hints: Array[Carbuncle::Resolver::Pure::Iterative::NSCandidate]
+        attr_reader iterator_count: Integer?
+        attr_reader workers_per_listener: Integer?
+        attr_reader worker_local_size: Integer
+        attr_reader cache_max_entries: Integer
+        attr_reader refresh_interval: Integer
+        attr_reader log_level: Symbol
+        attr_reader control_socket: String
+        attr_reader engine: String
+
+        def initialize: (
+          Hash[Symbol, untyped],
+          listen_specs: Array[Hash[Symbol, untyped]],
+          limits: Carbuncle::Resolver::Shared::Limits,
+          initial_snapshot: Carbuncle::Resolver::Pure::Policy::Snapshot,
+          root_hints: Array[Carbuncle::Resolver::Pure::Iterative::NSCandidate],
+          iterator_count: Integer?,
+          workers_per_listener: Integer?,
+          worker_local_size: Integer,
+          cache_max_entries: Integer,
+          refresh_interval: Integer,
+          log_level: Symbol,
+          control_socket: String,
+          engine: String
+        ) -> void
+
+        class ValidationError < StandardError
+          attr_reader errors: Array[Hash[Symbol, String]]
+          def initialize: (Array[Hash[Symbol, String]]) -> void
+        end
+
+        def self.load_yaml: (String) -> Hash[Symbol, untyped]
+        def self.validate!: (Hash[Symbol, untyped]) -> Hash[Symbol, untyped]
+        def self.build: (Hash[Symbol, untyped], ?overrides: Hash[Symbol, untyped]) -> Config
+        def self.build_listen_specs: (Hash[Symbol, untyped], Hash[Symbol, untyped]) -> Array[Hash[Symbol, untyped]]
+        def self.parse_listen_entry: (Symbol, String) -> Array[Hash[Symbol, untyped]]
+        def self.build_limits: (Hash[Symbol, untyped], Hash[Symbol, untyped]) -> Carbuncle::Resolver::Shared::Limits
+        def self.build_initial_snapshot: (Hash[Symbol, untyped], Hash[Symbol, untyped]) -> Carbuncle::Resolver::Pure::Policy::Snapshot
+        def self.build_root_hints: (Hash[Symbol, untyped], Hash[Symbol, untyped]) -> Array[Carbuncle::Resolver::Pure::Iterative::NSCandidate]
+        def self.stringify_keys: (untyped) -> untyped
+        def self.symbolize_top: (untyped) -> untyped
+      end
+    end
+  end
+end

@@ -1,0 +1,41 @@
+module Carbuncle
+  module Resolver
+    module Engines
+      module Ractor
+        module Iterator
+          def self?.spawn: (
+            id: Integer | String,
+            limits: Carbuncle::Resolver::Shared::Limits,
+            root_hints: Array[Carbuncle::Resolver::Pure::Iterative::NSCandidate],
+            cache: ::Ractor,
+            fetch_limiter: ::Ractor?,
+            telemetry: ::Ractor?,
+            initial_snapshot: Carbuncle::Resolver::Pure::Policy::Snapshot,
+            ?wl_capacity: Integer,
+            listeners: Hash[String, ::Ractor]
+          ) -> ::Ractor
+
+          def self?.handle_request: (
+            untyped,
+            Carbuncle::Resolver::Pure::Policy::Snapshot,
+            Carbuncle::Resolver::Engines::Ractor::WorkerLocalCache,
+            Carbuncle::Resolver::Shared::Limits,
+            Array[Carbuncle::Resolver::Pure::Iterative::NSCandidate],
+            ::Ractor,
+            ::Ractor?,
+            ::Ractor?
+          ) -> String
+
+          def self?.monotonic: () -> Float
+          def self?.unwrap_addr: (untyped) -> [IPAddr, Integer]
+          def self?.udp_send_recv: (untyped, String, Integer) -> String?
+          def self?.build_cache_entry: (Carbuncle::Resolver::Pure::Wire::Message, untyped, Carbuncle::Resolver::Shared::Limits, Float) -> Carbuncle::Resolver::Pure::Cache::Entry?
+        end
+
+        module ValidatorPool
+          def self?.spawn: (?count: Integer?) -> untyped
+        end
+      end
+    end
+  end
+end

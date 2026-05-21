@@ -1,0 +1,11 @@
+module Carbuncle
+  module Resolver
+    module Engines
+      module Ractor
+        module FetchLimiter
+          def self?.spawn: (limit: Integer) -> ::Ractor
+        end
+      end
+    end
+  end
+end

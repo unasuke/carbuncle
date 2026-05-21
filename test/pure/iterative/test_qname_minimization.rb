@@ -1,0 +1,121 @@
+# frozen_string_literal: true
+
+require "test_helper"
+
+class TestQnameMinimization < Minitest::Test
+  W = Carbuncle::Resolver::Pure::Wire
+  I = Carbuncle::Resolver::Pure::Iterative
+  S = Carbuncle::Resolver::Shared
+
+  def root_hints
+    [I::NSCandidate.new(
+      name: "a.root-servers.test.",
+      addr: IPAddr.new("127.0.0.1").freeze,
+      ttl: 3600,
+      zone_cut: "."
+    )]
+  end
+
+  def initial_with_qmin(qname)
+    query = WireBuilder.query(qname: qname, qtype: W::TYPE[:A])
+    I.initial(query: query, limits: S::LIMITS_V0, root_hints: root_hints, qname_minimization: true)
+  end
+
+  def initial_without_qmin(qname)
+    query = WireBuilder.query(qname: qname, qtype: W::TYPE[:A])
+    I.initial(query: query, limits: S::LIMITS_V0, root_hints: root_hints, qname_minimization: false)
+  end
+
+  def test_default_initial_is_legacy_full_qname
+    state = initial_without_qmin("a.b.c.example.com.")
+    name, type = I.outgoing_question(state)
+    assert_equal "a.b.c.example.com.", name
+    assert_equal W::TYPE[:A], type
+    refute I.intermediate_stage?(state)
+  end
+
+  def test_qmin_initial_starts_at_first_label
+    state = initial_with_qmin("a.b.c.example.com.")
+    name, type = I.outgoing_question(state)
+    assert_equal "com.", name
+    assert_equal W::TYPE[:NS], type
+    assert I.intermediate_stage?(state)
+  end
+
+  def test_qmin_progresses_label_by_label
+    state = initial_with_qmin("a.b.c.example.com.")
+    assert_equal "com.", I.outgoing_question(state)[0]
+
+    progressed = state.with(minimization_progress: 1)
+    assert_equal "example.com.", I.outgoing_question(progressed)[0]
+    assert_equal W::TYPE[:NS], I.outgoing_question(progressed)[1]
+
+    progressed = state.with(minimization_progress: 2)
+    assert_equal "c.example.com.", I.outgoing_question(progressed)[0]
+
+    progressed = state.with(minimization_progress: 3)
+    assert_equal "b.c.example.com.", I.outgoing_question(progressed)[0]
+  end
+
+  def test_qmin_final_stage_uses_original_qtype
+    state = initial_with_qmin("a.b.c.example.com.")
+    final = state.with(minimization_progress: 4) # full_labels.length - 1 == 4
+    name, type = I.outgoing_question(final)
+    assert_equal "a.b.c.example.com.", name
+    assert_equal W::TYPE[:A], type
+    refute I.intermediate_stage?(final)
+  end
+
+  def test_qmin_single_label_skips_minimization
+    # A single-label qname has no intermediate stages
+    state = initial_with_qmin("localhost.")
+    refute I.intermediate_stage?(state), "single-label qname should not have intermediate QMin stages"
+    name, type = I.outgoing_question(state)
+    assert_equal "localhost.", name
+    assert_equal W::TYPE[:A], type
+  end
+
+  def test_qmin_apply_random_bytes_uses_minimized_qname
+    state = initial_with_qmin("sub.example.com.")
+    state = I.apply_cache_hit(state, nil)
+    state = I.apply_clock(state, 1.0)
+    state = I.apply_random_bytes(state, "\x00".b * 18)
+
+    # expected_case should be a case-randomized "com." (length 4 characters + "." => "com.")
+    assert_equal "com.".bytesize, state.expected_case.bytesize
+    assert_equal "com.", state.expected_case.downcase
+    # The encoded packet must carry NS qtype, not A
+    decoded = W.decode(state.pending[:packet])
+    assert_equal "com.", decoded.questions.first.qname.downcase
+    assert_equal W::TYPE[:NS], decoded.questions.first.qtype
+  end
+
+  def test_qmin_progress_advances_after_referral
+    # Simulate the resolver receiving a referral for "com." at root.
+    # After descend_referral, intermediate_stage? was true so progress should advance.
+    state = initial_with_qmin("example.com.")
+    state = I.apply_cache_hit(state, nil)
+    state = I.apply_clock(state, 1.0)
+    state = I.apply_random_bytes(state, "\x00".b * 18)
+
+    referral = W::Message.new(
+      header: W::Header.new(
+        id: state.last_sent_tx, qr: 1, opcode: 0, aa: 0, tc: 0, rd: 0, ra: 0,
+        z: 0, ad: 0, cd: 0, rcode: 0,
+        qd_count: 1, an_count: 0, ns_count: 1, ar_count: 1
+      ),
+      questions: [W::Question.new(qname: state.expected_case, qtype: W::TYPE[:NS], qclass: W::CLASS_IN)].freeze,
+      answers: [].freeze,
+      authority: [W::RR::NS.new(name: "com.", ttl: 3600, nsdname: "a.gtld.com.")].freeze,
+      additional: [W::RR::A.new(name: "a.gtld.com.", ttl: 3600, addr: IPAddr.new("192.5.6.30").freeze)].freeze,
+      edns: nil
+    )
+    after = I.apply_response(state, W.encode(referral), state.inflight_addr)
+    refute_equal :failed, after.phase
+    assert_equal 1, after.minimization_progress
+    # Now next outgoing should be the final stage with original qtype A
+    name, type = I.outgoing_question(after)
+    assert_equal "example.com.", name
+    assert_equal W::TYPE[:A], type
+  end
+end

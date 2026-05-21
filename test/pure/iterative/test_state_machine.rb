@@ -71,4 +71,22 @@ class TestIterativeStateMachine < Minitest::Test
     assert_equal W::RCODE[:servfail], msg.header.rcode
     assert_equal query.header.id, msg.header.id
   end
+
+  def test_fail_response_for_query_no_state_needed
+    q = query
+    msg = I.fail_response_for_query(q, :refused)
+    assert_equal W::RCODE[:refused], msg.header.rcode
+    assert_equal q.header.id, msg.header.id
+    assert_equal 1, msg.header.qr
+    assert_equal 1, msg.header.ra
+    assert_empty msg.answers
+  end
+
+  def test_fail_response_for_query_supports_all_rcodes
+    q = query
+    [:servfail, :nxdomain, :formerr, :refused].each do |sym|
+      msg = I.fail_response_for_query(q, sym)
+      assert_equal W::RCODE[sym], msg.header.rcode, "rcode mismatch for #{sym}"
+    end
+  end
 end

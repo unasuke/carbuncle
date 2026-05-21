@@ -1,0 +1,14 @@
+module Carbuncle
+  module Resolver
+    module Engines
+      module Ractor
+        module PolicyGateRactor
+          def self?.spawn: (
+            initial_snapshot: Carbuncle::Resolver::Pure::Policy::Snapshot,
+            ?refresh_interval: Integer
+          ) -> ::Ractor
+        end
+      end
+    end
+  end
+end

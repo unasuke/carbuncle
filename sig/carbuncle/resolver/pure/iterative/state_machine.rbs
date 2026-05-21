@@ -56,7 +56,7 @@ module Carbuncle
           def with: (**untyped) -> State
         end
 
-        def self.initial: (query: Wire::Message, limits: Shared::Limits, root_hints: Array[NSCandidate]) -> State
+        def self.initial: (query: Wire::Message, limits: Shared::Limits, root_hints: Array[NSCandidate], ?qname_minimization: bool) -> State
         def self.next_action: (State) -> effect
         def self.apply_cache_hit: (State, Cache::Entry?) -> State
         def self.apply_clock: (State, Float) -> State
@@ -64,8 +64,11 @@ module Carbuncle
         def self.apply_response: (State, String?, untyped) -> State
         def self.apply_dnssec_result: (State, untyped) -> State
         def self.fail_response: (State, Symbol) -> Wire::Message
+        def self.fail_response_for_query: (Wire::Message, Symbol) -> Wire::Message
         def self.block_response: (query: Wire::Message, decision: Symbol) -> Wire::Message
         def self.response_skeleton: (Wire::Message, rcode: Integer, ?answers: Array[untyped], ?authority: Array[untyped], ?additional: Array[untyped]) -> Wire::Message
+        def self.outgoing_question: (State) -> [String, Integer]
+        def self.intermediate_stage?: (State) -> bool
       end
     end
   end
