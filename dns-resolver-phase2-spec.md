@@ -7,7 +7,7 @@
 >
 > 本 spec は design doc §16 に従う。
 >
-> **Current Status**: interview 完了 (rounds 1〜7、Q1〜Q28)。§12 は実装フォーマット (Deliverables checklist + Updates) に切り替え済み。
+> **Current Status**: Implementation in progress (2026-05-23 〜)。P2-S1 (sqlite3 + Ractor) spike を先行実行中。詳細は §12。
 
 ---
 
@@ -36,7 +36,7 @@ design doc §10 Phase 2 を細分化:
 
 1. `bundle exec rake test` で `test/shared/test_telemetry_db.rb` / `test/engines/ractor/test_telemetry_query_events.rb` / `test/control/**` を含む全テストが green (Phase 1.5 で追加した conformance も継続 green)
 2. `bundle exec rake standard` clean
-3. `bundle exec rake steep` clean (strict profile、Phase 1.5 で昇格済み前提)
+3. `bundle exec rake steep` clean (**Phase 1.5 で strict 化を試行 → 249 errors を観測、Phase 1.5 後続 4 PR に再延期**。Phase 2 中は **lenient + `:information` 降格を維持**。Phase 1.5 spec §6.8 / `Steepfile` 冒頭 docstring 参照)
 4. `bundle exec rake control:smoke` が 6 メソッドすべて 200 相当の正常応答を返す
 5. **手動運用 (Q13 / Q27 確定)**: 家庭内 LAN で resolver を secondary DNS に設定 → 7 日間連続稼働、再起動 0 回、SERVFAIL 率 < 0.1%、**SQLite ファイルサイズ < 1 GB** (30 日 retention 適用後の予測値、実測値は `docs/phase2-dogfood.md` に記録)
 6. `deploy/systemd/carbuncle-resolver.service` で systemd 起動 + `journalctl -u carbuncle-resolver` で JSON ログ確認
@@ -701,15 +701,15 @@ dogfooding 期間中に incident が出たら隔週 Phase 2 を伸ばす。Phase
 
 ## 12. Current Status
 
-**Interview complete (rounds 1–7, Q1–Q28, 2026-05-22).** 実装フォーマットに切り替え済み。実装者は以下の Checklist を更新しながら進め、設計上の発見や追加 ADR は Updates に追記すること。
+**Implementation in progress (2026-05-23 〜).** P2-S1 (sqlite3 + Ractor 互換性) を先行実行中。Phase 1.5 で Steep strict 化を後続 PR に再延期したため、本 spec §2.3 は lenient + `:information` 降格のままを正と読み替える (§2 参照)。実装者は以下の Checklist を更新しながら進め、設計上の発見や追加 ADR は Updates に追記すること。
 
 ### Deliverables checklist
 
 Telemetry SQLite:
 - [ ] `lib/carbuncle/resolver/shared/telemetry_db.rb` (Q1 / Q2 / Q16 / Q17 / Q18 / Q22) — PRAGMA、partition + index 作成、stats_hourly UPSERT + provisional、retention sweep
 - [ ] `lib/carbuncle/resolver/shared/telemetry_writer.rb` (row 構築ヘルパ)
-- [ ] `lib/carbuncle/resolver/engines/ractor/telemetry_ractor.rb` 拡張 — `:record_query` / `:rollup` / `:retention_sweep` ハンドラ + 2 本の Thread (rollup, sweep)
-- [ ] P2-S1 スパイク (sqlite3 + Ractor) — Phase 2 着手直後に先行 (§9)
+- [ ] `lib/carbuncle/resolver/engines/ractor/telemetry_ractor.rb` 拡張 — `:record_query` / `:rollup` / `:retention_sweep` ハンドラ + 2 本の Thread (rollup, sweep)。**ADR-026 により設計変更**: SQLite には直接触らず `Ractor.yield [:db_write, row]` で main thread の writer Thread に流す
+- [x] P2-S1 スパイク (sqlite3 + Ractor) — Phase 2 着手直後に先行 (§9)。**結果**: sqlite3 2.9.4 は Ractor 内で open 不可、ADR-026 で「main thread Thread 所有 + TelemetryRactor relay」設計を採用
 
 Telemetry events:
 - [ ] `Engines::Ractor::Messages::ResolveReply` を decision / cache / dnssec_state / upstream / rcode で拡張 (Q21)
@@ -739,7 +739,7 @@ deploy / exe:
 - [ ] `deploy/systemd/carbuncle-resolver.tmpfiles`
 
 スパイク:
-- [ ] P2-S1 (sqlite3 + Ractor) — `spikes/phase2/p2_s1.md`
+- [x] P2-S1 (sqlite3 + Ractor) — `spikes/phase2/p2_s1.md` (2026-05-23 完了。Ractor 内 SQLite 不可と判明、ADR-026 でフォールバック確定)
 - [ ] P2-S2 (systemd sandbox + audit syscalls) — `spikes/phase2/p2_s2.md` (Q28)
 
 テスト:
@@ -760,12 +760,12 @@ ADR (design doc 更新):
 - [ ] ADR-023 (retention sweep = Telemetry Ractor 内 Thread) — Q1
 - [ ] ADR-024 (rollup = 1h batch + 5m provisional) — Q2
 - [ ] ADR-025 (token auth = 接続 1 行目 `auth: Bearer`) — Q4
-- [ ] ADR-026 (sqlite3 Ractor 戦略) — P2-S1 結果反映
+- [x] ADR-026 (sqlite3 Ractor 戦略 = main thread Thread 所有 + TelemetryRactor relay) — P2-S1 結果反映 (2026-05-23)
 
 完了基準 §2:
 - [ ] §2.1 `rake test` green
 - [ ] §2.2 `rake standard` clean
-- [ ] §2.3 `rake steep` clean (strict、Phase 1.5 で昇格済み前提)
+- [ ] §2.3 `rake steep` clean (**lenient + `:information` 降格を維持**。strict 昇格は Phase 1.5 後続 PR に再延期、Phase 2 ではキックオフしない)
 - [ ] §2.4 `rake control:smoke` 6 メソッド green
 - [ ] §2.5 家庭内 7 日連続稼働 / 再起動 0 / SERVFAIL < 0.1% / SQLite < 1 GB
 - [ ] §2.6 systemd unit + journalctl 確認
@@ -778,7 +778,10 @@ ADR (design doc 更新):
 
 実装中の進捗を日付付き (YYYY-MM-DD) + 1〜3 行で追記する。
 
-(No updates yet)
+- **2026-05-23** Phase 2 着手。Phase 1.5 で Steep strict 化を後続 PR に再延期したため、本 spec §2.3 を「lenient + `:information` 降格を維持」に注記更新 (Phase 1.5 spec §6.8 / `Steepfile` 冒頭 docstring と整合)。
+- **2026-05-23** `sqlite3 ~> 2.9` gem を carbuncle.gemspec の dependency に追加。bundle install 後 sqlite3 2.9.4 (x86_64-linux-gnu, precompiled) が入る。
+- **2026-05-23** **P2-S1 スパイク (sqlite3 + Ractor 互換性) 完了**。`spikes/phase2/p2_s1.md` + `scripts/p2_s1_sqlite3_ractor.rb`。9 観点で検証した結果、**sqlite3 2.9.4 は `SQLite3::Database#open_v2` を Ractor-unsafe としてマークしており、Ractor 内 (sub-Ractor) で open 不可** (Ractor 内 Thread でも同じ、unsafe チェックは Ractor 単位)。`T_DATA` のため Ractor 間 share も不可。fallback A (main thread Thread 所有) / C (receiver Ractor → main thread relay) は動作。Phase 2 spec §6.1 の TelemetryRactor 設計を **ADR-026 で書き換え**: TelemetryDB は main thread が所有、TelemetryRactor は relay 役、Engine#start で relay Thread + writer Thread を起動する形へ移行。
+- **2026-05-23** **ADR-026 (sqlite3 Ractor 戦略)** を `dns-resolver-design.md` §13 に追加。ADR-023〜025 は実装着手時に確定記録予定。
 
 ---
 

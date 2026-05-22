@@ -1599,6 +1599,37 @@ P1-S5 計測値 (Ruby 4.0.4、`02_response_a.bin` を 10000 回 round-trip):
 
 **関連**: §7.10、Phase 1 spec P1-S2 (`spikes/phase1/p1_s2.md`)
 
+### ADR-026: sqlite3 Ractor 戦略 = main thread Thread 所有 + TelemetryRactor relay
+
+**背景**: Phase 2 spec §6.1 の TelemetryDB は当初「Telemetry Ractor が `SQLite3::Database` を直接所有して `:record_query` で insert する」設計だった。Phase 2 spec Q15 で「sqlite3 gem の Ractor 互換性は P2-S1 スパイクで確認、動かなければ Thread 隔離 (Telemetry Ractor → in-process Queue → main thread が SQLite を引く) にフォールバック」と書かれていた。
+
+P2-S1 (2026-05-23) で確認した結果:
+
+- `sqlite3` 2.9.4 + Ruby 4.0.4 では `SQLite3::Database#open_v2` が **`Ractor::UnsafeError`** で必ず落ちる (Ractor-unsafe メソッドマーク)。`:memory:` も file path も同じ。Ractor 内で `Thread.new` を立ててその中で呼んでも同じ (unsafe チェックは Ractor 単位、Thread 単位ではない)。
+- `SQLite3::Database` インスタンスは `T_DATA` で `make_shareable` も copy も不可。Ractor 間で渡せない。
+- main Ractor (= main thread) で open して操作するパスのみ動作する。
+
+詳細: `spikes/phase2/p2_s1.md`。
+
+**決定**:
+
+1. **`TelemetryDB`** (`lib/carbuncle/resolver/shared/telemetry_db.rb`) は純粋な Ruby class とし、SQLite3::Database を保持する。**main thread からのみインスタンス化される**。
+2. **`TelemetryRactor`** はメッセージング hub として残し、`[:record_query, row]` を受けたら in-memory counter を更新したのち **`Ractor.yield [:db_write, row]`** で外向きに流す。SQLite には触らない。
+3. **`Engine#start`** (main thread) で 2 つの Thread を起動:
+   - **relay Thread**: `loop { _, msg = ::Ractor.select(telemetry); queue << msg }` で telemetry の yield を取り出して内部 Queue へ詰める
+   - **writer Thread**: `loop { msg = queue.pop; case msg; when [:db_write, row]; db.insert_query(row); when [:rollup_now]; db.rollup_hour(...); when [:retention_sweep]; db.drop_old_partitions(...) end }`
+4. **rollup / retention タイマー**: TelemetryRactor 内で `Thread.new { loop { sleep; Ractor.current << [:rollup_now] } }` を立てる (Ractor 内 Thread は SQLite に触らないので OK)。tick を受けると TelemetryRactor が `Ractor.yield [:rollup_now]` を流し、writer Thread が DB 操作する。
+
+**根拠**: sqlite3 gem の `Ractor.unsafe` マークを変えるには gem 本体の修正が必要で carbuncle のスコープ外。本 ADR の方式なら gem に手を入れずに対応でき、Ractor 設計の枠組み (Engine + Supervisor + Ractor 群) は維持できる。relay + writer の 2 Thread は main thread 上で完結し、Ractor の isolation を侵さない。
+
+**トレードオフ**:
+
+- Engine の main thread に Thread が 2 本増える (relay + writer)。Engine#stop で順序立てて join する必要あり。
+- TelemetryRactor の SQLite 書き込みパスは「Ractor.yield → main thread relay → Queue → writer Thread」と段数が増える。レイテンシは telemetry の fire-and-forget 性質上問題にならない (DNS 応答パスには乗らない) が、観測する際は段ごとに JSON ログを出すこと。
+- 将来 sqlite3 gem が Ractor-safe になれば、relay + writer Thread を削除して TelemetryRactor 内に取り込み直せる。本 ADR を superseded にして単純化する余地を残す。
+
+**関連**: Phase 2 spec §6.1 / Q15、`spikes/phase2/p2_s1.md`、ADR-022 (Ractor タイマーフォールバック — relay Thread の `Ractor.select` も timeout なしで OK な設計にする)
+
 ---
 
 ## 14. 参考実装 / 仕様
