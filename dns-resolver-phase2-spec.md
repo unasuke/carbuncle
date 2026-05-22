@@ -1,0 +1,846 @@
+# Carbuncle DNS — Phase 2 実装 spec
+
+> 上位参照: `dns-resolver-design.md` (本書中の §X.Y は design doc の節を指す)
+> 前提: `dns-resolver-phase0-spec.md`、`dns-resolver-phase1-spec.md`、**`dns-resolver-phase1.5-spec.md` 完了** (conformance / Knot fixture / Steep strict / P1-S1/S3/S4/S5 スパイク / ADR-016〜022 を Phase 2 着手前にクローズ)
+>
+> Phase 2 は design doc §10 で **「最初の実用マイルストーン」** と位置付けられる短い (1〜2 週間) フェーズ。Phase 2 自体は resolver 単体で家のネットワークに繋いで日常運用を開始すること。`carbuncle-web` の Web UI は **Phase 2.5 マイルストーン** で初版を作る。
+>
+> 本 spec は design doc §16 に従う。
+>
+> **Current Status**: interview 完了 (rounds 1〜7、Q1〜Q28)。§12 は実装フォーマット (Deliverables checklist + Updates) に切り替え済み。
+
+---
+
+## 1. ゴール
+
+design doc §10 Phase 2 を細分化:
+
+| サブゴール | 内容 | 完了の観測 |
+|------------|------|------------|
+| G1. Telemetry SQLite 書き込み | Phase 1 skeleton の TelemetryRactor を SQLite 永続化に拡張 (design doc §8.2 スキーマ) | `queries_YYYYMMDD` / `stats_hourly` / `meta` テーブルにレコードが書き込まれる |
+| G2. Telemetry イベント拡充 | Phase 1 で deferred した query.* / cache.* / fetch_limiter.* / iterator.* イベントを実装 | telemetry SQLite と JSON ログの両方で event が観測される |
+| G3. Control Plane 残 3 メソッド | get_config / set_config / engine_info を JSON-RPC で実装 (Phase 1 は 3 メソッドのみ) | `bundle exec rake control:smoke` で 6 メソッドすべてが応答する |
+| G4. Control Plane token 認証 | ADR-010 の token + socket permission 二重防御を追加 (Phase 1 は socket mode のみ) | token なしリクエストは `-32001` 相当のエラー、token 一致時のみ受付 |
+| G5. control/openapi.yaml 初版 | IPC + telemetry スキーマを openapi.yaml で凍結し contract_version=1 を発行 | `control/openapi.yaml` + `control/schema/v1.sql` が存在し、test/control/ で実装との一致を検証 |
+| G6. systemd unit + サンドボックス | `deploy/systemd/carbuncle-resolver.service` + 専用 UID `carbuncle` + capability drop (CAP_NET_BIND_SERVICE のみ) + ProtectSystem/ProtectHome/PrivateTmp/NoNewPrivileges | unit ファイル同梱、README に手動セットアップ手順 |
+| G7. resolver 単体の docker image | resolver の Dockerfile を整備し、`compose.yml` で立ち上げ可能 (Phase 2 では resolver のみ。carbuncle-web 同梱は Phase 2.5) | `docker compose up resolver` で動く |
+| G8. **家庭内 secondary DNS として 1 週間運用** | resolver をルータの secondary DNS に登録し、再起動 0 回 / 7 日連続稼働 / SERVFAIL < 0.1% | dogfooding ログを `docs/phase2-dogfood.md` に記録 |
+
+「最初の実用マイルストーン」が完了の核。`carbuncle-web` の Web UI 初版作成は **Phase 2.5 マイルストーン**で別 spec を起こす (Q11 確定)。Phase 1 後続作業 (conformance / Knot / Steep strict / P1-S1〜S5 / ADR-016〜022) は **Phase 1.5 spec** で先行クローズ (Q10 確定)。
+
+---
+
+## 2. 完了基準
+
+機械的に検証可能な観測条件:
+
+1. `bundle exec rake test` で `test/shared/test_telemetry_db.rb` / `test/engines/ractor/test_telemetry_query_events.rb` / `test/control/**` を含む全テストが green (Phase 1.5 で追加した conformance も継続 green)
+2. `bundle exec rake standard` clean
+3. `bundle exec rake steep` clean (strict profile、Phase 1.5 で昇格済み前提)
+4. `bundle exec rake control:smoke` が 6 メソッドすべて 200 相当の正常応答を返す
+5. **手動運用 (Q13 / Q27 確定)**: 家庭内 LAN で resolver を secondary DNS に設定 → 7 日間連続稼働、再起動 0 回、SERVFAIL 率 < 0.1%、**SQLite ファイルサイズ < 1 GB** (30 日 retention 適用後の予測値、実測値は `docs/phase2-dogfood.md` に記録)
+6. `deploy/systemd/carbuncle-resolver.service` で systemd 起動 + `journalctl -u carbuncle-resolver` で JSON ログ確認
+7. `control/openapi.yaml` と `control/schema/v1.sql` が確定し、`contract_version = 1` が meta テーブルと engine_info に出る
+8. P2-S1 (sqlite3 Ractor) / P2-S2 (systemd サンドボックス) スパイクのレポートが揃う
+9. design doc に Phase 2 で起こすべき ADR (ADR-023〜026) が反映されている
+10. `docs/phase2-dogfood.md` に dogfood ログ + 起こった incident と対応が記録される
+
+完了基準に **載せない** もの:
+- Phase 1.5 spec の項目 (conformance / Knot / Steep strict / P1-S1〜S5 / ADR-016〜022) — Phase 2 着手の **前提条件**
+- carbuncle-web 初版 — Phase 2.5 マイルストーンで別 spec
+- Prometheus exporter (`/metrics`) — Phase 3 (Q12 確定)
+- FiberEngine — Phase 3
+- DNSSEC — Phase 4
+- DoT/DoH/DoQ — Phase 5
+
+---
+
+## 3. スコープ
+
+### in-scope
+
+- TelemetryRactor の SQLite 永続化拡張 (Phase 1 in-memory カウンタの上に乗せる)
+- design doc §8.2 のテーブル群 (`queries_YYYYMMDD`, `stats_hourly`, `meta`) + 日次パーティション管理 + retention sweep
+- query.* / cache.* / fetch_limiter.* / iterator.upstream_query イベントの実装 (Phase 1 で deferred)
+- Control Plane の `get_config` / `set_config` / `engine_info` 3 メソッド追加
+- Control Plane token 認証 (ADR-010 / ADR-025)
+- `control/openapi.yaml` + `control/schema/v1.sql` の初版 (contract_version=1 凍結)
+- systemd unit + サンドボックス設定 (`deploy/systemd/carbuncle-resolver.service` + sysusers + tmpfiles)
+- `compose.yml` (resolver 単体起動。carbuncle-web は Phase 2.5 で追加)
+- resolver の Dockerfile (debian-slim ベース、Q9 確定)
+- スパイク P2-S1 (sqlite3 Ractor 互換性) + P2-S2 (systemd サンドボックス syscall フィルタ)
+- 7 日間家庭内 dogfooding + `docs/phase2-dogfood.md`
+
+### out-of-scope
+
+- Phase 1.5 spec の項目 (conformance / Knot / Steep strict / P1-S1〜S5 / ADR-016〜022) — **Phase 2 着手の前提**
+- carbuncle-web リポジトリ作成 + Web UI — **Phase 2.5 で別 spec** (resolver の openapi.yaml が contract_version=1 で凍結された時点で起案)
+- Prometheus `/metrics` exporter — Phase 3
+- FiberEngine — Phase 3
+- DNSSEC — Phase 4
+- DoT/DoH/DoQ / per-client policy — Phase 5
+
+---
+
+## 4. 成果物一覧
+
+### resolver リポジトリ
+
+#### ライブラリコード (`lib/carbuncle/resolver/`)
+
+| パス | 役割 |
+|------|------|
+| `shared/telemetry_db.rb` | SQLite 接続管理、`queries_YYYYMMDD` 動的作成、`stats_hourly` ロールアップ、retention DROP |
+| `shared/telemetry_writer.rb` | TelemetryRactor 内から呼ばれる pure-ish 書き込みヘルパ (`record_query`, `record_event`) |
+| `engines/ractor/telemetry_ractor.rb` | 既存 (Phase 1) を拡張: `:record_query`, `:rollup_now`, `:retention_sweep` を追加 |
+| `engines/ractor/control_plane_ractor.rb` | 既存を拡張: `get_config` / `set_config` / `engine_info` 追加、token 認証 |
+| `engines/ractor/iterator.rb` | query.* / iterator.upstream_query / cache.* event を telemetry に emit (Phase 1 で deferred) |
+| `engines/ractor/listener.rb` | query.received + query.rate_limited event を telemetry に emit |
+| `engines/ractor/cache_ractor.rb` | cache.hit / cache.miss / cache.put / cache.coalesced を emit |
+| `shared/contract.rb` | `CONTRACT_VERSION = 1` を一元定数化 (meta + engine_info で参照) |
+
+#### 公開境界 (`control/`)
+
+| パス | 役割 |
+|------|------|
+| `control/openapi.yaml` | IPC JSON-RPC スキーマ (6 メソッド、エラーコード、認証ヘッダ仕様) |
+| `control/schema/v1.sql` | `queries_*` / `stats_hourly` / `meta` の DDL (contract_version=1) |
+| `control/schema/README.md` | 列挙値一覧、partition 命名、後方互換ルール |
+
+#### exe / deploy
+
+- `exe/carbuncle-resolver` を拡張: `--write-token PATH` (起動時 token を所定パスに書き出す)
+- `deploy/systemd/carbuncle-resolver.service` (resolver 本体)
+- `deploy/systemd/carbuncle-resolver.sysusers` (`u carbuncle - "Carbuncle DNS" /var/lib/carbuncle /usr/sbin/nologin`)
+- `deploy/systemd/carbuncle-resolver.tmpfiles` (`/run/carbuncle` のディレクトリ作成)
+- `compose.yml` (resolver + carbuncle-web の dev 起動)
+
+#### テスト (`test/`)
+
+| パス | 役割 |
+|------|------|
+| `test/shared/test_telemetry_db.rb` | SQLite スキーマ作成、partition 動的作成、retention DROP、rollup (provisional 含む) |
+| `test/engines/ractor/test_telemetry_query_events.rb` | query.* / cache.* / iterator.upstream_query が SQLite と JSON ログ両方に出る |
+| `test/control/test_openapi_contract.rb` | `control/openapi.yaml` と実装の一致 (method 名、param、response shape) |
+| `test/control/test_set_config.rb` | set_config の hot-reload 可否判定、不正値拒否、restart_required error |
+| `test/control/test_token_auth.rb` | token なし → -32001 / token 不一致 → -32001 / token 一致 → 200 |
+| `test/integration/test_systemd_unit.rb` | `systemd-analyze verify deploy/systemd/*.service` (CI が systemd を持つ場合) |
+
+#### スパイク (Phase 2)
+
+| パス | 役割 |
+|------|------|
+| `spikes/phase2/p2_s1.md` + `scripts/` | sqlite3 gem の Ractor 互換性 (Phase 0 S3 ペンディング解消) |
+| `spikes/phase2/p2_s2.md` + `scripts/` | systemd サンドボックス (SystemCallFilter 下で bind/sqlite3 が落ちないか) |
+
+#### ドキュメント
+
+| パス | 役割 |
+|------|------|
+| `docs/telemetry-schema.md` | telemetry SQLite の使い方、列挙値、SQLite クエリ例、retention/partition の注意 |
+| `docs/control-plane.md` | IPC エンドポイントの使い方、token の場所、socat / Ruby ベースの呼び出し例 |
+| `docs/operations.md` | systemd unit インストール手順、`carbuncle` ユーザ作成、ログ確認、トラブルシュート |
+| `docs/phase2-dogfood.md` | 7 日 dogfooding 中の incident と対応の記録 (完了時に最終版) |
+
+#### RBS (`sig/`)
+
+新規モジュール (telemetry_db, telemetry_writer, contract) に対応する `.rbs`。Phase 1.5 で既存コードは strict 化済み前提。
+
+#### CI
+
+- 既存 `build` / `knot` (Phase 1.5 で追加) jobs に加え、`test/control/test_openapi_contract.rb` を含む形で run
+- `compose.yml` の docker build を `compose-smoke` job として PR ごとに走らせる
+
+---
+
+## 5. design doc の依存先
+
+Phase 2 spec は以下を **動かさない前提** で書かれている:
+
+- §8.1 設定 YAML のトップレベル構造 (Phase 1 で実装済み、Phase 2 で hot-reload 範囲を実 effective に)
+- §8.2 telemetry スキーマ (contract v1) — 列挙値、テーブル定義
+- §8.3 Control Plane の JSON-RPC 2.0 形式、6 メソッド、token 認証
+- §8.3.1 Blocklist ライフサイクル (Phase 1 で実装済み)
+- §8.4 Web UI 別リポジトリ方針
+- §8.5 contract_version 連動、互換性マトリクス
+- §9.3.7 管理面の攻撃面 (Control Plane の認証)
+- §9.3.8 systemd サンドボックス + 専用 UID + capability drop
+- §9.4.2 FHS パス表
+- ADR-010 (Control Plane token + socket permission)
+
+Phase 1 後続作業の前提は本書 §11 (スケジュール) で順序を整理する。
+
+---
+
+## 6. 実装ガイド
+
+### 6.1 Telemetry SQLite 永続化 (`shared/telemetry_db.rb`)
+
+design doc §8.2 のスキーマをベースに、Phase 2 で確定した拡張 (Q2 / Q14 / Q16):
+
+```sql
+-- contract_version: 1 (Phase 2 凍結)
+-- 日次パーティション (queries_YYYYMMDD)
+CREATE TABLE queries_YYYYMMDD (
+  ts           INTEGER NOT NULL,    -- epoch ms
+  client       TEXT NOT NULL,
+  qname        TEXT NOT NULL,
+  qtype        INTEGER NOT NULL,
+  decision     TEXT NOT NULL,        -- enum (design doc §8.2)
+  upstream     TEXT,
+  cache        TEXT NOT NULL,        -- enum (hit / miss / coalesced / stale)
+  latency_ms   REAL NOT NULL,
+  dnssec_state TEXT,                 -- enum (secure / insecure / bogus / indeterminate)
+  rcode        INTEGER NOT NULL
+);
+
+-- Q16: index 3 個
+CREATE INDEX idx_queries_YYYYMMDD_ts       ON queries_YYYYMMDD(ts DESC);
+CREATE INDEX idx_queries_YYYYMMDD_decision ON queries_YYYYMMDD(decision, ts DESC);
+CREATE INDEX idx_queries_YYYYMMDD_qname    ON queries_YYYYMMDD(qname);
+
+-- 時間別集計 (Q2: provisional flag 付き)
+CREATE TABLE stats_hourly (
+  hour            INTEGER PRIMARY KEY,  -- epoch ms, hour boundary
+  total           INTEGER NOT NULL DEFAULT 0,
+  blocked         INTEGER NOT NULL DEFAULT 0,
+  cached          INTEGER NOT NULL DEFAULT 0,
+  avg_latency_ms  REAL,
+  p99_latency_ms  REAL,
+  provisional     INTEGER NOT NULL DEFAULT 0  -- 1 = 直近 1 時間 (5 分ごと上書き)、0 = 確定
+);
+
+-- メタデータ (Phase 2 凍結キー)
+CREATE TABLE meta (
+  key   TEXT PRIMARY KEY,
+  value TEXT
+);
+-- 初期 INSERT (Q17 確定 — Phase 2 では contract_version のみ必須)
+INSERT INTO meta(key, value) VALUES ('contract_version', '1');
+-- 任意キー (resolver_version / schema_initialized_at / last_partition_created_at) は Phase 3 以降で必要になれば追加
+```
+
+**Q18 (Partition TZ 確定)**: `queries_YYYYMMDD` の `YYYYMMDD` は **UTC** で区切る。`ts` 列の epoch ms と整合し、サーバ TZ 変更や複数ホスト clustering 時のリグレッションを防ぐ。Web UI は表示時のみ JST に変換 (carbuncle-web 側の責務)。
+
+```ruby
+def partition_name(epoch_ms)
+  Time.at(epoch_ms / 1000.0).utc.strftime("queries_%Y%m%d")
+end
+```
+
+**Q14 (query log policy)**: `queries_YYYYMMDD` には `decision != 'allow'` のクエリだけ INSERT する (= `block_*` / `rate_limited` / `refused`)。`decision = allow` は Telemetry Ractor 内の `stats_hourly.total` カウンタを +1 するだけ。`config.logging.query_log = full` 設定時のみ allow も INSERT。design doc §9.3.9 のプライバシー方針に integral。
+
+```ruby
+module Carbuncle::Resolver::Shared
+  class TelemetryDB
+    PRAGMAS = [
+      "PRAGMA journal_mode = WAL",
+      "PRAGMA synchronous = NORMAL",
+      "PRAGMA cache_size = -64000",
+      "PRAGMA mmap_size = 268435456",
+      "PRAGMA temp_store = MEMORY"
+    ].freeze
+
+    def initialize(path:, retention_days: 30)
+      @db = SQLite3::Database.new(path)
+      PRAGMAS.each { |p| @db.execute(p) }
+      ensure_meta_table!
+      @retention_days = retention_days
+    end
+
+    # @param row [Hash] {ts:, client:, qname:, qtype:, decision:, upstream:, cache:, latency_ms:, dnssec_state:, rcode:}
+    def insert_query(row); end       # routes to queries_YYYYMMDD (auto-create partition)
+    def rollup_hour(epoch_ms); end   # writes/updates stats_hourly row
+    def drop_old_partitions(now);end # DROP TABLE queries_YYYYMMDD for partitions older than retention_days
+    def meta_get(key); end
+    def meta_set(key, value); end
+  end
+end
+```
+
+**partition 作成タイミング (Q22 確定)**: `insert_query` 内で **CREATE TABLE IF NOT EXISTS + CREATE INDEX IF NOT EXISTS** を毎回呼ぶ。Telemetry Ractor 1 個なので race condition は原理的に起きないが、IF NOT EXISTS はメタデータ cache hit でほぼ無コスト。`@created_partitions = Set` で in-process メモ化して `execute` 呼び出しを抑える。
+
+```ruby
+def insert_query(row)
+  table = partition_name(row[:ts])
+  unless @created_partitions.include?(table)
+    @db.execute("CREATE TABLE IF NOT EXISTS #{table} (...)")
+    @db.execute("CREATE INDEX IF NOT EXISTS idx_#{table}_ts ON #{table}(ts DESC)")
+    @db.execute("CREATE INDEX IF NOT EXISTS idx_#{table}_decision ON #{table}(decision, ts DESC)")
+    @db.execute("CREATE INDEX IF NOT EXISTS idx_#{table}_qname ON #{table}(qname)")
+    @created_partitions << table
+  end
+  @db.execute("INSERT INTO #{table} VALUES (...)", row.values_at(:ts, :client, :qname, :qtype, :decision, :upstream, :cache, :latency_ms, :dnssec_state, :rcode))
+end
+```
+
+**retention sweep の責務 (Q1 確定)**: TelemetryRactor 内に `Thread.new { loop { sleep 3600; ractor << [:retention_sweep] } }` を立て、Ractor 本体で `db.drop_old_partitions(Time.now)` を実行。外部依存ゼロ・コード一原則を優先。design doc §8.2 が Phase 2 spec で決めるとした項目をクローズ。
+
+**stats_hourly rollup 戦略 (Q2 確定)**: 1 時間に 1 回 Thread が「直前 1 時間分を集計 → `INSERT ... ON CONFLICT UPDATE` (UPSERT)」を実行。直近 1 時間 (時刻境界をまたいでまだ確定していない現在進行中の hour) は 5 分ごとに同 Thread が `provisional = TRUE` 行で上書き。Web UI backend は `stats_hourly` を SELECT するだけで現在時刻まで確定 + provisional 値が見える。
+
+```ruby
+# Telemetry Ractor 内 Thread
+Thread.new do
+  loop do
+    sleep 60
+    now_ms = Time.now.to_i * 1000
+    hour_ms = now_ms - (now_ms % 3_600_000)
+    # 5 分ごとに current hour の provisional 書き換え
+    if (now_ms / 1000) % 300 < 60
+      ractor << [:rollup, hour_ms, provisional: true]
+    end
+    # 毎時境界の数分後に直前 1 時間を確定書き
+    if (now_ms / 1000) % 3600 < 60 && hour_ms != @last_rolled_up
+      ractor << [:rollup, hour_ms - 3_600_000, provisional: false]
+      @last_rolled_up = hour_ms
+    end
+  end
+end
+```
+
+`stats_hourly` のカラム拡張: `provisional INTEGER NOT NULL DEFAULT 0` を追加 (contract v1 で初版から含める)。
+
+**Web UI からの読み出し (Q7 確定)**: SQLite path は design doc §9.4.2 通り `/var/lib/carbuncle/stats.db`、mode 0640、owner `carbuncle:carbuncle`。WAL モードなので `stats.db-wal` / `stats.db-shm` も同ディレクトリに出る。
+
+Web UI backend が SQLite を直接読みたいので、Phase 2 では **Web UI 側は同一ホスト上 + carbuncle group に追加** する運用前提とする。`/etc/carbuncle/` の `compose.yml` (§6.6) でも `read_only: true` ではなく read-write mount で stats.db-shm の書き込みを許可する (SQLite WAL モードは reader も -shm に書く)。
+
+Web UI が**別ホスト**にいる構成は Phase 5 (`carbuncle-web` の独立化深化) で改めて評価。
+
+### 6.2 TelemetryRactor 拡張
+
+Phase 1 の in-memory カウンタは維持し、追加で SQLite 書き込みを行う。
+
+```ruby
+# spec §6.8 (Phase 1) に以下を追加:
+case msg
+when [:record_query, row]
+  counters[:queries_received] += 1
+  counters[row[:decision].to_sym] += 1 if row[:decision]
+  db.insert_query(row)
+when [:rollup_now]
+  db.rollup_hour(monotonic_ms)
+when [:retention_sweep]
+  db.drop_old_partitions(Time.now)
+end
+```
+
+Iterator / Listener / Cache Ractor は telemetry に `[:record_query, row]` を fire-and-forget で送る。row 構築は Iterator が担う (decision / cache / dnssec_state / latency_ms / rcode が揃うのは Iterator)。
+
+**event 名と payload の凍結** (Phase 1 spec §6.16 で deferred):
+
+| event | level | payload |
+|-------|-------|---------|
+| `query.received` | debug | `{listener_id, transport, client_addr, qname (logging.query_log=full 時のみ), qtype}` |
+| `query.resolved` | info (blocked_only mode では出さない) | `{qname, qtype, decision, cache, rcode, latency_ms}` |
+| `query.blocked` | info | `{qname, qtype, decision, rcode}` |
+| `query.rate_limited` | info | `{client_addr}` (qname は記録しない、§9.3.9 プライバシー) |
+| `cache.hit` | debug | `{key_name, key_qtype, key_qclass}` |
+| `cache.miss` | debug | 同上 |
+| `cache.coalesced` | debug | 同上 + `waiter_count` |
+| `cache.put` | debug | 同上 + `ttl` |
+| `cache.evict` | debug | `{count}` |
+| `iterator.upstream_query` | debug | `{ns_addr, qname_intermediate, qtype, depth, sidequery_budget_remaining}` |
+| `fetch_limiter.queued` | debug | `{ns_addr, queue_depth_at_event}` |
+| `fetch_limiter.released` | debug | `{ns_addr}` |
+
+debug レベルは default では出力されない (log_level=info)。`logging.query_log: full` で query.received も含めて記録、blocked_only では blocked + rate_limited のみ。
+
+**Q20 (SQLite + JSON 二重出力)**: 確定 — query.* / cache.* event は **SQLite と JSON ログの両方に出す**。SQLite は集計用、JSON ログは journald での grep / リアルタイム監視用。`logging.query_log = blocked_only` のときは両方とも blocked / rate_limited / refused のみ。`logging.query_log = full` のときは両方とも全イベント。
+
+cache.* / fetch_limiter.* / iterator.upstream_query は debug レベル限定なので、本番運用 (info) では JSON ログには出ない (SQLite にも書かない — debug ログ無効化と同じ条件)。
+
+**Q21 (row 構築の責務)**: 確定 — **Listener が telemetry row を組み立てる**。Iterator は処理結果 (decision / cache / dnssec_state / upstream / rcode) を `ResolveReply` に拡張フィールドとして含めて Listener へ返し、Listener が recv_at + response_sent_at + client_addr + qname と合わせて完成 row を作って Telemetry に送る。`latency_ms = response_sent_at - recv_at`。
+
+```ruby
+# Phase 2 で ResolveReply を拡張 (Phase 1 messages.rb を更新)
+ResolveReply = Data.define(
+  :listener_id, :correlation_id, :response_bytes,
+  :decision, :cache, :dnssec_state, :upstream, :rcode  # Phase 2 追加
+)
+
+# Listener 側
+reply = ::Ractor.receive
+response_sent_at = monotonic
+sock.send(reply.response_bytes, 0, from[3], from[1])
+tel << [:record_query, {
+  ts: (Time.now.to_f * 1000).to_i,
+  client: client_addr,
+  qname: query.questions.first.qname,
+  qtype: query.questions.first.qtype,
+  decision: reply.decision,
+  upstream: reply.upstream,
+  cache: reply.cache,
+  latency_ms: (response_sent_at - recv_at) * 1000.0,
+  dnssec_state: reply.dnssec_state,
+  rcode: reply.rcode
+}] if telemetry
+```
+
+### 6.3 Control Plane 残メソッド (Q3 / Q4)
+
+#### get_config
+
+現行の `Carbuncle::Resolver::Shared::Config` のスナップショットを Hash で返す。token / secret は含めない (`control.token` の値はマスク)。
+
+```json
+{"jsonrpc":"2.0","method":"get_config","id":1}
+→ {"jsonrpc":"2.0","result":{"engine":"ractor", "listen":{...}, "cache":{...}, ...}, "id":1}
+```
+
+#### set_config (Q3 / Q5 確定)
+
+全置換セマンティクス (design doc §8.3 既定)。受付時:
+
+1. `Config::Schema.validate!` で構文検証 (Phase 1 既存)
+2. Engine 側で現行 Config と **ディープ diff** (Hash 単位)
+3. diff に含まれる top-level key が `HOT_RELOADABLE` 外であれば `-32002 restart_required` を返して中断
+4. 該当する場合だけ反映 — `policy.*` の変更 → `reload_policy` 相当を発火、`logging.*` の変更 → `JsonLogger` の level/format 差し替え、`telemetry.retention_days` の変更 → `TelemetryDB#update_retention(n)` を呼ぶ
+
+```ruby
+HOT_RELOADABLE = %i[policy logging telemetry].freeze
+# telemetry は retention_days のみ実 effect。他キーは validate 段階で弾く別チェック。
+
+def handle_set_config(new_config_hash)
+  Config::Schema.validate!(new_config_hash)
+  diff = deep_diff(@current_config.raw, new_config_hash)
+  bad = diff.keys.reject { |k| HOT_RELOADABLE.include?(k) }
+  return error(-32002, "restart_required", {fields: bad}) if bad.any?
+  apply_reloadable(diff)
+  {accepted: true, applied: diff.keys}
+end
+```
+
+`HOT_RELOADABLE = {policy / logging / telemetry.retention_days}` は design doc §8.1 と整合。`engine / listen / cache.max_entries / dnssec / upstream / control / limits` の変更は `restart_required`。
+
+#### engine_info
+
+```json
+{"engine":"ractor", "version":"0.2.0", "contract_version":1, "started_at_epoch_ms":..., "uptime_sec":...}
+```
+
+**contract_version mismatch 時の挙動 (Q26 確定)**: resolver は `contract_version: 1` を `engine_info` で返すだけ。Web UI 側 (carbuncle-web) が `1` を期待しているかどうかをチェックし、不一致なら警告 + degraded mode で動く。Phase 2 では contract v1 のみなので mismatch は起きない。Phase 3 以降で v2 を出すときに resolver が同時に v1 + v2 を サポートするかは、その時点の design doc 更新で確定 (本書 §10 ADR 候補としては立てない)。
+
+#### token 認証 (Q4 確定: ADR-010)
+
+起動時に `SecureRandom.hex(32)` で 64 文字の token を生成し、`config.control.token_file` (default `/run/carbuncle/control.token`、mode 0640、owner carbuncle:carbuncle-web) に書き出す。
+
+クライアントは **socket 接続直後 1 行目に `auth: Bearer <token>\n` を送信** する。これが正しければ以降は通常の JSON-RPC 2.0 セッションとして扱う。
+
+```
+Client -> Server:
+  auth: Bearer abc123def...\n
+  {"jsonrpc":"2.0","method":"stats","id":1}\n
+
+Server (token 一致):
+  {"jsonrpc":"2.0","result":{...},"id":1}\n
+
+Server (token 不一致 / auth ヘッダ無し):
+  {"jsonrpc":"2.0","error":{"code":-32001,"message":"unauthorized"},"id":null}\n
+  (接続を close)
+```
+
+実装メモ:
+- 比較は `Rack::Utils.secure_compare` 相当の constant-time で行う (Phase 2 では自前実装 — `OpenSSL.fixed_length_secure_compare` が標準添付なのでそれを使う)
+- token 文字列は ASCII 64 文字 (hex)。`auth:` は大文字小文字区別なし、token 値は区別あり
+- token の再生成は resolver 再起動でのみ。`set_config` で `control.token_file` パスは変更不可 (HOT_RELOADABLE 外)
+- design doc §8.3 の "Authorization: Bearer" は HTTP 風表記。Phase 2 では UDS 上での区切り単純化のため `auth: Bearer` を採用 (ADR-025 として記録)
+
+### 6.4 `control/openapi.yaml` 初版 (Q6 確定)
+
+JSON-RPC 2.0 over UDS は OpenAPI 3 で素直に表現できないため、**カスタム YAML schema** を採用。OpenAPI 互換ではないが、`methods/<method>/params` と `result` には JSON Schema (Draft 2020-12 サブセット) を埋めて型検証を可能にする。carbuncle-web は同 YAML を git submodule か CI artifact 経由で取り込む。
+
+```yaml
+contract_version: 1
+auth:
+  type: bearer_token
+  header_line: "auth: Bearer <token>"
+methods:
+  reload_policy:
+    params: {}
+    result:
+      type: object
+      properties:
+        accepted: {type: boolean}
+  flush_cache:
+    params: {}
+    result:
+      type: object
+      properties:
+        accepted: {type: boolean}
+  stats:
+    params: {}
+    result:
+      type: object
+      properties:
+        engine:           {type: string}
+        uptime_sec:       {type: number}
+        queries_received: {type: integer}
+        queries_blocked:  {type: integer}
+        # ... (Phase 1 §6.17 schema 全部 + Phase 2 で追加した cache_size / coalesced 等)
+  get_config:
+    params: {}
+    result:
+      description: 'Full config snapshot; control.token は ****** にマスク'
+      type: object
+  set_config:
+    params:
+      type: object
+      properties:
+        config: {type: object}
+      required: [config]
+    result:
+      type: object
+      properties:
+        accepted: {type: boolean}
+        applied:  {type: array, items: {type: string}}  # 反映した top-level key 一覧
+  engine_info:
+    params: {}
+    result:
+      type: object
+      properties:
+        engine:           {type: string}
+        version:          {type: string}
+        contract_version: {type: integer}
+        started_at_epoch_ms: {type: integer}
+        uptime_sec:       {type: number}
+# Q19 確定: -32001 unauthorized / -32002 restart_required / -32003 validation_failed
+errors:
+  -32001: {message: unauthorized,       description: "auth header missing or token mismatch"}
+  -32002: {message: restart_required,   description: "set_config touched a non-hot-reloadable field"}
+  -32003: {message: validation_failed,  description: "set_config payload failed Config::Schema.validate!"}
+```
+
+`test/control/test_openapi_contract.rb` がこの YAML を読んで、実装が同じ method 名と result shape を返すかを assert。
+
+### 6.5 systemd unit + サンドボックス (`deploy/systemd/`)
+
+design doc §9.3.8 / §9.4.2 に従う。
+
+```ini
+# deploy/systemd/carbuncle-resolver.service
+[Unit]
+Description=Carbuncle DNS resolver
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=carbuncle
+Group=carbuncle
+ExecStart=/usr/local/bin/carbuncle-resolver --config /etc/carbuncle/resolver.yaml
+Restart=on-failure
+RestartSec=2s
+
+# Capability drop: bind 53 needs CAP_NET_BIND_SERVICE, nothing else.
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+
+# Sandbox
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+ReadWritePaths=/var/lib/carbuncle /run/carbuncle
+RuntimeDirectory=carbuncle
+RuntimeDirectoryMode=0750
+StateDirectory=carbuncle
+StateDirectoryMode=0750
+
+[Install]
+WantedBy=multi-user.target
+```
+
+`deploy/systemd/carbuncle-resolver.sysusers`:
+```
+u carbuncle - "Carbuncle DNS" /var/lib/carbuncle /usr/sbin/nologin
+```
+
+`deploy/systemd/carbuncle-resolver.tmpfiles`:
+```
+d /run/carbuncle 0750 carbuncle carbuncle-web -
+```
+
+セットアップ手順は `docs/operations.md`。
+
+### 6.6 docker compose 開発環境 (`compose.yml`, Q25 確定)
+
+Phase 2 は resolver サービスのみ。Web UI は **Phase 2.5 でコメント外す形** で雛形だけ用意:
+
+```yaml
+services:
+  resolver:
+    build: .
+    volumes:
+      - ./compose/resolver-config.yaml:/etc/carbuncle/resolver.yaml:ro
+      - resolver-data:/var/lib/carbuncle
+      - resolver-run:/run/carbuncle
+    ports:
+      - "5353:5353/udp"
+      - "5353:5353/tcp"
+  # web: (Phase 2.5 でコメントを外す)
+  #   image: ghcr.io/unasuke/carbuncle-web:latest
+  #   volumes:
+  #     - resolver-data:/var/lib/carbuncle:ro
+  #     - resolver-run:/run/carbuncle:ro
+  #   ports: ["3000:3000"]
+  #   depends_on: [resolver]
+volumes:
+  resolver-data:
+  resolver-run:
+```
+
+`./compose/resolver-config.yaml` は dev 用の最小設定 (listen 127.0.0.1:5353, plain blocklist, allowlist 空)。Phase 2 では実プロダクション設定 (`/etc/carbuncle/resolver.yaml`) のサンプルとは別に持つ。
+
+### 6.7 carbuncle-web 別リポジトリ初版 (本 spec ではコントラクトのみ)
+
+別リポジトリの作業範囲は **本 spec 完了基準には含めない**が、Phase 2 マイルストーンの一部として並行作業する。本 spec が規定するのは:
+- resolver の `control/openapi.yaml` と `control/schema/v1.sql` の生成
+- contract_version 1 の凍結
+- docker image 用の Dockerfile (resolver 側)
+
+carbuncle-web 側の spec は別リポジトリの spec として作成。
+
+---
+
+## 7. Phase 2 着手前の前提 (Phase 1.5 spec で先行クローズ)
+
+Phase 1 spec §12 で「後続 PR」とした項目は **Phase 1.5 spec** に集約する (Q10 確定)。Phase 2 spec は Phase 1.5 が完了していることを前提とする。Phase 1.5 spec は本書とは独立に起案 → 実装 → クローズの流れ。
+
+Phase 1.5 spec が扱う項目:
+
+- `test/engines/conformance/test_differential.rb` (SyncDriver vs RactorEngine rcode + AD bit、Q9)
+- `test/engines/conformance/test_coalescing.rb` (100 並列 → 1 upstream、Q29)
+- `test/engines/conformance/test_knot.rb` + `test/support/knot/` (P1-S4 を伴う Knot DNS fixture)
+- P1-S1 / P1-S3 / P1-S5 スパイクとレポート
+- Steep strict 化 (Phase 0 既存コードも含む)
+- `docs/ractor-engine.md` / `docs/phase1-perf.md`
+- design doc への ADR-016 (fuzz 本格運用) / ADR-017 (Listener 構成) / ADR-018 (WL invalidation) / ADR-019 (Wire codec) / ADR-020 (Coalescing key) / ADR-021 (Restart backoff) / ADR-022 (Ractor receive/select timeout フォールバック) 追加
+
+Phase 1.5 が未完了の状態で Phase 2 に入ると、Telemetry SQLite 設計と conformance のリグレッションが重なって debug がきつくなる。Phase 1.5 → Phase 2 の順序を守る。
+
+---
+
+## 8. テスト計画
+
+### 8.1 Telemetry SQLite (`test/shared/test_telemetry_db.rb`)
+
+- partition 動的作成 (異なる日付の insert で別 partition が作られる)
+- `stats_hourly` ロールアップが累計値を正しく更新
+- retention DROP が `now - retention_days` より古い partition を DROP
+- WAL モードで concurrent reader が壊れない
+- contract_version = 1 が meta に書かれる
+
+### 8.2 Telemetry event 経路 (`test/engines/ractor/test_telemetry_query_events.rb`)
+
+Phase 1 smoke 拡張: ResolveRequest → Iterator → done → TelemetryRactor `[:record_query, row]` → SQLite に row が観測される。
+
+### 8.3 Control Plane (`test/control/`)
+
+- `test_openapi_contract.rb`: `control/openapi.yaml` の methods と実装の一致
+- `test_set_config.rb`: hot-reload 可否判定、不正値拒否
+- `test_token_auth.rb`: token なし / 不一致 / 一致 の 3 ケース
+
+### 8.4 Conformance (Phase 1 後続)
+
+- `test/engines/conformance/test_differential.rb`: SyncDriver / RactorEngine の rcode + AD bit (Q9 既定)
+- `test/engines/conformance/test_coalescing.rb`: 100 並列 → 1 upstream (Q29)
+- `test/engines/conformance/test_knot.rb` + `docker-compose.yml`: Knot DNS docker (Q13 + P1-S4)
+
+### 8.5 systemd unit 妥当性 (optional)
+
+`systemd-analyze verify deploy/systemd/carbuncle-resolver.service` が CI で実行できれば assert。手動でも OK。
+
+---
+
+## 9. スパイク
+
+| ID | 内容 | 完了レポート |
+|----|------|------------|
+| P2-S1 | sqlite3 gem の Ractor 互換性 (Phase 0 S3 で skip だった件) — **Phase 2 着手直後に先行**。動かなければ §6.1 のフォールバック (Thread 隔離) に切替 | `spikes/phase2/p2_s1.md` |
+| P2-S2 | systemd サンドボックス設定の動作確認 (NoNewPrivileges / SystemCallFilter で bind 53 / sqlite3 が落ちないか)。`compose.yml` 上ではなく実 systemd で検証 | `spikes/phase2/p2_s2.md` |
+
+P1-S1 / P1-S3 / P1-S4 / P1-S5 は Phase 1.5 spec の管掌 (本書 §7)。
+
+---
+
+## 10. ADR 候補
+
+Phase 1.5 spec が ADR-016〜022 を扱う。Phase 2 spec で起こす ADR:
+
+- **ADR-023**: retention sweep の実装場所 = Telemetry Ractor 内 Thread (Q1 確定) — 記録のみ
+- **ADR-024**: stats_hourly rollup 戦略 = 1 時間バッチ + 5 分 provisional (Q2 確定) — 記録のみ
+- **ADR-025**: token auth フレーム形式 = 接続直後 1 行目 `auth: Bearer <token>` (Q4 確定) — design doc §8.3 を補強
+- **ADR-026**: P2-S1 結果に基づく sqlite3 Ractor 戦略 (動けば Ractor 直接 / 動かなければ Thread 隔離) — スパイク後確定
+
+---
+
+## 11. 想定スケジュール
+
+design doc §10 は Phase 2 を「1〜2 週間」と見積もる。Phase 1.5 が完了している前提でも、dogfooding 1 週間を含めて **3 週間** が現実的。
+
+| 週 | 主な作業 |
+|----|----------|
+| 1 | P2-S1 (sqlite3 Ractor) 先行 → TelemetryDB 実装 + partition + retention + provisional rollup + query.* event |
+| 2 | Control Plane 残 3 メソッド + token 認証 + `control/openapi.yaml` + `control/schema/v1.sql` 凍結 + Dockerfile + `compose.yml` |
+| 3 | systemd unit + **P2-S2 spike (auditctl で NG syscall 抽出 → SystemCallFilter 補完)** + 家庭内 dogfooding 開始 (実装作業と並行で 7 日連続稼働を観測) + `docs/phase2-dogfood.md` |
+
+dogfooding 期間中に incident が出たら隔週 Phase 2 を伸ばす。Phase 2 完了後すぐに **Phase 2.5 spec** (carbuncle-web 初版) を起案 → 着手。
+
+---
+
+## 12. Current Status
+
+**Interview complete (rounds 1–7, Q1–Q28, 2026-05-22).** 実装フォーマットに切り替え済み。実装者は以下の Checklist を更新しながら進め、設計上の発見や追加 ADR は Updates に追記すること。
+
+### Deliverables checklist
+
+Telemetry SQLite:
+- [ ] `lib/carbuncle/resolver/shared/telemetry_db.rb` (Q1 / Q2 / Q16 / Q17 / Q18 / Q22) — PRAGMA、partition + index 作成、stats_hourly UPSERT + provisional、retention sweep
+- [ ] `lib/carbuncle/resolver/shared/telemetry_writer.rb` (row 構築ヘルパ)
+- [ ] `lib/carbuncle/resolver/engines/ractor/telemetry_ractor.rb` 拡張 — `:record_query` / `:rollup` / `:retention_sweep` ハンドラ + 2 本の Thread (rollup, sweep)
+- [ ] P2-S1 スパイク (sqlite3 + Ractor) — Phase 2 着手直後に先行 (§9)
+
+Telemetry events:
+- [ ] `Engines::Ractor::Messages::ResolveReply` を decision / cache / dnssec_state / upstream / rcode で拡張 (Q21)
+- [ ] Iterator が `ResolveReply` にこれらのフィールドを詰める
+- [ ] Listener が `:record_query` を Telemetry に送る (Q21 row 構築)
+- [ ] cache.* / fetch_limiter.* / iterator.upstream_query event を debug レベルで emit (Q20)
+
+Control Plane:
+- [ ] `lib/carbuncle/resolver/engines/ractor/control_plane_ractor.rb` 拡張 — `get_config` / `set_config` / `engine_info` の 3 メソッド追加 (Q3 / Q5)
+- [ ] auth header (`auth: Bearer <token>\n`) を connection の 1 行目で検証 (Q4)
+- [ ] `OpenSSL.fixed_length_secure_compare` で token 比較 (Q4)
+- [ ] `Engine#start` で `SecureRandom.hex(32)` を生成し `config.control.token_file` に書き出す
+- [ ] `lib/carbuncle/resolver/shared/contract.rb` で `CONTRACT_VERSION = 1` を一元定数化
+
+公開境界 (`control/`):
+- [ ] `control/openapi.yaml` — 6 メソッドの params/result/errors を JSON Schema 2020-12 で記述 (Q6 / Q19)
+- [ ] `control/schema/v1.sql` — `queries_YYYYMMDD` (テンプレート) / `stats_hourly` / `meta` の DDL (Q16 index 3 個 + provisional 列)
+- [ ] `control/schema/README.md` — 列挙値一覧、partition 命名 (UTC)、後方互換ルール
+
+deploy / exe:
+- [ ] `exe/carbuncle-resolver` を拡張 — `--write-token PATH`
+- [ ] `Dockerfile` (debian-slim + libsqlite3-0, Q9)
+- [ ] `compose.yml` (resolver サービスのみ、Q25)
+- [ ] `compose/resolver-config.yaml` (dev 用 minimal config)
+- [ ] `deploy/systemd/carbuncle-resolver.service` (capability drop + sandbox, Q24)
+- [ ] `deploy/systemd/carbuncle-resolver.sysusers`
+- [ ] `deploy/systemd/carbuncle-resolver.tmpfiles`
+
+スパイク:
+- [ ] P2-S1 (sqlite3 + Ractor) — `spikes/phase2/p2_s1.md`
+- [ ] P2-S2 (systemd sandbox + audit syscalls) — `spikes/phase2/p2_s2.md` (Q28)
+
+テスト:
+- [ ] `test/shared/test_telemetry_db.rb` (partition / rollup / retention / provisional)
+- [ ] `test/engines/ractor/test_telemetry_query_events.rb` (Listener → Telemetry → SQLite + JSON log 二重)
+- [ ] `test/control/test_openapi_contract.rb` (Q6)
+- [ ] `test/control/test_set_config.rb` (Q3 / Q5)
+- [ ] `test/control/test_token_auth.rb` (Q4: missing / mismatch / match)
+- [ ] `test/integration/test_systemd_unit.rb` (optional, `systemd-analyze verify`)
+
+ドキュメント:
+- [ ] `docs/telemetry-schema.md`
+- [ ] `docs/control-plane.md`
+- [ ] `docs/operations.md`
+- [ ] `docs/phase2-dogfood.md` — 7 日 dogfooding ログ、incident、最終 SQLite サイズ実測
+
+ADR (design doc 更新):
+- [ ] ADR-023 (retention sweep = Telemetry Ractor 内 Thread) — Q1
+- [ ] ADR-024 (rollup = 1h batch + 5m provisional) — Q2
+- [ ] ADR-025 (token auth = 接続 1 行目 `auth: Bearer`) — Q4
+- [ ] ADR-026 (sqlite3 Ractor 戦略) — P2-S1 結果反映
+
+完了基準 §2:
+- [ ] §2.1 `rake test` green
+- [ ] §2.2 `rake standard` clean
+- [ ] §2.3 `rake steep` clean (strict、Phase 1.5 で昇格済み前提)
+- [ ] §2.4 `rake control:smoke` 6 メソッド green
+- [ ] §2.5 家庭内 7 日連続稼働 / 再起動 0 / SERVFAIL < 0.1% / SQLite < 1 GB
+- [ ] §2.6 systemd unit + journalctl 確認
+- [ ] §2.7 contract_version=1 が meta + engine_info に出る
+- [ ] §2.8 P2-S1 / P2-S2 スパイクレポート
+- [ ] §2.9 ADR-023〜026 design doc 反映
+- [ ] §2.10 `docs/phase2-dogfood.md` 完成
+
+### Updates
+
+実装中の進捗を日付付き (YYYY-MM-DD) + 1〜3 行で追記する。
+
+(No updates yet)
+
+---
+
+## 13. Interview ログ (実装中は参照のみ)
+
+### 設計確定済み (本書および design doc / Phase 1 spec で固まっている)
+
+- contract_version の単一値運用 (design doc §8.5)
+- telemetry スキーマの基本構造 (design doc §8.2)
+- IPC は JSON-RPC 2.0 over UDS、6 メソッド (design doc §8.3)
+- token 認証 (ADR-010)
+- systemd 専用 UID `carbuncle`、capability drop (design doc §9.3.8)
+- Web UI は別リポジトリ `carbuncle-web` (ADR-003)
+- query log default は blocked_only (Phase 1 Q23、Phase 2 で実 effective)
+- Phase 1 で deferred した event 名 (query.* / cache.* / fetch_limiter.* / iterator.upstream_query) を Phase 2 で実装
+
+### 確定 (interview round 1, 2026-05-22)
+
+- **Q15 (sqlite3 Ractor 互換性)**: P2-S1 を Phase 2 着手直後に先行実行。動けば **Telemetry Ractor 内で直接 SQLite を扱う**。フォールバックは Thread 隔離 (Telemetry Ractor → in-process Queue → main thread が SQLite を引く) (§6.1)
+- **Q1 (Retention sweep)**: Telemetry Ractor 内 `Thread.new { loop { sleep 3600; ractor << [:retention_sweep] } }` で 1 時間 1 回。外部依存ゼロ (§6.1)
+- **Q2 (Hourly rollup)**: Telemetry Ractor 内 Thread が 1 時間ごとに直前時間を UPSERT、5 分ごとに current hour を `provisional = TRUE` 行で上書き。Web UI は `stats_hourly` を SELECT するだけで現在時刻まで見える (§6.1)
+- **Q7 (stats.db path)**: design doc §9.4.2 通り `/var/lib/carbuncle/stats.db`、mode 0640、owner `carbuncle:carbuncle`。Web UI backend は同一ホスト + carbuncle group メンバ前提 (§6.1)
+
+### 確定 (interview round 2, 2026-05-22)
+
+- **Q3 (Hot-reload range)**: design doc §8.1 通り — `policy.*` / `logging.*` / `telemetry.retention_days` のみ hot-reload。他は `-32002 restart_required` (§6.3 set_config)
+- **Q4 (Token frame)**: 接続直後 1 行目に `auth: Bearer <token>\n`、OpenSSL.fixed_length_secure_compare で検証 (§6.3 token 認証、ADR-025)
+- **Q5 (set_config diff)**: 全置換で受付 → ディープ diff → HOT_RELOADABLE 外が変わってたら restart_required (§6.3 set_config)
+- **Q6 (openapi.yaml form)**: カスタム YAML schema (methods/params/result/errors を JSON Schema 2020-12 で記述) (§6.4)
+
+### 確定 (interview round 3, 2026-05-22)
+
+- **Q9 (Docker base)**: `ruby:4.0.4-slim-bookworm` 相当 + `libsqlite3-0`。USER 1000:1000 で非 root (§4 exe / Dockerfile)
+- **Q10 (Phase 1 後続)**: 別 `dns-resolver-phase1.5-spec.md` を起案。Phase 2 は Phase 1.5 完了が前提 (§7)
+- **Q11 (carbuncle-web)**: Phase 2 完了後の **Phase 2.5 マイルストーン** で別 spec として起案。Phase 2 自体は resolver 単体での dogfooding (§1 / §11)
+- **Q12 (Prometheus /metrics)**: Phase 3 で FiberEngine と一緒に。Phase 2 は SQLite + ad hoc クエリで代替 (§3 out-of-scope)
+- **Q8 (Frontend framework)**: Phase 2 では決めない (carbuncle-web 側 spec の管掌)
+
+### 確定 (interview round 4, 2026-05-22)
+
+- **Q13 (Dogfooding gate)**: 完了基準に含める — 7 日連続稼働 / 再起動 0 回 / SERVFAIL < 0.1% (§2.5)
+- **Q14 (query log policy)**: blocked_only default — `decision != allow` だけ `queries_*` に詳細 INSERT、`allow` は `stats_hourly.total` カウンタのみ (§6.1)
+- **Q16 (queries_* index)**: `(ts DESC)` / `(decision, ts DESC)` / `(qname)` の 3 個 (§6.1)
+
+### 確定 (interview round 5, 2026-05-22)
+
+- **Q17 (meta keys)**: Phase 2 では `contract_version` のみ。他は Phase 3 以降で必要になれば追加 (§6.1)
+- **Q18 (partition TZ)**: UTC 固定 (§6.1)
+- **Q19 (error codes)**: `-32001 unauthorized` / `-32002 restart_required` / `-32003 validation_failed` (§6.4 openapi.yaml)
+- **Q20 (SQLite + JSON 二重)**: query.* は SQLite + JSON 両方に出す。`logging.query_log` で出力範囲を制御 (§6.2)
+
+### 確定 (interview round 6, 2026-05-22)
+
+- **Q21 (Row builder)**: Listener が組み立てる。`ResolveReply` を decision / cache / dnssec_state / upstream / rcode で拡張 (§6.2)
+- **Q22 (Partition race)**: `CREATE TABLE IF NOT EXISTS` + in-process Set memo で insert 前に毎回 idempotent 確認 (§6.1)
+- **Q23 (Control Plane concurrency)**: Phase 1 の 1 接続シリアル処理を維持、Phase 3 で見直し
+- **Q24 (systemd SystemCallFilter)**: `@system-service` でスタート、P2-S2 で audit log から NG syscall を抽出して spec を補強
+
+### 確定 (interview round 7, 2026-05-22)
+
+- **Q25 (compose.yml)**: Phase 2 は resolver サービスのみ。Phase 2.5 で `# web:` コメントを外す形 (§6.6)
+- **Q26 (contract mismatch)**: resolver は `engine_info` で返すだけ、Web UI が version 一致をチェックする責務 (§6.3 engine_info)
+- **Q27 (SQLite size budget)**: 30 日 retention で **1 GB 以下** を完了基準ライン (§2.5)
+- **Q28 (P2-S2 placement)**: 週 3 で systemd unit と同週、SystemCallFilter は audit log を見て補強 (§11)
+
