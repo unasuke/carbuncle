@@ -1,0 +1,15 @@
+; Phase 1.5 conformance fixture — TLD zone delegates example.com.
+$TTL 3600
+$ORIGIN com.
+@               IN  SOA   ns1.com. admin.com. (
+                         2026052201 ; serial
+                         3600       ; refresh
+                         600        ; retry
+                         1209600    ; expire
+                         300        ; minimum
+                         )
+@               IN  NS    ns1.com.
+ns1.com.        IN  A     127.0.0.1
+
+example.com.    IN  NS    ns.example.com.
+ns.example.com. IN  A     127.0.0.1

@@ -36,3 +36,31 @@ jobs:
         run: bundle exec rake e2e:dig
       - name: Run fuzz harness smoke
         run: bundle exec rake fuzz:wire fuzz:iterative
+
+  knot:
+    # Phase 1.5 spec §4 CI / Q7: PR ごとに走るが、`skip-knot` ラベルで skip
+    # 可能。Knot fixture は test/support/knot/compose.yml で起動し、
+    # rake conformance:knot 自体は test 実行のみ (Q18 確定)。
+    if: ${{ github.event_name != 'pull_request' || !contains(github.event.pull_request.labels.*.name, 'skip-knot') }}
+    runs-on: ubuntu-latest
+    name: Knot conformance
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Set up Ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '4.0.4'
+          bundler-cache: true
+      - name: Compile native extension
+        run: bundle exec rake compile
+      - name: Start Knot DNS fixture
+        run: |
+          docker compose -f test/support/knot/compose.yml up -d --wait
+          docker compose -f test/support/knot/compose.yml ps
+      - name: Run conformance against Knot
+        run: bundle exec rake conformance:knot
+      - name: Tear down Knot fixture
+        if: ${{ always() }}
+        run: docker compose -f test/support/knot/compose.yml down

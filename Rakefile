@@ -37,6 +37,13 @@ namespace :e2e do
   end
 end
 
+namespace :conformance do
+  desc "Run conformance test against Knot DNS fixture (docker compose must be up beforehand)"
+  task :knot do
+    sh "bundle exec ruby -Ilib -Itest -Itest/support test/engines/conformance/test_knot.rb"
+  end
+end
+
 steep_loaded =
   begin
     require "steep/rake_task"

@@ -1,0 +1,20 @@
+; Phase 1.5 conformance fixture — leaf zone for example.com.
+; Mirrors Phase 0 stub_authoritative records so the same
+; CONFORMANCE_QUERIES (Phase 1.5 spec §6.1) work against both fixtures.
+$TTL 60
+$ORIGIN example.com.
+@                       IN  SOA   ns.example.com. admin.example.com. (
+                                 2026052201 ; serial
+                                 3600       ; refresh
+                                 600        ; retry
+                                 1209600    ; expire
+                                 300        ; minimum
+                                 )
+@                       IN  NS    ns.example.com.
+ns.example.com.         IN  A     127.0.0.1
+
+@                       IN  A     192.0.2.10
+allow                   IN  A     198.51.100.7
+blocked                 IN  A     198.51.100.8
+sub                     IN  A     192.0.2.30
+cname                   IN  CNAME example.com.

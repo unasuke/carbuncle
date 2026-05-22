@@ -1,0 +1,25 @@
+# Phase 1.5 spec §6.3 — Knot DNS authoritative fixture for conformance tests.
+# Tag is pinned per ADR-019 candidate / Q17 (cznic/knot:3.4.4). Renovate
+# /Dependabot auto-PRs are intentionally NOT configured; bumps go through a
+# manual PR after reviewing upstream changelog.
+#
+# The container hosts three zones (root / com. / example.com.) on a single
+# listener (port 53053 outside, 53 inside). The same compose graph drives both
+# local development (`docker compose -f test/support/knot/compose.yml up -d`)
+# and CI's `knot` job. Zones are unsigned in Phase 1.5; auto-signing is
+# enabled in Phase 4 (see knot.conf comment).
+services:
+  knot:
+    image: cznic/knot:3.4.4
+    command: ["knotd", "-c", "/etc/knot/knot.conf"]
+    volumes:
+      - ./knot.conf:/etc/knot/knot.conf:ro
+      - ./zones:/var/lib/knot/zones:ro
+    ports:
+      - "53053:53/udp"
+      - "53053:53/tcp"
+    healthcheck:
+      test: ["CMD", "knotc", "status"]
+      interval: 2s
+      timeout: 1s
+      retries: 10

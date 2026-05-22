@@ -1,0 +1,16 @@
+; Phase 1.5 conformance fixture — root zone delegates `com.` to ns1.com.
+; (in-bailiwick glue per Phase 1 spec §6.3 Q34 / bailiwick handling).
+$TTL 3600
+$ORIGIN .
+@                       IN  SOA   a.root-servers.test. admin.root. (
+                                 2026052201 ; serial
+                                 3600       ; refresh
+                                 600        ; retry
+                                 1209600    ; expire
+                                 300        ; minimum
+                                 )
+@                       IN  NS    a.root-servers.test.
+a.root-servers.test.    IN  A     127.0.0.1
+
+com.                    IN  NS    ns1.com.
+ns1.com.                IN  A     127.0.0.1
