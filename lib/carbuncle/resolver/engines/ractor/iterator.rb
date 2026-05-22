@@ -119,15 +119,22 @@ module Carbuncle
                     state = Pure::Iterative.apply_cache_hit(state, entry)
                     next
                   end
+                  emit_ractor_msg(tel_r, "iterator", "cache", "get")
                   cache_r << [:get, cache_key, ::Ractor.current]
-                  msg = ::Ractor.receive
+                  # Phase 1 bug fix (discovered in Phase 1.5 conformance test):
+                  # other ResolveRequest messages can interleave in the inbox
+                  # while we wait for the cache reply. Ractor 4.0.4 has no
+                  # receive_if, so we re-queue non-matching messages to the
+                  # tail of our own inbox.
+                  msg = receive_for(%i[cache_hit wait iterate])
+                  emit_ractor_msg(tel_r, "cache", "iterator", "reply")
                   case msg.first
                   when :cache_hit
                     tel_r << [:increment, :cache_hits] if tel_r
                     wl_cache.put(cache_key, msg[2])
                     state = Pure::Iterative.apply_cache_hit(state, msg[2])
                   when :wait
-                    drained = ::Ractor.receive
+                    drained = receive_for(%i[resolved iterate_failed])
                     if drained.first == :resolved
                       tel_r << [:increment, :cache_hits] if tel_r
                       wl_cache.put(cache_key, drained[2])
@@ -148,7 +155,8 @@ module Carbuncle
                   addr, packet = action[1], action[2]
                   addr_str = unwrap_addr(addr).first.to_s
                   fl_r << [:acquire, addr_str, ::Ractor.current] if fl_r
-                  ::Ractor.receive if fl_r # :granted
+                  # Same self-resend filter as cache lookup.
+                  receive_for([:granted]) if fl_r
                   acquired_addrs << addr_str
                   bytes = udp_send_recv(addr, packet, limits.upstream_timeout_ms)
                   fl_r << [:release, addr_str] if fl_r
@@ -182,6 +190,29 @@ module Carbuncle
 
           def self.monotonic
             Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          end
+
+          # Block until a message whose first element matches one of
+          # `allowed_firsts` is received. Other messages are re-queued
+          # to the tail of the current Ractor's inbox so they will be
+          # processed once we return to the main loop.
+          def self.receive_for(allowed_firsts)
+            loop do
+              msg = ::Ractor.receive
+              return msg if msg.is_a?(Array) && allowed_firsts.include?(msg.first)
+              ::Ractor.current << msg
+            end
+          end
+
+          # Phase 1.5 spec §6.4 / Q12: emit a ractor.msg telemetry event when
+          # logging.level = debug. The Telemetry Ractor (Q19) drops it at info
+          # level so production is not flooded.
+          def self.emit_ractor_msg(tel_r, from, to, op)
+            return unless tel_r
+            tel_r << [:event, :debug, "ractor.msg", {
+              from: from, to: to, op: op,
+              t: Process.clock_gettime(Process::CLOCK_MONOTONIC)
+            }]
           end
 
           def self.unwrap_addr(addr)
