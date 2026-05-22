@@ -741,6 +741,8 @@ ResolveReply    = Data.define(:listener_id, :correlation_id, :response_bytes)
 
 Ractor 参照は直接渡せないので、`listener_id` + `correlation_id` の組で応答先を表す。各 Listener Ractor は応答待ち table を持ち、correlation ID で照合。
 
+**Ruby 4.0.4 Ractor API の制約**: 現行 Ractor は `receive(timeout:)` と `select(..., timeout:)` をサポートせず、タイマー系処理は **Thread + Queue + socket close フォールバック** で代替する (詳細は ADR-022)。Policy Gate Ractor の周期 fetch、Listener / Iterator の stop シグナル受信は本書のメッセージプロトコルでは表現せず、Ractor 内 Thread が timer tick メッセージを post する形 / socket close で IOError を誘発する形で実装する。
+
 ---
 
 ## 8. 周辺コンポーネント: 設定 / Telemetry / Control Plane / Web UI
@@ -1467,6 +1469,135 @@ Engine 非依存。`test/pure/` 配下:
 **根拠**: ロジック自体は単純で、Cache を所有するコンポーネントに置けば二重管理にならない。両 Engine とも cache の前段に位置するので競合解決の自然な置き場所。
 
 **トレードオフ**: 1 つの遅い iterative に他クライアントがブロックされる。タイムアウトは total resolve timeout (§9.5) で打ち切られるため、最悪 5s 程度の待ち。home use 想定では許容範囲。
+
+### ADR-016: fuzz 本格運用は Phase 1.5 で smoke、長時間 fuzz は段階導入
+
+**背景**: Phase 0 spec §2.4 で「Ruby 4.0.4 環境で 5 分 fuzz して crash しない」を完了基準として挙げたが、選定する fuzzer (`ruzzy` / `kisaten` / 他) が Ruby 4.0.4 で安定動作するかは未確認。Phase 0 では smoke 実行のみで通し、ダウングレード条項を発動して本格運用を後送りとしていた。
+
+**決定**: 本格的な長時間 fuzzing は **次の段階順序** で導入する:
+
+1. **Phase 1.5 まで**: `rake fuzz:wire` / `rake fuzz:iterative` を Phase 0 で作った smoke 形式 (seed corpus を 1 度 stdin に流して crash しないか) で継続。CI でも smoke ジョブとして 1 分以内に終わるレベル
+2. **Phase 2 で fuzzer 選定の本確認**: `ruzzy` の Ruby 4.0.4 動作確認スパイクを Phase 2 で実施 (Phase 2 spec の管掌外なら別 spec で)
+3. **Phase 3 以降で長時間 fuzz**: fuzzer 選定後、nightly CI で 5 分〜30 分の coverage-guided fuzz を回す。crash したら issue 化
+
+**根拠**: fuzzer は本来「resolver の reliability 担保」のためのものだが、Phase 0/1/1.5 段階では新規コードの追加が多く、長時間 fuzz は false positive (実は spec で許容される入力に対する DecodeError) でノイズになる。本気の fuzz 体制は **コードベースが安定する Phase 3 以降** が割に合う。
+
+**トレードオフ**: 長時間 fuzz を遅らせる間、Pure::Wire / Pure::Iterative の DoS 系バグが Phase 1.5 まで眠るリスク。ただし両者は単純な確率モデルでテスト網羅できる範囲が広く、unit test (Phase 0) と conformance test (Phase 1.5) で大半はカバーされる。
+
+**関連**: Phase 0 spec §2.4、Phase 0 spec §8.3 (fuzz harness 雛形)、`spikes/ractor_compat/fuzzer.md`
+
+### ADR-017: Listener 構成 = SO_REUSEPORT × N + 1 socket 1 Ractor 直列
+
+**背景**: RactorEngine の Listener 層をどう組むか、Phase 1 で大きな設計選択になった。候補は (a) `Ractor.receive_if` で recv と reply を多重化する案、(b) 1 Listener Ractor = 1 socket で recv → Iterator 依頼 → reply 受信 → クライアント送信 をシリアルに回し、`SO_REUSEPORT` で N 並列する案、(c) 中央 acceptor + dispatch する案。
+
+**決定**: **(b) 1 socket 1 Ractor 直列 + SO_REUSEPORT × N** を採用する。デフォルトの並列度 (`workers_per_listener`) は CPU コア数 × 4。
+
+**根拠**:
+- Listener のコードが SyncDriver と等価で読みやすく、`Ractor.receive_if` を絡めた状態管理が不要
+- 1 接続 = 1 Ractor の専有時間 ≒ `total_resolve_timeout_ms` (5 秒) なので、スループットを稼ぐには並列度が支配的。`SO_REUSEPORT` は Linux 専用だが本プロジェクトは Linux のみ公式サポート (§9.4.2)
+- 中央 acceptor + dispatch 案 ((c)) は Ractor 往復を 1 hop 増やすので Phase 1 では棚上げ
+
+**トレードオフ**:
+- 並列度が低いと total_resolve_timeout 中の上流 NS 待ちで Listener が枯渇する。`workers_per_listener = Etc.nprocessors * 4` を default にして対処
+- macOS では `SO_REUSEPORT` の挙動が違う (Linux のような per-socket dispatch ではなく BSD 旧互換)。macOS は開発時の best-effort で十分 (§9.4.2)
+
+**将来の見直し条件**: Phase 1.5 P1-S1 で Listener / Iterator 各所に `ractor.msg` event の emit 機構を追加した (`spikes/phase1/p1_s1.md`)。Phase 2 dogfooding 期間中に `logging.level=debug` で実環境計測を行い、Ractor 往復が全体 latency の 30% を超えた場合は中央 acceptor + dispatch 案 ((c)) への移行を検討する。
+
+**関連**: §7.1 / §7.2、Phase 1 spec Q2、`spikes/phase1/p1_s1.md`
+
+### ADR-018: Worker-local cache invalidation 戦略 = 全 flush 開始
+
+**背景**: §4.5 で「中央 Cache 更新時に全 worker-local cache へ flush 通知をブロードキャスト」を既定設計とした。実際には (a) 全 flush (該当 key だけでなく WL cache 全消し)、(b) per-key broadcast (該当 key だけ delete) の 2 案がある。
+
+**決定**: Phase 1 では **(a) 全 flush** で開始。Phase 1.5 P1-S3 で `WL cache hit ratio` を計測し、`hit ratio < 80%` が `QPS > X` で観測されたら **(b) per-key broadcast** に切り替える ADR を別途起こす方針。
+
+**根拠**:
+- 全 flush は実装が極めて単純 (`iterators.each { |r| r << [:wl_cache_flush] }`)
+- 家庭内利用想定 (< 5000 qps、< 50 端末) では中央 Cache 更新頻度が低く、全 flush でも hit ratio はそれほど落ちないと予想
+- per-key broadcast は CacheRactor の状態管理を増やし、メッセージ流量も増える。先取りせず計測で必要性を判断する
+
+**Phase 1.5 P1-S3 calibration 結果**: 50 unique qname を温めて 300 回 replay すると hit ratio = 100% @ QPS 3870 (中央 Cache への新規 put が起きないため WL flush も発火しないシナリオ)。実環境の混在クエリでの hit ratio は **Phase 2 dogfooding 期間中に `Engine#stats` の `cache_hits` / `cache_misses` 推移を取って観測** する。
+
+**per-key broadcast への切替条件**: hit ratio < 80% が QPS > 1000 で継続的に観測されたら、Phase 3 で以下の実装変更 PR を起こす:
+
+- `CacheRactor` の `[:put, ...]` ハンドラ内で `iterators.each { |r| r << [:wl_cache_invalidate, key] }` に変更 (全 flush から per-key へ)
+- `WorkerLocalCache#delete(key)` を追加 (現状 `flush!` のみ)
+- Iterator の main loop に `[:wl_cache_invalidate, key]` ハンドラを追加
+
+**トレードオフ**: 全 flush では WL cache が無意味に近い QPS 帯が存在する可能性。Phase 3 で計測値を trigger に切替えるという段階的移行を取る。
+
+**関連**: §4.5、§7.4、Phase 1 spec Q6、`spikes/phase1/p1_s3.md`
+
+### ADR-019: Wire codec は self-impl を継続 (P1-S5 結果反映)
+
+**背景**: Phase 0 では `Pure::Wire` の内部実装に標準添付の `Resolv::DNS::Message` を使う方針 (ADR-005) だったが、機能要件 (EDNS / multi-question / EncodeError 検証) の都合で **Phase 0 中に自前 codec** を採用した。Phase 1 Q14 で「Phase 1.5 中に Resolv ベースの試作を行い、ベンチで採否を確定する」と決めた。
+
+**決定**: Phase 1.5 P1-S5 で比較ベンチを実施した結果、**self-impl を継続する**。
+
+P1-S5 計測値 (Ruby 4.0.4、`02_response_a.bin` を 10000 回 round-trip):
+
+| 操作 | self-impl | resolv |
+|------|-----------|--------|
+| decode | 0.2516 s | 0.1911 s (resolv 24% 速い) |
+| encode | 0.081 s | 0.1019 s (self-impl 26% 速い) |
+
+**根拠**:
+1. 性能差は decode / encode で逆方向、平均すると ±30% 以内 (spec §6.7 の self-impl 維持 ライン)
+2. self-impl は `EncodeError on count mismatch` を実装済み — Phase 0 spec §6.1 の要件で、Pure::Iterative が組み立てる Message のバグ早期発見に有用。Resolv にはこの検出機構がない (encode 時に count を再計算する)
+3. Phase 4 で DNSSEC RR (DNSKEY/RRSIG/NSEC/NSEC3/DS) を扱う場合、Resolv はこれらの RR 型を持たないので自前補完が必要 — どのみち codec の一部は手書きになる
+4. 移行コスト (codec 切替 + RBS 更新 + 既存テスト調整) を Phase 3 で支払う割に benefit が薄い
+
+**ADR-005 の取り扱い**: ADR-005 は「resolv 流用が既定、ただし Phase 0 スパイクで覆る余地あり」と書かれている。本 ADR で **「フォールバック条項を発火させた状態を維持する」** を明示。ADR-005 を Superseded にはしない (将来 Resolv 採用に戻る余地を残す)。
+
+**関連**: ADR-005、Phase 1 spec Q14、`spikes/phase1/p1_s5.md`
+
+### ADR-020: Coalescing key の粒度は (qname, qtype, qclass) のみ
+
+**背景**: §5.3 / ADR-011 で in-flight coalescing を入れたが、key の粒度をどこまで細かく持つか (DO bit を含めるか、client EDNS family で分けるか) を決める必要があった。
+
+**決定**: Phase 1 で coalescing key を `Pure::Cache::Key.new(name_lc:, qtype:, qclass:)` の 3 タプルに固定する。DO bit / client family / ECS subnet は含めない。
+
+**根拠**:
+- §4.5 で Cache::Key そのものが (name_lc, qtype, qclass) なので、key を coalescing と cache で共通化できる
+- Phase 0/1 では ECS / DO 別キャッシュ分割は未対応であり、coalescing だけ細かく分けても意味が薄い
+- DO 別キャッシュは Phase 4 で `Cache::Entry#dnssec_state` で区別する設計 (§4.5)、coalescing は応答時点まで同一 iterate を共有して問題ない
+
+**トレードオフ**: ECS や client family ごとに上流挙動が変わるシナリオが将来出てきたら、coalescing key を拡張する必要がある。その時点で本 ADR を Supersede する。
+
+**関連**: ADR-011 / Phase 1 spec Q5
+
+### ADR-021: Supervisor の restart backoff は即時 + 上限 3 回 / 60s
+
+**背景**: §7.9 Supervisor が死んだ Ractor を再生成する際の戦略を決める必要があった。indefinite な高速 restart loop は CPU 食いになる。
+
+**決定**: Phase 1 では **指数バックオフなしの即時再生成** を採る。同一 role が 1 分以内に 3 回以上死んだら Supervisor 自身が `raise "too many restarts of #{role}"` して、systemd レベルで full process restart させる。
+
+**根拠**:
+- 単一 Iterator や Cache Ractor の transient 死亡は即復旧が望ましい (1 query 分の影響だけで済む)
+- 同一 role が 1 分に 3 回以上死ぬのは構造的な問題 (依存破壊 / 設定不整合) のサインで、process を一度落として cleanly に再開した方が分析しやすい
+- systemd `Restart=on-failure` + `StartLimitIntervalSec / StartLimitBurst` で frequency limiting も二段防御できる
+
+**トレードオフ**: 1 分 3 回 という閾値は Phase 1 では固定値。Phase 2 計測後に調整可能にするかは ADR 別途。
+
+**関連**: §7.9 / Phase 1 spec Q41
+
+### ADR-022: Ractor `receive(timeout:)` / `select(..., timeout:)` 未サポートのフォールバック
+
+**背景**: Ruby 4.0.4 の Ractor API は `receive(timeout:)` および `select(..., timeout:)` をサポートしていない (Phase 1 spec P1-S2 スパイクで確認)。Phase 1 spec で前提としていた "Ractor 内タイマー" が実現できない問題が発覚した。
+
+**決定**: タイマー系処理 (Policy Gate Ractor の `policy.refresh_interval` 周期 fetch、Listener / Iterator の stop シグナル non-blocking lookahead) を以下のフォールバックで実装する:
+
+- **周期タイマー**: Ractor 内で `Thread.new { loop { sleep(interval); ractor << [:periodic_tick] } }` を立て、Ractor 本体は通常の `Ractor.receive` で `:periodic_tick` / `:reload` / `:stop` を待つ
+- **stop シグナル non-blocking 確認**: socket close 駆動。Engine#stop が listener socket を close すると `IO.select` / `recvfrom` が IOError で抜けるので、それを rescue してループ break。`Ractor.receive` を blocking のまま使ってよい
+- **Listener 内 inbox lookahead**: 必要としない構成にする (Phase 1 spec Q2 確定で「1 socket 1 Ractor 直列」を採用したので、Listener は次の `Ractor.receive` でしか stop を受けない)
+
+**根拠**: Ractor の現状 API に追随するための実装的妥協。将来 Ruby が `receive(timeout:)` を実装した時点で本 ADR を Supersede し、Thread フォールバックを撤廃する。
+
+**トレードオフ**:
+- Ractor 内 Thread が増えるとデバッグ複雑度が上がる (Ractor が「自分の中の Thread を持つ」設計は珍しい)
+- socket close 駆動の stop は close 順序を間違えると Ractor が hang する。Engine#stop のシャットダウンシーケンスを慎重に書く
+
+**関連**: §7.10、Phase 1 spec P1-S2 (`spikes/phase1/p1_s2.md`)
 
 ---
 
