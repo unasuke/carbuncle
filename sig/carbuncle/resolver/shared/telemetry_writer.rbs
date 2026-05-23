@@ -3,9 +3,12 @@ module Carbuncle
     module Shared
       module TelemetryWriter
         def self.build_query_row: (
-          query: untyped,
-          reply: untyped,
-          response_sent_at: Float
+          qname: String,
+          qtype: Integer,
+          client_addr: untyped,
+          recv_at: Float,
+          response_sent_at: Float,
+          reply: untyped
         ) -> Hash[Symbol, untyped]
 
         def self.skip_for_blocked_only?: (Hash[Symbol, untyped]) -> bool

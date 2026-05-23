@@ -4,7 +4,7 @@ module Carbuncle
       module Ractor
         module TelemetryRactor
           KNOWN_KEYS: Array[Symbol]
-          def self?.spawn: (?level: Symbol) -> ::Ractor
+          def self?.spawn: (?level: Symbol, ?db_enabled: bool, ?main_ractor: ::Ractor?) -> ::Ractor
         end
       end
     end

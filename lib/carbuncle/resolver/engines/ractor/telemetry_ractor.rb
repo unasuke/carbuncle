@@ -4,15 +4,25 @@ module Carbuncle
   module Resolver
     module Engines
       module Ractor
-        # In-memory counter + JSON-logger event sink. SQLite write-through is
-        # Phase 2 work; Phase 1 just keeps numbers Engine#stats can read.
-        # See spec §6.8 (Q24) and §6.16 (Q20).
+        # In-memory counter + JSON-logger event sink. Phase 1 kept Phase 1 stats
+        # in memory; Phase 2 spec §6.2 / ADR-026 adds the SQLite relay path —
+        # when `db_enabled: true` and `main_ractor:` is passed, the Ractor
+        # forwards :record_query / :rollup_now / :retention_sweep events to the
+        # main Ractor inbox (where the Engine's router Thread dispatches them to
+        # the SQLite writer Thread).
+        #
+        # Ruby 4.0.4 removed `Ractor.yield`; the cross-Ractor channel we use is
+        # the inbox + `<<` shovel operator. main_ractor must be a Ractor (the
+        # `Ractor.current` of the thread that calls Engine#start).
+        #
+        # See spec §6.8 (Q24), §6.16 (Q20), §6.1 / ADR-026 (SQLite ownership).
         module TelemetryRactor
           KNOWN_KEYS = %i[
             queries_received
             queries_blocked
             queries_rate_limited
             queries_servfail
+            queries_recorded
             cache_hits
             cache_misses
             cache_size_estimated
@@ -20,13 +30,46 @@ module Carbuncle
           ].freeze
 
           # @param level [Symbol] :debug | :info | :warn | :error
+          # @param db_enabled [Boolean] gate on the SQLite relay path (also
+          #   gates the internal rollup / retention timer Threads). When false
+          #   the Ractor behaves exactly like Phase 1.
+          # @param main_ractor [Ractor, nil] target for the relay messages
+          #   ([:db_write, row] / [:rollup, hour, prov] / [:sweep]). Required
+          #   when db_enabled is true. The Ractor itself is shareable.
           # @return [Ractor]
-          def self.spawn(level: :info)
+          def self.spawn(level: :info, db_enabled: false, main_ractor: nil)
             level_sym = level.to_sym
-            ::Ractor.new(level_sym, name: "telemetry") do |lvl|
+            relay_target = (db_enabled && main_ractor) ? main_ractor : nil
+            ::Ractor.new(level_sym, db_enabled, relay_target, name: "telemetry") do |lvl, db_on, target|
               logger = Carbuncle::Resolver::Shared::JsonLogger.new(level: lvl, component: "telemetry")
               counters = Hash.new(0)
               started_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+              if db_on && target
+                # Rollup ticker: every 60s, ask main thread to refresh the
+                # provisional row for the current hour (ADR-024).
+                Thread.new do
+                  loop do
+                    sleep 60
+                    now_ms = (Time.now.to_f * 1000).to_i
+                    hour_ms = now_ms - (now_ms % 3_600_000)
+                    ::Ractor.current << [:rollup_now, hour_ms, true]
+                  rescue
+                    break
+                  end
+                end
+                # Retention sweeper: hourly DROP TABLE for old partitions
+                # (ADR-023).
+                Thread.new do
+                  loop do
+                    sleep 3600
+                    ::Ractor.current << [:retention_sweep]
+                  rescue
+                    break
+                  end
+                end
+              end
+
               loop do
                 msg = ::Ractor.receive
                 case msg
@@ -47,6 +90,17 @@ module Carbuncle
                       snapshot = counters.dup
                       snapshot[:_uptime_sec] = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started_at
                       requester << snapshot
+                    when :record_query
+                      row = msg[1]
+                      counters[:queries_recorded] += 1
+                      decision = row[:decision]
+                      counters[:"queries_decision_#{decision}"] += 1 if decision
+                      target << [:db_write, row] if target
+                    when :rollup_now
+                      hour_ms, provisional = msg[1], msg[2]
+                      target << [:rollup, hour_ms, provisional ? true : false] if target
+                    when :retention_sweep
+                      target << [:sweep] if target
                     end
                   end
                 end

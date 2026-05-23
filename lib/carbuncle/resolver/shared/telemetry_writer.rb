@@ -18,23 +18,31 @@ module Carbuncle
       module TelemetryWriter
         module_function
 
-        # @param query [Carbuncle::Resolver::Engines::Ractor::Messages::Query]
+        # Listener-side row builder. The Listener already has the raw
+        # qname/qtype/client_addr/recv_at in scope and the enriched
+        # ResolveReply from the Iterator; this method fuses them into the
+        # Hash that TelemetryDB#insert_query expects.
+        #
+        # @param qname [String]
+        # @param qtype [Integer]
+        # @param client_addr [String, Array, nil] recvfrom return value
+        # @param recv_at [Float] monotonic clock at recv
+        # @param response_sent_at [Float] monotonic clock at the moment the
+        #   response was handed to the kernel
         # @param reply [Carbuncle::Resolver::Engines::Ractor::Messages::ResolveReply]
         #   Must carry the Phase 2 extension fields (decision, cache,
         #   dnssec_state, upstream, rcode).
-        # @param response_sent_at [Float] monotonic clock at the moment the
-        #   response was handed to the kernel (Process.clock_gettime).
         # @return [Hash] keyed exactly as TelemetryDB#insert_query expects
-        def build_query_row(query:, reply:, response_sent_at:)
+        def build_query_row(qname:, qtype:, client_addr:, recv_at:, response_sent_at:, reply:)
           {
             ts: (Time.now.to_f * 1000).to_i,
-            client: extract_client(query.client_addr),
-            qname: query.qname,
-            qtype: query.qtype,
+            client: extract_client(client_addr),
+            qname: qname,
+            qtype: qtype,
             decision: reply.decision,
             upstream: reply.upstream,
             cache: reply.cache,
-            latency_ms: (response_sent_at - query.recv_at) * 1000.0,
+            latency_ms: (response_sent_at - recv_at) * 1000.0,
             dnssec_state: reply.dnssec_state,
             rcode: reply.rcode
           }

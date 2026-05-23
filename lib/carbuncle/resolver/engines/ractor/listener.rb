@@ -19,12 +19,12 @@ module Carbuncle
         # 100ms, then on socket-close the recv path raises IOError which the
         # outer `begin/rescue` converts into a clean exit.
         module Listener
-          def self.spawn(id:, transport:, host:, port:, iterators:, telemetry:, rate_limit_qps:, rate_limit_burst:, bucket_capacity: 10_000)
+          def self.spawn(id:, transport:, host:, port:, iterators:, telemetry:, rate_limit_qps:, rate_limit_burst:, bucket_capacity: 10_000, query_log: :blocked_only)
             ::Ractor.new(
               id, transport, host, port, iterators, telemetry,
-              rate_limit_qps, rate_limit_burst, bucket_capacity,
+              rate_limit_qps, rate_limit_burst, bucket_capacity, query_log.to_sym,
               name: "listener-#{transport}-#{id}"
-            ) do |my_id, t, addr, p, iters, tel, qps, burst, bucket_cap|
+            ) do |my_id, t, addr, p, iters, tel, qps, burst, bucket_cap, qlog|
               begin
                 sock = Carbuncle::Resolver::Engines::Ractor::Listener.build_socket(t, addr, p)
               rescue => e
@@ -47,6 +47,7 @@ module Carbuncle
                 next unless ready
 
                 begin
+                  recv_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
                   if t == :udp
                     packet, from = sock.recvfrom(65535)
                     client_addr = from[3]
@@ -111,6 +112,27 @@ module Carbuncle
                 reply = ::Ractor.receive
                 if reply.respond_to?(:response_bytes)
                   Carbuncle::Resolver::Engines::Ractor::Listener.send_back(t, sock, conn, from, reply.response_bytes)
+                  response_sent_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+                  # Phase 2 spec §6.2 / ADR-026: build the telemetry row and
+                  # hand it off to TelemetryRactor. blocked_only mode drops
+                  # allow-decision rows from SQLite (the in-memory counter on
+                  # the Telemetry side still tracks them via :record_query).
+                  if tel && reply.respond_to?(:decision)
+                    qq = query.questions.first
+                    if qq
+                      row = Carbuncle::Resolver::Shared::TelemetryWriter.build_query_row(
+                        qname: qq.qname,
+                        qtype: qq.qtype,
+                        client_addr: client_addr,
+                        recv_at: recv_at,
+                        response_sent_at: response_sent_at,
+                        reply: reply
+                      )
+                      unless qlog == :blocked_only && Carbuncle::Resolver::Shared::TelemetryWriter.skip_for_blocked_only?(row)
+                        tel << [:record_query, row]
+                      end
+                    end
+                  end
                 end
               ensure
                 if t == :tcp
