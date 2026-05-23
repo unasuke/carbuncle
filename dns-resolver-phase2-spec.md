@@ -708,14 +708,14 @@ dogfooding 期間中に incident が出たら隔週 Phase 2 を伸ばす。Phase
 Telemetry SQLite:
 - [x] `lib/carbuncle/resolver/shared/telemetry_db.rb` (Q1 / Q2 / Q16 / Q17 / Q18 / Q22) — PRAGMA、partition + index 作成、stats_hourly UPSERT + provisional、retention sweep
 - [x] `lib/carbuncle/resolver/shared/telemetry_writer.rb` (row 構築ヘルパ)
-- [ ] `lib/carbuncle/resolver/engines/ractor/telemetry_ractor.rb` 拡張 — `:record_query` / `:rollup` / `:retention_sweep` ハンドラ + 2 本の Thread (rollup, sweep)。**ADR-026 により設計変更**: SQLite には直接触らず `Ractor.yield [:db_write, row]` で main thread の writer Thread に流す
+- [x] `lib/carbuncle/resolver/engines/ractor/telemetry_ractor.rb` 拡張 — `:record_query` / `:rollup_now` / `:retention_sweep` ハンドラ + 2 本の内部 Thread (rollup タイマー 60s、retention タイマー 3600s)。**ADR-026 + P2-S1 反映**: SQLite には触れず `main_ractor << [:db_write, row]` で main Ractor inbox に push (`Ractor.yield` は Ruby 4.0.4 で削除)。Engine 側で router Thread が振り分け
 - [x] P2-S1 スパイク (sqlite3 + Ractor) — Phase 2 着手直後に先行 (§9)。**結果**: sqlite3 2.9.4 は Ractor 内で open 不可、ADR-026 で「main thread Thread 所有 + TelemetryRactor relay」設計を採用
 
 Telemetry events:
-- [ ] `Engines::Ractor::Messages::ResolveReply` を decision / cache / dnssec_state / upstream / rcode で拡張 (Q21)
-- [ ] Iterator が `ResolveReply` にこれらのフィールドを詰める
-- [ ] Listener が `:record_query` を Telemetry に送る (Q21 row 構築)
-- [ ] cache.* / fetch_limiter.* / iterator.upstream_query event を debug レベルで emit (Q20)
+- [x] `Engines::Ractor::Messages::ResolveReply` を decision / cache / dnssec_state / upstream / rcode で拡張 (Q21、すべて nil 許容で Phase 1 互換)
+- [x] Iterator が `ResolveReply` にこれらのフィールドを詰める — handle_request / run_state_machine が `[bytes, meta]` を返す形に変更
+- [x] Listener が `:record_query` を Telemetry に送る (Q21 row 構築) — `TelemetryWriter.build_query_row` で組み立て、`query_log = blocked_only` のときは allow row を drop
+- [ ] cache.* / fetch_limiter.* / iterator.upstream_query event を debug レベルで emit (Q20) — 既存 iterator.upstream_query 相当の path 未拡張、後続 PR
 
 Control Plane:
 - [ ] `lib/carbuncle/resolver/engines/ractor/control_plane_ractor.rb` 拡張 — `get_config` / `set_config` / `engine_info` の 3 メソッド追加 (Q3 / Q5)
@@ -743,7 +743,8 @@ deploy / exe:
 - [ ] P2-S2 (systemd sandbox + audit syscalls) — `spikes/phase2/p2_s2.md` (Q28)
 
 テスト:
-- [x] `test/shared/test_telemetry_db.rb` (partition / rollup / retention / provisional) — 11 ケース、109 runs / 314 assertions / 0 failures
+- [x] `test/shared/test_telemetry_db.rb` (partition / rollup / retention / provisional) — 11 ケース
+- [x] `test/engines/ractor/test_telemetry_query_events.rb` (Listener → Telemetry → SQLite 二重) — 2 ケース (blocked_only mode で blocked row が観測される / allow row が drop される)
 - [ ] `test/engines/ractor/test_telemetry_query_events.rb` (Listener → Telemetry → SQLite + JSON log 二重)
 - [ ] `test/control/test_openapi_contract.rb` (Q6)
 - [ ] `test/control/test_set_config.rb` (Q3 / Q5)
@@ -783,6 +784,7 @@ ADR (design doc 更新):
 - **2026-05-23** **P2-S1 スパイク (sqlite3 + Ractor 互換性) 完了**。`spikes/phase2/p2_s1.md` + `scripts/p2_s1_sqlite3_ractor.rb`。9 観点で検証した結果、**sqlite3 2.9.4 は `SQLite3::Database#open_v2` を Ractor-unsafe としてマークしており、Ractor 内 (sub-Ractor) で open 不可** (Ractor 内 Thread でも同じ、unsafe チェックは Ractor 単位)。`T_DATA` のため Ractor 間 share も不可。fallback A (main thread Thread 所有) / C (receiver Ractor → main thread relay) は動作。Phase 2 spec §6.1 の TelemetryRactor 設計を **ADR-026 で書き換え**: TelemetryDB は main thread が所有、TelemetryRactor は relay 役、Engine#start で relay Thread + writer Thread を起動する形へ移行。
 - **2026-05-23** **ADR-026 (sqlite3 Ractor 戦略)** を `dns-resolver-design.md` §13 に追加。ADR-023〜025 は実装着手時に確定記録予定。
 - **2026-05-23** **Telemetry SQLite 基盤 (G1) 完了**: `shared/contract.rb` (CONTRACT_VERSION=1)、`shared/telemetry_db.rb` (SQLite handle + PRAGMAS + queries_YYYYMMDD 動的作成 + stats_hourly UPSERT + provisional + drop_old_partitions + meta CRUD)、`shared/telemetry_writer.rb` (row 構築 + blocked_only gate + client 正規化) を実装。`control/schema/v1.sql` (DDL) + `control/schema/README.md` (列挙値 / 命名 / 後方互換ルール) を凍結。RBS 3 種追加、`test/shared/test_telemetry_db.rb` で 11 ケース (partition / rollup with extra_total / provisional UPSERT / empty hour / retention DROP / reopen 後の永続性 など)。`rake test` 109 runs / 314 assertions / 0 failures、`rake standard` clean、`rake steep` 0 errors。TelemetryRactor 拡張は別 commit (ADR-026 の relay 設計を実装) で対応。
+- **2026-05-24** **TelemetryRactor relay + Listener 配線 (G1 完了)**: Messages::ResolveReply に decision / cache / dnssec_state / upstream / rcode を追加 (nil 許容)、Iterator の handle_request / run_state_machine が `[bytes, meta]` を返す形に変更、Listener が `TelemetryWriter.build_query_row` で row を組み立てて `[:record_query, row]` を Telemetry に送る配線を追加。Config に `telemetry_db_path` / `telemetry_retention_days` / `query_log` を追加。Engine#start に TelemetryDB instantiate + main Ractor inbox を読む **router Thread** + SQLite 書き込み専用 **writer Thread** を追加。Engine#stats も snapshot 経路を `@stats_snapshot_queue` 経由に切り替え (router Thread が振り分け)。`test/engines/ractor/test_telemetry_query_events.rb` で end-to-end (blocked NXDOMAIN → SQLite に row 観測 / allow row drop) を 2 ケース検証。**`Ractor.yield` は Ruby 4.0.4 で削除されていることが判明** (Ractor.singleton_methods に存在しない)、設計を一段書き直し: TelemetryRactor は yield ではなく `main_ractor << msg` で送るパターンに統一。decision enum も Phase 1 Policy.match の既存 symbol (`block_nxdomain` / `block_null` / `block_refused`) に揃えて schema/README + telemetry_db を修正 (`block_nx` / `block_zero` は廃止)。`rake test` 111 runs / 328 assertions / 0 failures、`rake standard` clean、`rake steep` 0 errors。
 
 ---
 
