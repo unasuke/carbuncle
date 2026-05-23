@@ -1,0 +1,9 @@
+module Carbuncle
+  module Resolver
+    module Shared
+      module Contract
+        VERSION: Integer
+      end
+    end
+  end
+end
