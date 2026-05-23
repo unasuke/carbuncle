@@ -42,14 +42,14 @@ Phase 2 freezes contract v1. A future migration that breaks any of the rules in 
 
 ### 4.1 `decision`
 
-| value           | meaning                                                              |
-|-----------------|----------------------------------------------------------------------|
-| `allow`         | resolved upstream and forwarded to client. **Not** inserted under `query_log=blocked_only`. |
-| `block_nx`      | blocked by policy, responded NXDOMAIN                                |
-| `block_refused` | blocked by policy, responded REFUSED                                 |
-| `block_zero`    | blocked by policy, responded with A 0.0.0.0 / AAAA ::                |
-| `refused`       | refused for non-policy reasons (e.g. unsupported opcode, recursion disabled) |
-| `rate_limited`  | per-client QPS / burst exceeded; query dropped or responded with `REFUSED` |
+| value             | meaning                                                              |
+|-------------------|----------------------------------------------------------------------|
+| `allow`           | resolved upstream and forwarded to client. **Not** inserted under `query_log=blocked_only`. |
+| `block_nxdomain`  | blocked by policy, responded NXDOMAIN                                |
+| `block_refused`   | blocked by policy, responded REFUSED                                 |
+| `block_null`      | blocked by policy, responded with A 0.0.0.0 / AAAA ::                |
+| `refused`         | refused for non-policy reasons (e.g. unsupported opcode, recursion disabled) |
+| `rate_limited`    | per-client QPS / burst exceeded; query dropped or responded with `REFUSED` |
 
 Future versions may add values. Consumers MUST treat unknown values as `allow`-equivalent for total counts, but MUST NOT classify them as `blocked`. The `BLOCKED_DECISIONS` constant in `telemetry_db.rb` lists the values that count toward `stats_hourly.blocked`.
 
@@ -141,7 +141,7 @@ Use `sqlite3 stats.db ".backup /path/to/backup.db"` while the resolver is runnin
 -- last 100 blocked queries today (assume today is 2026-05-23)
 SELECT ts, client, qname, qtype, decision
 FROM   queries_20260523
-WHERE  decision IN ('block_nx', 'block_refused', 'block_zero')
+WHERE  decision IN ('block_nxdomain', 'block_refused', 'block_null')
 ORDER  BY ts DESC
 LIMIT  100;
 

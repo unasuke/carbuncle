@@ -27,7 +27,9 @@ module Carbuncle
         ].freeze
 
         # decision values that count as "blocked" in the stats_hourly rollup.
-        BLOCKED_DECISIONS = %w[block_nx block_refused block_zero refused rate_limited].freeze
+        # Names mirror Pure::Policy::Matcher's return symbols verbatim — see
+        # control/schema/README.md §4.1 for the enum spec.
+        BLOCKED_DECISIONS = %w[block_nxdomain block_refused block_null refused rate_limited].freeze
 
         # cache values that count as "served from cache" in the rollup.
         CACHED_VALUES = %w[hit coalesced stale].freeze

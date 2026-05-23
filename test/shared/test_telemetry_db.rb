@@ -58,10 +58,10 @@ class TestTelemetryDB < Minitest::Test
     hour = Time.utc(2026, 5, 23, 12, 0, 0)
     hour_ms = (hour.to_f * 1000).to_i
 
-    # 1 allow + 2 block_nx + 1 hit-allow
+    # 1 allow + 2 block_nxdomain + 1 hit-allow
     @db.insert_query(sample_row(ts: hour + 60, decision: "allow", cache: "miss", latency_ms: 5.0))
-    @db.insert_query(sample_row(ts: hour + 120, decision: "block_nx", cache: "miss", latency_ms: 0.5))
-    @db.insert_query(sample_row(ts: hour + 180, decision: "block_nx", cache: "miss", latency_ms: 0.4))
+    @db.insert_query(sample_row(ts: hour + 120, decision: "block_nxdomain", cache: "miss", latency_ms: 0.5))
+    @db.insert_query(sample_row(ts: hour + 180, decision: "block_nxdomain", cache: "miss", latency_ms: 0.4))
     @db.insert_query(sample_row(ts: hour + 240, decision: "allow", cache: "hit", latency_ms: 0.1))
 
     @db.rollup_hour(hour_ms, provisional: false)
@@ -81,7 +81,7 @@ class TestTelemetryDB < Minitest::Test
     hour_ms = (hour.to_f * 1000).to_i
 
     # Only blocked rows are in queries_*; allows live only in in-memory counter
-    @db.insert_query(sample_row(ts: hour + 60, decision: "block_nx", cache: "miss", latency_ms: 0.5))
+    @db.insert_query(sample_row(ts: hour + 60, decision: "block_nxdomain", cache: "miss", latency_ms: 0.5))
     @db.insert_query(sample_row(ts: hour + 120, decision: "block_refused", cache: "miss", latency_ms: 0.4))
 
     @db.rollup_hour(hour_ms, provisional: false, extra_total: 998)
