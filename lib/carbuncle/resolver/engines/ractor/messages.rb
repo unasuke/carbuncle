@@ -36,10 +36,22 @@ module Carbuncle
 
           # Iterator -> Listener: here is the response bytes ready to be
           # written back to the client.
+          #
+          # Phase 2 spec §6.2 / Q21: extended with decision / cache /
+          # dnssec_state / upstream / rcode so the Listener can build the
+          # telemetry row (TelemetryWriter.build_query_row) without having to
+          # re-decode response_bytes. All Phase 2 fields default to nil — Phase 1
+          # callers that only set the original three fields stay backwards-
+          # compatible (the row builder treats nils as "field unknown").
           ResolveReply = Data.define(
             :listener_id,
             :correlation_id,
-            :response_bytes
+            :response_bytes,
+            :decision,
+            :cache,
+            :dnssec_state,
+            :upstream,
+            :rcode
           )
 
           # Iterator -> Validator: validate this RRset (Phase 4 use, skeleton

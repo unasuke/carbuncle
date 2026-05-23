@@ -38,10 +38,20 @@ module Carbuncle
             attr_reader listener_id: String
             attr_reader correlation_id: String
             attr_reader response_bytes: String
+            attr_reader decision: String?
+            attr_reader cache: String?
+            attr_reader dnssec_state: String?
+            attr_reader upstream: String?
+            attr_reader rcode: Integer?
             def self.new: (
               listener_id: String,
               correlation_id: String,
-              response_bytes: String
+              response_bytes: String,
+              decision: String?,
+              cache: String?,
+              dnssec_state: String?,
+              upstream: String?,
+              rcode: Integer?
             ) -> ResolveReply
           end
 

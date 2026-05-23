@@ -38,13 +38,18 @@ module Carbuncle
                 break if msg == :stop
                 case msg
                 when Carbuncle::Resolver::Engines::Ractor::Messages::ResolveRequest
-                  reply_bytes = ::Carbuncle::Resolver::Engines::Ractor::Iterator.handle_request(msg, snapshot, wl_cache, lim, hints, cache_r, fl_r, tel_r)
+                  reply_bytes, meta = ::Carbuncle::Resolver::Engines::Ractor::Iterator.handle_request(msg, snapshot, wl_cache, lim, hints, cache_r, fl_r, tel_r)
                   listener = listener_pool[msg.listener_id]
                   if listener
                     listener << Carbuncle::Resolver::Engines::Ractor::Messages::ResolveReply.new(
                       listener_id: msg.listener_id,
                       correlation_id: msg.correlation_id,
-                      response_bytes: reply_bytes
+                      response_bytes: reply_bytes,
+                      decision: meta[:decision],
+                      cache: meta[:cache],
+                      dnssec_state: meta[:dnssec_state],
+                      upstream: meta[:upstream],
+                      rcode: meta[:rcode]
                     )
                   end
                 when Array
@@ -64,31 +69,44 @@ module Carbuncle
             end
           end
 
-          # @return [String] encoded response bytes
+          # @return [Array(String, Hash)] (encoded response bytes, meta Hash)
+          #   meta carries decision / cache / dnssec_state / upstream / rcode
+          #   for the Listener to build the telemetry row.
           def self.handle_request(req, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r)
             tel_r << [:increment, :queries_received] if tel_r
+            meta = {decision: "allow", cache: "miss", dnssec_state: nil, upstream: nil, rcode: 0}
             query = req.query
             q = query.questions.first
 
             if query.header.qd_count != 1 || q.nil?
               tel_r << [:increment, :queries_servfail] if tel_r
-              return Pure::Wire.encode(Pure::Iterative.fail_response_for_query(query, :formerr))
+              response = Pure::Iterative.fail_response_for_query(query, :formerr)
+              meta[:decision] = "refused"
+              meta[:rcode] = response.header.rcode
+              return [Pure::Wire.encode(response), meta]
             end
 
             decision = Pure::Policy.match(snapshot, q.qname)
             if decision != :allow
               tel_r << [:increment, :queries_blocked] if tel_r
               blocked = Pure::Iterative.block_response(query: query, decision: decision)
-              return Pure::Wire.encode(blocked)
+              meta[:decision] = decision.to_s
+              meta[:rcode] = blocked.header.rcode
+              return [Pure::Wire.encode(blocked), meta]
             end
 
-            response = run_state_machine(query, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r)
-            Pure::Wire.encode(response)
+            response, ext_meta = run_state_machine(query, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r)
+            meta.merge!(ext_meta) if ext_meta.is_a?(Hash)
+            meta[:rcode] = response.header.rcode if response.respond_to?(:header)
+            [Pure::Wire.encode(response), meta]
           rescue => e
             tel_r << [:event, :error, "iterator.unexpected_error", {error_class: e.class.name, message: e.message}] if tel_r
-            Pure::Wire.encode(Pure::Iterative.fail_response_for_query(req.query, :servfail))
+            response = Pure::Iterative.fail_response_for_query(req.query, :servfail)
+            [Pure::Wire.encode(response), {decision: "refused", cache: "miss", dnssec_state: nil, upstream: nil, rcode: response.header.rcode}]
           end
 
+          # @return [Array(Object, Hash)] (response Message or fail response,
+          #   meta_extra Hash with :cache and :upstream)
           def self.run_state_machine(query, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r)
             state = Pure::Iterative.initial(
               query: query,
@@ -100,12 +118,14 @@ module Carbuncle
             acquired_addrs = []
             key = Pure::Cache::Key.new(name_lc: state.qname, qtype: state.qtype, qclass: state.qclass)
             succeeded = false
+            cache_outcome = "miss"
+            upstream_addr = nil
 
             begin
               loop do
                 if monotonic > deadline
                   tel_r << [:increment, :queries_servfail] if tel_r
-                  return Pure::Iterative.fail_response(state, :servfail)
+                  return [Pure::Iterative.fail_response(state, :servfail), {cache: cache_outcome, upstream: upstream_addr}]
                 end
 
                 action = Pure::Iterative.next_action(state)
@@ -116,6 +136,7 @@ module Carbuncle
                   entry = wl_cache.get(cache_key, now: now)
                   if entry
                     tel_r << [:increment, :cache_hits] if tel_r
+                    cache_outcome = "hit"
                     state = Pure::Iterative.apply_cache_hit(state, entry)
                     next
                   end
@@ -131,20 +152,23 @@ module Carbuncle
                   case msg.first
                   when :cache_hit
                     tel_r << [:increment, :cache_hits] if tel_r
+                    cache_outcome = "hit"
                     wl_cache.put(cache_key, msg[2])
                     state = Pure::Iterative.apply_cache_hit(state, msg[2])
                   when :wait
                     drained = receive_for(%i[resolved iterate_failed])
                     if drained.first == :resolved
                       tel_r << [:increment, :cache_hits] if tel_r
+                      cache_outcome = "coalesced"
                       wl_cache.put(cache_key, drained[2])
                       state = Pure::Iterative.apply_cache_hit(state, drained[2])
                     else
                       tel_r << [:increment, :queries_servfail] if tel_r
-                      return Pure::Iterative.fail_response_for_query(query, :servfail)
+                      return [Pure::Iterative.fail_response_for_query(query, :servfail), {cache: cache_outcome, upstream: upstream_addr}]
                     end
                   when :iterate
                     tel_r << [:increment, :cache_misses] if tel_r
+                    cache_outcome = "miss"
                     state = Pure::Iterative.apply_cache_hit(state, nil)
                   end
                 when :now
@@ -154,6 +178,7 @@ module Carbuncle
                 when :query_ns
                   addr, packet = action[1], action[2]
                   addr_str = unwrap_addr(addr).first.to_s
+                  upstream_addr = addr_str
                   fl_r << [:acquire, addr_str, ::Ractor.current] if fl_r
                   # Same self-resend filter as cache lookup.
                   receive_for([:granted]) if fl_r
@@ -166,12 +191,12 @@ module Carbuncle
                   succeeded = true
                   put_entry = build_cache_entry(query, action[1], limits, monotonic)
                   cache_r << [:put, key, put_entry] if put_entry
-                  return action[1]
+                  return [action[1], {cache: cache_outcome, upstream: upstream_addr}]
                 when :fail
                   tel_r << [:increment, :queries_servfail] if tel_r && action[1] == :servfail
-                  return Pure::Iterative.fail_response(state, action[1])
+                  return [Pure::Iterative.fail_response(state, action[1]), {cache: cache_outcome, upstream: upstream_addr}]
                 else
-                  return Pure::Iterative.fail_response(state, :servfail)
+                  return [Pure::Iterative.fail_response(state, :servfail), {cache: cache_outcome, upstream: upstream_addr}]
                 end
               end
             ensure
