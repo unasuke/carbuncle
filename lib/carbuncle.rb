@@ -37,6 +37,7 @@ end
 require_relative "carbuncle/resolver/shared/limits"
 require_relative "carbuncle/resolver/shared/json_logger"
 require_relative "carbuncle/resolver/shared/contract"
+require_relative "carbuncle/resolver/shared/telemetry_db"
 require_relative "carbuncle/resolver/pure/wire/message"
 require_relative "carbuncle/resolver/pure/wire/edns"
 require_relative "carbuncle/resolver/pure/wire/dnssec_rr"

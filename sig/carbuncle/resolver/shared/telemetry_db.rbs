@@ -1,0 +1,26 @@
+module Carbuncle
+  module Resolver
+    module Shared
+      class TelemetryDB
+        PRAGMAS: Array[String]
+        BLOCKED_DECISIONS: Array[String]
+        CACHED_VALUES: Array[String]
+        DEFAULT_RETENTION_DAYS: Integer
+
+        attr_reader path: String
+        attr_reader retention_days: Integer
+
+        def initialize: (path: String, ?retention_days: Integer) -> void
+        def close: () -> void
+        def partition_name: (Integer) -> String
+        def insert_query: (Hash[Symbol, untyped]) -> void
+        def rollup_hour: (Integer, ?provisional: bool, ?extra_total: Integer) -> void
+        def drop_old_partitions: (Time) -> Array[String]
+        def update_retention: (Integer) -> Integer
+        def meta_get: (String) -> String?
+        def meta_set: (String, String) -> void
+        def partition_tables: () -> Array[String]
+      end
+    end
+  end
+end

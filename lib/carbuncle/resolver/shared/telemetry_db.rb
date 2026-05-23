@@ -1,0 +1,205 @@
+# frozen_string_literal: true
+
+require "sqlite3"
+require_relative "contract"
+
+module Carbuncle
+  module Resolver
+    module Shared
+      # Phase 2 spec §6.1 / ADR-026 — TelemetryDB
+      #
+      # SQLite-backed per-query log + hourly rollup + retention sweep.
+      # **Must be instantiated on the main thread.** sqlite3 2.9.4 marks
+      # `SQLite3::Database#open_v2` as Ractor-unsafe (P2-S1 spike), so any
+      # attempt to construct this class from inside a sub-Ractor will raise
+      # `Ractor::UnsafeError`. ADR-026 describes the relay design that keeps
+      # the DB on the main thread while TelemetryRactor stays Ractor-side.
+      #
+      # Schema (contract v1): `meta`, `queries_YYYYMMDD` (daily UTC partition),
+      # `stats_hourly`. DDL canonical source: `control/schema/v1.sql`.
+      class TelemetryDB
+        PRAGMAS = [
+          "PRAGMA journal_mode = WAL",
+          "PRAGMA synchronous = NORMAL",
+          "PRAGMA cache_size = -64000",
+          "PRAGMA mmap_size = 268435456",
+          "PRAGMA temp_store = MEMORY"
+        ].freeze
+
+        # decision values that count as "blocked" in the stats_hourly rollup.
+        BLOCKED_DECISIONS = %w[block_nx block_refused block_zero refused rate_limited].freeze
+
+        # cache values that count as "served from cache" in the rollup.
+        CACHED_VALUES = %w[hit coalesced stale].freeze
+
+        DEFAULT_RETENTION_DAYS = 30
+
+        attr_reader :path, :retention_days
+
+        def initialize(path:, retention_days: DEFAULT_RETENTION_DAYS)
+          @path = path
+          @retention_days = retention_days
+          @db = SQLite3::Database.new(path)
+          PRAGMAS.each { |sql| @db.execute(sql) }
+          @created_partitions = Set.new
+          ensure_meta!
+          ensure_stats_hourly!
+        end
+
+        def close
+          @db&.close
+          @db = nil
+        end
+
+        # @param epoch_ms [Integer]
+        # @return [String] e.g. "queries_20260523"
+        def partition_name(epoch_ms)
+          Time.at(epoch_ms / 1000.0).utc.strftime("queries_%Y%m%d")
+        end
+
+        # Insert one row into the daily partition determined by `row[:ts]`.
+        # Creates the partition (with all three indexes) on first encounter.
+        #
+        # @param row [Hash] keys: ts, client, qname, qtype, decision, upstream,
+        #                   cache, latency_ms, dnssec_state, rcode
+        def insert_query(row)
+          table = partition_name(row[:ts])
+          ensure_partition!(table)
+          @db.execute(
+            "INSERT INTO #{table} (ts, client, qname, qtype, decision, upstream, " \
+              "cache, latency_ms, dnssec_state, rcode) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [row[:ts], row[:client], row[:qname], row[:qtype], row[:decision],
+              row[:upstream], row[:cache], row[:latency_ms], row[:dnssec_state], row[:rcode]]
+          )
+        end
+
+        # Aggregate the queries_* partition(s) covering [hour_ms, hour_ms+1h)
+        # into a single stats_hourly row.
+        #
+        # @param hour_ms [Integer] start of the hour in epoch ms (UTC)
+        # @param provisional [Boolean] true = current in-progress hour (5-min
+        #   refresh, ADR-024); false = finalized rollup of a closed hour
+        # @param extra_total [Integer] number of `allow`-decision queries that
+        #   were *not* inserted into queries_* under `query_log=blocked_only`.
+        #   Added to the COUNT(*) of the partition so stats_hourly.total stays
+        #   accurate regardless of policy. Pass 0 under `query_log=full`.
+        def rollup_hour(hour_ms, provisional: false, extra_total: 0)
+          table = partition_name(hour_ms)
+          ensure_partition!(table)
+          binds = BLOCKED_DECISIONS + CACHED_VALUES + [hour_ms, hour_ms + 3_600_000]
+          row = @db.execute(<<~SQL, binds).first
+            SELECT COUNT(*) AS c,
+                   SUM(CASE WHEN decision IN (#{BLOCKED_DECISIONS.map { "?" }.join(",")}) THEN 1 ELSE 0 END) AS blocked,
+                   SUM(CASE WHEN cache    IN (#{CACHED_VALUES.map { "?" }.join(",")}) THEN 1 ELSE 0 END) AS cached,
+                   AVG(latency_ms) AS avg_latency_ms
+            FROM #{table}
+            WHERE ts >= ? AND ts < ?
+          SQL
+          # SQLite returns nil cells for empty sets; coerce.
+          partition_total = (row && row[0]) || 0
+          blocked = (row && row[1]) || 0
+          cached = (row && row[2]) || 0
+          avg_latency_ms = row && row[3]
+          total = partition_total + extra_total
+
+          @db.execute(<<~SQL, [hour_ms, total, blocked, cached, avg_latency_ms, nil, provisional ? 1 : 0])
+            INSERT INTO stats_hourly (hour, total, blocked, cached, avg_latency_ms, p99_latency_ms, provisional)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(hour) DO UPDATE SET
+              total          = excluded.total,
+              blocked        = excluded.blocked,
+              cached         = excluded.cached,
+              avg_latency_ms = excluded.avg_latency_ms,
+              p99_latency_ms = excluded.p99_latency_ms,
+              provisional    = excluded.provisional
+          SQL
+        end
+
+        # DROP TABLE for any queries_* partition whose date is older than
+        # `now - retention_days`. Idempotent.
+        #
+        # @param now [Time]
+        # @return [Array<String>] dropped table names
+        def drop_old_partitions(now)
+          cutoff = (now.utc - (retention_days * 86_400)).strftime("%Y%m%d")
+          dropped = []
+          partition_tables.each do |table|
+            date = table.sub(/^queries_/, "")
+            next unless date.match?(/\A\d{8}\z/)
+            if date < cutoff
+              @db.execute("DROP TABLE IF EXISTS #{table}")
+              @created_partitions.delete(table)
+              dropped << table
+            end
+          end
+          dropped
+        end
+
+        def update_retention(days)
+          @retention_days = days
+        end
+
+        def meta_get(key)
+          row = @db.execute("SELECT value FROM meta WHERE key = ?", [key]).first
+          row && row[0]
+        end
+
+        def meta_set(key, value)
+          @db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", [key, value])
+        end
+
+        # Convenience for tests: list current partition table names.
+        def partition_tables
+          @db.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'queries_%'")
+            .map { |r| r[0] }
+        end
+
+        private
+
+        def ensure_meta!
+          @db.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
+          @db.execute(
+            "INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)",
+            ["contract_version", Contract::VERSION.to_s]
+          )
+        end
+
+        def ensure_stats_hourly!
+          @db.execute(<<~SQL)
+            CREATE TABLE IF NOT EXISTS stats_hourly (
+              hour            INTEGER PRIMARY KEY,
+              total           INTEGER NOT NULL DEFAULT 0,
+              blocked         INTEGER NOT NULL DEFAULT 0,
+              cached          INTEGER NOT NULL DEFAULT 0,
+              avg_latency_ms  REAL,
+              p99_latency_ms  REAL,
+              provisional     INTEGER NOT NULL DEFAULT 0
+            )
+          SQL
+        end
+
+        def ensure_partition!(table)
+          return if @created_partitions.include?(table)
+          @db.execute(<<~SQL)
+            CREATE TABLE IF NOT EXISTS #{table} (
+              ts           INTEGER NOT NULL,
+              client       TEXT NOT NULL,
+              qname        TEXT NOT NULL,
+              qtype        INTEGER NOT NULL,
+              decision     TEXT NOT NULL,
+              upstream     TEXT,
+              cache        TEXT NOT NULL,
+              latency_ms   REAL NOT NULL,
+              dnssec_state TEXT,
+              rcode        INTEGER NOT NULL
+            )
+          SQL
+          @db.execute("CREATE INDEX IF NOT EXISTS idx_#{table}_ts ON #{table}(ts DESC)")
+          @db.execute("CREATE INDEX IF NOT EXISTS idx_#{table}_decision ON #{table}(decision, ts DESC)")
+          @db.execute("CREATE INDEX IF NOT EXISTS idx_#{table}_qname ON #{table}(qname)")
+          @created_partitions << table
+        end
+      end
+    end
+  end
+end
