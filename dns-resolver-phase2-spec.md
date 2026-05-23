@@ -706,8 +706,8 @@ dogfooding 期間中に incident が出たら隔週 Phase 2 を伸ばす。Phase
 ### Deliverables checklist
 
 Telemetry SQLite:
-- [ ] `lib/carbuncle/resolver/shared/telemetry_db.rb` (Q1 / Q2 / Q16 / Q17 / Q18 / Q22) — PRAGMA、partition + index 作成、stats_hourly UPSERT + provisional、retention sweep
-- [ ] `lib/carbuncle/resolver/shared/telemetry_writer.rb` (row 構築ヘルパ)
+- [x] `lib/carbuncle/resolver/shared/telemetry_db.rb` (Q1 / Q2 / Q16 / Q17 / Q18 / Q22) — PRAGMA、partition + index 作成、stats_hourly UPSERT + provisional、retention sweep
+- [x] `lib/carbuncle/resolver/shared/telemetry_writer.rb` (row 構築ヘルパ)
 - [ ] `lib/carbuncle/resolver/engines/ractor/telemetry_ractor.rb` 拡張 — `:record_query` / `:rollup` / `:retention_sweep` ハンドラ + 2 本の Thread (rollup, sweep)。**ADR-026 により設計変更**: SQLite には直接触らず `Ractor.yield [:db_write, row]` で main thread の writer Thread に流す
 - [x] P2-S1 スパイク (sqlite3 + Ractor) — Phase 2 着手直後に先行 (§9)。**結果**: sqlite3 2.9.4 は Ractor 内で open 不可、ADR-026 で「main thread Thread 所有 + TelemetryRactor relay」設計を採用
 
@@ -722,12 +722,12 @@ Control Plane:
 - [ ] auth header (`auth: Bearer <token>\n`) を connection の 1 行目で検証 (Q4)
 - [ ] `OpenSSL.fixed_length_secure_compare` で token 比較 (Q4)
 - [ ] `Engine#start` で `SecureRandom.hex(32)` を生成し `config.control.token_file` に書き出す
-- [ ] `lib/carbuncle/resolver/shared/contract.rb` で `CONTRACT_VERSION = 1` を一元定数化
+- [x] `lib/carbuncle/resolver/shared/contract.rb` で `CONTRACT_VERSION = 1` を一元定数化
 
 公開境界 (`control/`):
 - [ ] `control/openapi.yaml` — 6 メソッドの params/result/errors を JSON Schema 2020-12 で記述 (Q6 / Q19)
-- [ ] `control/schema/v1.sql` — `queries_YYYYMMDD` (テンプレート) / `stats_hourly` / `meta` の DDL (Q16 index 3 個 + provisional 列)
-- [ ] `control/schema/README.md` — 列挙値一覧、partition 命名 (UTC)、後方互換ルール
+- [x] `control/schema/v1.sql` — `queries_YYYYMMDD` (テンプレート) / `stats_hourly` / `meta` の DDL (Q16 index 3 個 + provisional 列)
+- [x] `control/schema/README.md` — 列挙値一覧、partition 命名 (UTC)、後方互換ルール
 
 deploy / exe:
 - [ ] `exe/carbuncle-resolver` を拡張 — `--write-token PATH`
@@ -743,7 +743,7 @@ deploy / exe:
 - [ ] P2-S2 (systemd sandbox + audit syscalls) — `spikes/phase2/p2_s2.md` (Q28)
 
 テスト:
-- [ ] `test/shared/test_telemetry_db.rb` (partition / rollup / retention / provisional)
+- [x] `test/shared/test_telemetry_db.rb` (partition / rollup / retention / provisional) — 11 ケース、109 runs / 314 assertions / 0 failures
 - [ ] `test/engines/ractor/test_telemetry_query_events.rb` (Listener → Telemetry → SQLite + JSON log 二重)
 - [ ] `test/control/test_openapi_contract.rb` (Q6)
 - [ ] `test/control/test_set_config.rb` (Q3 / Q5)
@@ -782,6 +782,7 @@ ADR (design doc 更新):
 - **2026-05-23** `sqlite3 ~> 2.9` gem を carbuncle.gemspec の dependency に追加。bundle install 後 sqlite3 2.9.4 (x86_64-linux-gnu, precompiled) が入る。
 - **2026-05-23** **P2-S1 スパイク (sqlite3 + Ractor 互換性) 完了**。`spikes/phase2/p2_s1.md` + `scripts/p2_s1_sqlite3_ractor.rb`。9 観点で検証した結果、**sqlite3 2.9.4 は `SQLite3::Database#open_v2` を Ractor-unsafe としてマークしており、Ractor 内 (sub-Ractor) で open 不可** (Ractor 内 Thread でも同じ、unsafe チェックは Ractor 単位)。`T_DATA` のため Ractor 間 share も不可。fallback A (main thread Thread 所有) / C (receiver Ractor → main thread relay) は動作。Phase 2 spec §6.1 の TelemetryRactor 設計を **ADR-026 で書き換え**: TelemetryDB は main thread が所有、TelemetryRactor は relay 役、Engine#start で relay Thread + writer Thread を起動する形へ移行。
 - **2026-05-23** **ADR-026 (sqlite3 Ractor 戦略)** を `dns-resolver-design.md` §13 に追加。ADR-023〜025 は実装着手時に確定記録予定。
+- **2026-05-23** **Telemetry SQLite 基盤 (G1) 完了**: `shared/contract.rb` (CONTRACT_VERSION=1)、`shared/telemetry_db.rb` (SQLite handle + PRAGMAS + queries_YYYYMMDD 動的作成 + stats_hourly UPSERT + provisional + drop_old_partitions + meta CRUD)、`shared/telemetry_writer.rb` (row 構築 + blocked_only gate + client 正規化) を実装。`control/schema/v1.sql` (DDL) + `control/schema/README.md` (列挙値 / 命名 / 後方互換ルール) を凍結。RBS 3 種追加、`test/shared/test_telemetry_db.rb` で 11 ケース (partition / rollup with extra_total / provisional UPSERT / empty hour / retention DROP / reopen 後の永続性 など)。`rake test` 109 runs / 314 assertions / 0 failures、`rake standard` clean、`rake steep` 0 errors。TelemetryRactor 拡張は別 commit (ADR-026 の relay 設計を実装) で対応。
 
 ---
 
