@@ -1,0 +1,16 @@
+module Carbuncle
+  module Resolver
+    module Shared
+      module TelemetryWriter
+        def self.build_query_row: (
+          query: untyped,
+          reply: untyped,
+          response_sent_at: Float
+        ) -> Hash[Symbol, untyped]
+
+        def self.skip_for_blocked_only?: (Hash[Symbol, untyped]) -> bool
+        def self.extract_client: (untyped) -> String
+      end
+    end
+  end
+end
