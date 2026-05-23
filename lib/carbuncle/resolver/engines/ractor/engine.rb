@@ -31,12 +31,31 @@ module Carbuncle
             @stop_queue = Queue.new
             @stopped = false
             @started_at = nil
+            @telemetry_db = nil
+            @telemetry_writer_queue = nil
+            @stats_snapshot_queue = nil
+            @telemetry_router_thread = nil
+            @telemetry_writer_thread = nil
           end
 
           def start
             @started_at = monotonic
-            telemetry = Carbuncle::Resolver::Engines::Ractor::TelemetryRactor.spawn(level: log_level)
+            db_path = telemetry_db_path
+            if db_path
+              @telemetry_db = Carbuncle::Resolver::Shared::TelemetryDB.new(
+                path: db_path,
+                retention_days: telemetry_retention_days
+              )
+              @telemetry_writer_queue = Queue.new
+              @stats_snapshot_queue = Queue.new
+            end
+            telemetry = Carbuncle::Resolver::Engines::Ractor::TelemetryRactor.spawn(
+              level: log_level,
+              db_enabled: !@telemetry_db.nil?,
+              main_ractor: @telemetry_db.nil? ? nil : ::Ractor.current
+            )
             @ractors[:telemetry] = telemetry
+            start_telemetry_threads if @telemetry_db
 
             fetch_limiter = Carbuncle::Resolver::Engines::Ractor::FetchLimiter.spawn(limit: limits.per_ns_inflight)
             @ractors[:fetch_limiter] = fetch_limiter
@@ -88,7 +107,8 @@ module Carbuncle
                   iterators: iterators.dup.freeze,
                   telemetry: telemetry,
                   rate_limit_qps: limits.per_client_qps,
-                  rate_limit_burst: limits.per_client_burst
+                  rate_limit_burst: limits.per_client_burst,
+                  query_log: query_log
                 )
                 listeners_by_id[listener_id] = l
                 iterators.each { |r| r << [:register_listener, listener_id, l] }
@@ -115,7 +135,14 @@ module Carbuncle
           def stats
             return {} if @ractors[:telemetry].nil?
             @ractors[:telemetry] << [:dump, ::Ractor.current]
-            snap = ::Ractor.receive
+            snap = if @stats_snapshot_queue
+              # Router Thread drains the main Ractor inbox; the snapshot is
+              # routed here via the queue.
+              @stats_snapshot_queue.pop
+            else
+              # No router Thread (db disabled) — direct receive on main inbox.
+              ::Ractor.receive
+            end
             snap[:engine] = "ractor"
             snap[:uptime_sec] = snap.delete(:_uptime_sec)
             snap
@@ -132,6 +159,54 @@ module Carbuncle
           end
 
           private
+
+          # Phase 2 / ADR-026 — main Ractor owns TelemetryDB. Ruby 4.0.4
+          # removed Ractor.yield, so TelemetryRactor pushes :db_write etc to
+          # the main Ractor's inbox via `<<`. Two helper Threads on the main
+          # Ractor split the work:
+          #
+          #   router_thread — reads main inbox with Ractor.receive, splits by
+          #                   type: stats snapshots go to @stats_snapshot_queue,
+          #                   :db_write / :rollup / :sweep go to the writer
+          #                   queue.
+          #   writer_thread — drains the writer queue and calls TelemetryDB
+          #                   methods (which are not Ractor-safe in sqlite3
+          #                   2.9.4 — P2-S1).
+          def start_telemetry_threads
+            writer_queue = @telemetry_writer_queue
+            stats_queue = @stats_snapshot_queue
+            db = @telemetry_db
+            @telemetry_router_thread = Thread.new(writer_queue, stats_queue) do |wq, sq|
+              loop do
+                msg = ::Ractor.receive
+                break if msg == :__router_stop__
+                if msg.is_a?(Array) && [:db_write, :rollup, :sweep].include?(msg.first)
+                  wq << msg
+                elsif msg.is_a?(Hash) && msg.key?(:_uptime_sec)
+                  sq << msg
+                  # Unknown shapes are dropped silently; they would otherwise
+                  # accumulate in the queues and never be drained.
+                end
+              rescue => e
+                warn "[telemetry router] #{e.class}: #{e.message}"
+              end
+            end
+            @telemetry_writer_thread = Thread.new(writer_queue, db) do |q, database|
+              loop do
+                msg = q.pop
+                break if msg == :__writer_stop__
+                begin
+                  case msg.first
+                  when :db_write then database.insert_query(msg[1])
+                  when :rollup then database.rollup_hour(msg[1], provisional: msg[2])
+                  when :sweep then database.drop_old_partitions(Time.now)
+                  end
+                rescue => e
+                  warn "[telemetry writer] #{e.class}: #{e.message}"
+                end
+              end
+            end
+          end
 
           def shutdown_sequence
             telemetry = @ractors[:telemetry]
@@ -167,6 +242,35 @@ module Carbuncle
               rescue
                 nil
               end
+            end
+            shutdown_telemetry_threads
+            @telemetry_db&.close
+          end
+
+          def shutdown_telemetry_threads
+            if @telemetry_router_thread
+              # Send a stop sentinel into our own inbox so the router loop
+              # picks it up the next time it Ractor.receives.
+              begin
+                ::Ractor.current << :__router_stop__
+              rescue
+                nil
+              end
+              begin
+                @telemetry_router_thread.join(2)
+              rescue
+                nil
+              end
+              @telemetry_router_thread = nil
+            end
+            if @telemetry_writer_thread && @telemetry_writer_queue
+              @telemetry_writer_queue << :__writer_stop__
+              begin
+                @telemetry_writer_thread.join(2)
+              rescue
+                nil
+              end
+              @telemetry_writer_thread = nil
             end
           end
 
@@ -220,6 +324,18 @@ module Carbuncle
 
           def listen_specs
             @config.listen_specs # Array of {transport: :udp/:tcp, host:, port:}
+          end
+
+          def telemetry_db_path
+            @config.respond_to?(:telemetry_db_path) ? @config.telemetry_db_path : nil
+          end
+
+          def telemetry_retention_days
+            @config.respond_to?(:telemetry_retention_days) ? @config.telemetry_retention_days : 30
+          end
+
+          def query_log
+            @config.respond_to?(:query_log) ? @config.query_log : :blocked_only
           end
         end
       end

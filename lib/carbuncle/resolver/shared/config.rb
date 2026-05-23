@@ -18,11 +18,12 @@ module Carbuncle
         attr_reader :raw, :listen_specs, :limits, :initial_snapshot, :root_hints,
           :iterator_count, :workers_per_listener, :worker_local_size,
           :cache_max_entries, :refresh_interval, :log_level, :control_socket,
-          :engine
+          :engine, :telemetry_db_path, :telemetry_retention_days, :query_log
 
         def initialize(raw, listen_specs:, limits:, initial_snapshot:, root_hints:,
           iterator_count:, workers_per_listener:, worker_local_size:,
-          cache_max_entries:, refresh_interval:, log_level:, control_socket:, engine:)
+          cache_max_entries:, refresh_interval:, log_level:, control_socket:, engine:,
+          telemetry_db_path: nil, telemetry_retention_days: 30, query_log: :blocked_only)
           @raw = raw
           @listen_specs = listen_specs.freeze
           @limits = limits
@@ -36,6 +37,9 @@ module Carbuncle
           @log_level = log_level
           @control_socket = control_socket
           @engine = engine
+          @telemetry_db_path = telemetry_db_path
+          @telemetry_retention_days = telemetry_retention_days
+          @query_log = query_log.to_sym
         end
 
         class ValidationError < StandardError
@@ -107,6 +111,8 @@ module Carbuncle
           initial_snapshot = build_initial_snapshot(policy_block, overrides)
           root_hints = build_root_hints(hash[:upstream] || {}, overrides)
 
+          telemetry_block = hash[:telemetry] || {}
+
           new(
             hash,
             listen_specs: listen_specs,
@@ -120,7 +126,10 @@ module Carbuncle
             refresh_interval: policy_block[:refresh_interval] || 86400,
             log_level: (overrides[:log_level] || logging_block[:level] || "info").to_sym,
             control_socket: control_block[:ipc_socket] || DEFAULT_CONTROL_SOCKET,
-            engine: overrides[:engine] || hash[:engine] || "ractor"
+            engine: overrides[:engine] || hash[:engine] || "ractor",
+            telemetry_db_path: overrides[:telemetry_db_path] || telemetry_block[:db_path],
+            telemetry_retention_days: telemetry_block[:retention_days] || 30,
+            query_log: (overrides[:query_log] || logging_block[:query_log] || "blocked_only").to_sym
           )
         end
 

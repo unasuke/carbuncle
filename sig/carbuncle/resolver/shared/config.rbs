@@ -19,6 +19,9 @@ module Carbuncle
         attr_reader log_level: Symbol
         attr_reader control_socket: String
         attr_reader engine: String
+        attr_reader telemetry_db_path: String?
+        attr_reader telemetry_retention_days: Integer
+        attr_reader query_log: Symbol
 
         def initialize: (
           Hash[Symbol, untyped],
@@ -33,7 +36,10 @@ module Carbuncle
           refresh_interval: Integer,
           log_level: Symbol,
           control_socket: String,
-          engine: String
+          engine: String,
+          ?telemetry_db_path: String?,
+          ?telemetry_retention_days: Integer,
+          ?query_log: Symbol
         ) -> void
 
         class ValidationError < StandardError
