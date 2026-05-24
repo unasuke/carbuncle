@@ -3,19 +3,40 @@ module Carbuncle
     module Engines
       module Ractor
         module ControlPlaneRactor
+          HOT_RELOADABLE: Array[Symbol]
+
           def self?.spawn: (
             socket_path: String,
             policy_gate: ::Ractor?,
             cache: ::Ractor?,
-            telemetry: ::Ractor?
+            telemetry: ::Ractor?,
+            ?token: String?,
+            ?engine_info: Hash[Symbol | String, untyped]?,
+            ?config_snapshot: Hash[Symbol | String, untyped]?
           ) -> ::Ractor
+
+          def self?.token_ok?: (String?, String) -> bool
+          def self?.gets_with_timeout: (untyped, Float) -> String?
 
           def self?.handle_method: (
             Hash[String, untyped],
             ::Ractor?,
             ::Ractor?,
-            ::Ractor?
+            ::Ractor?,
+            Hash[Symbol, untyped],
+            Hash[Symbol | String, untyped]
           ) -> Hash[Symbol, untyped]
+
+          def self?.process_set_config: (
+            Hash[String, untyped],
+            Hash[Symbol | String, untyped],
+            ::Ractor?,
+            untyped
+          ) -> Hash[Symbol, untyped]
+
+          def self?.deep_symbolize: (untyped) -> untyped
+          def self?.deep_diff_keys: (Hash[Symbol | String, untyped], Hash[Symbol | String, untyped]) -> Array[Symbol]
+          def self?.mask_secrets: (untyped) -> untyped
         end
       end
     end
