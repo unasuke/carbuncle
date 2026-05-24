@@ -1,0 +1,186 @@
+# Carbuncle DNS — Control Plane IPC schema (contract_version = 1)
+#
+# Phase 2 spec §6.4 / Q6 — JSON-RPC 2.0 over a Unix domain socket cannot be
+# expressed cleanly in OpenAPI 3, so this is a **custom YAML schema**. Each
+# method's `params` and `result` carries a JSON Schema 2020-12 fragment
+# describing the shape; non-schema fields (auth, errors, transport) sit at the
+# top level. carbuncle-web (separate repo, Phase 2.5) pulls this file via a
+# CI artifact or git submodule and pins to `contract_version: 1`.
+#
+# Source of truth for the runtime constant: lib/carbuncle/resolver/shared/contract.rb
+# Source of truth for the JSON-RPC dispatcher: lib/carbuncle/resolver/engines/ractor/control_plane_ractor.rb
+# Contract test: test/control/test_openapi_contract.rb
+
+contract_version: 1
+
+# Wire transport — line-delimited JSON-RPC 2.0 over UDS.
+transport:
+  protocol: jsonrpc-2.0
+  framing: line-delimited
+  socket: unix
+  default_path: /run/carbuncle/control.sock
+  default_mode: "0660"
+
+# Authentication preamble (ADR-025). When the resolver runs with a configured
+# token, every connection must start with this exact frame BEFORE any
+# JSON-RPC request. The token value is a 64-char lowercase hex string
+# generated at resolver start (SecureRandom.hex(32)) and persisted to
+# config.control.token_file (mode 0640).
+auth:
+  type: bearer_token
+  header_line: "auth: Bearer <token>"
+  header_name_case_insensitive: true
+  token_format:
+    type: string
+    pattern: "^[0-9a-f]{64}$"
+  comparison: constant_time
+  silent_client_timeout_seconds: 2
+
+# Method dispatch table. Each `result` schema describes the success-case
+# payload (the entire JSON-RPC `result` field). Error responses follow the
+# JSON-RPC 2.0 standard (`error: {code, message, data?}`); see the `errors`
+# section below for the codes this contract defines.
+methods:
+
+  reload_policy:
+    description: |
+      Trigger a Policy Gate Ractor reload from current blocklist + allowlist
+      sources. Idempotent. Returns immediately; the actual fetch happens
+      asynchronously.
+    params:
+      type: object
+      additionalProperties: false
+    result:
+      type: object
+      properties:
+        accepted:
+          type: boolean
+      required: [accepted]
+
+  flush_cache:
+    description: |
+      Drop every entry in the central LRU cache and broadcast a
+      worker-local flush. Idempotent.
+    params:
+      type: object
+      additionalProperties: false
+    result:
+      type: object
+      properties:
+        accepted:
+          type: boolean
+      required: [accepted]
+
+  stats:
+    description: |
+      In-memory counter snapshot from the Telemetry Ractor. Keys are
+      open-ended (additional counters may appear as new instrumentation
+      lands); consumers MUST tolerate unknown keys. The minimal contract is:
+      engine, uptime_sec, plus the queries_* / cache_* keys listed below.
+    params:
+      type: object
+      additionalProperties: false
+    result:
+      type: object
+      # additionalProperties: true — extra counters allowed
+      properties:
+        engine:               {type: string}
+        uptime_sec:           {type: number}
+        queries_received:     {type: integer}
+        queries_blocked:      {type: integer}
+        queries_rate_limited: {type: integer}
+        queries_servfail:     {type: integer}
+        queries_recorded:     {type: integer}
+        cache_hits:           {type: integer}
+        cache_misses:         {type: integer}
+        cache_size_estimated: {type: integer}
+        ractor_died:          {type: integer}
+      required: [engine, uptime_sec]
+
+  get_config:
+    description: |
+      Full resolver Config snapshot. Sensitive values are masked: in
+      particular control.token (if present) is replaced with the literal
+      string "******".
+    params:
+      type: object
+      additionalProperties: false
+    result:
+      type: object
+      description: |
+        Mirror of the YAML config hash. Schema is intentionally open —
+        carbuncle-web should treat any unknown key conservatively.
+
+  set_config:
+    description: |
+      Full-replace semantics. The server deep-diffs the incoming `config`
+      against the current snapshot. Top-level keys in HOT_RELOADABLE
+      (`policy`, `logging`, `telemetry`) may differ; anything else yields
+      -32002 restart_required. Schema-invalid payloads yield -32003
+      validation_failed.
+    params:
+      type: object
+      properties:
+        config:
+          type: object
+      required: [config]
+      additionalProperties: false
+    result:
+      type: object
+      properties:
+        accepted:
+          type: boolean
+        applied:
+          type: array
+          items: {type: string}
+      required: [accepted, applied]
+
+  engine_info:
+    description: |
+      Static identity of the running resolver. `contract_version` here
+      matches the top-level `contract_version` of this file (it is the
+      single field carbuncle-web should pin against before consuming any
+      other endpoint).
+    params:
+      type: object
+      additionalProperties: false
+    result:
+      type: object
+      properties:
+        engine:              {type: string}
+        version:             {type: string}
+        contract_version:    {type: integer}
+        started_at_epoch_ms: {type: integer}
+        uptime_sec:          {type: number}
+      required: [engine, version, contract_version, started_at_epoch_ms, uptime_sec]
+
+# Error codes scoped to this contract. The standard JSON-RPC 2.0 codes
+# (-32700 parse error, -32600 invalid request, -32601 method not found,
+# -32602 invalid params, -32603 internal error) MAY also be returned and
+# carry their usual semantics; they are not re-listed here.
+errors:
+  -32001:
+    name: unauthorized
+    description: "auth header missing, malformed, or token mismatch"
+  -32002:
+    name: restart_required
+    description: "set_config touched a non-hot-reloadable top-level key"
+    data:
+      type: object
+      properties:
+        fields:
+          type: array
+          items: {type: string}
+  -32003:
+    name: validation_failed
+    description: "set_config payload failed Config::Schema validation"
+    data:
+      type: object
+      properties:
+        errors:
+          type: array
+          items:
+            type: object
+            properties:
+              path:    {type: string}
+              message: {type: string}
