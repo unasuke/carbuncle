@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 
 require "etc"
+require "securerandom"
+require "fileutils"
 
 module Carbuncle
   module Resolver
@@ -115,6 +117,27 @@ module Carbuncle
               end
             end
 
+            # Phase 2 spec §6.3 — Control Plane (Q3 / Q4 / Q5).
+            if control_socket
+              token = generate_and_write_control_token
+              @control_token = token
+              control_plane = Carbuncle::Resolver::Engines::Ractor::ControlPlaneRactor.spawn(
+                socket_path: control_socket,
+                policy_gate: policy_gate,
+                cache: cache,
+                telemetry: telemetry,
+                token: token,
+                engine_info: {
+                  engine: "ractor",
+                  version: Carbuncle::VERSION,
+                  contract_version: Carbuncle::Resolver::Shared::Contract::VERSION,
+                  started_at_epoch_ms: (Time.now.to_f * 1000).to_i
+                },
+                config_snapshot: @config.raw.merge(control: {token: "******"})
+              )
+              @ractors[:control_plane] = control_plane
+            end
+
             telemetry << [:event, :info, "driver.started", {
               engine: "ractor",
               iterator_count: iterators.size,
@@ -222,6 +245,13 @@ module Carbuncle
                 nil
               end
             }
+            if @ractors[:control_plane]
+              begin
+                @ractors[:control_plane] << :stop
+              rescue
+                nil
+              end
+            end
             [:policy_gate, :validators, :cache, :fetch_limiter].each do |k|
               r = @ractors[k]
               next unless r
@@ -336,6 +366,39 @@ module Carbuncle
 
           def query_log
             @config.respond_to?(:query_log) ? @config.query_log : :blocked_only
+          end
+
+          def control_token_file
+            @config.respond_to?(:control_token_file) ? @config.control_token_file : nil
+          end
+
+          def control_socket
+            @config.respond_to?(:control_socket) ? @config.control_socket : nil
+          end
+
+          # Phase 2 spec §6.3 / ADR-025 — generate a 64-char hex token at
+          # startup and persist to control.token_file with mode 0640 so the
+          # operator (and carbuncle-web running as a group member) can read it.
+          # If config.control_token_file is nil, token is generated but not
+          # persisted (useful in tests where /run/carbuncle is not writable).
+          # @return [String]
+          def generate_and_write_control_token
+            token = SecureRandom.hex(32)
+            path = @config.respond_to?(:control_token_file) ? @config.control_token_file : nil
+            if path
+              begin
+                FileUtils.mkdir_p(File.dirname(path))
+                File.binwrite(path, token + "\n")
+                begin
+                  File.chmod(0o640, path)
+                rescue
+                  nil
+                end
+              rescue => e
+                warn "[engine] failed to write control token to #{path}: #{e.class}: #{e.message}"
+              end
+            end
+            token
           end
         end
       end
