@@ -718,10 +718,10 @@ Telemetry events:
 - [ ] cache.* / fetch_limiter.* / iterator.upstream_query event を debug レベルで emit (Q20) — 既存 iterator.upstream_query 相当の path 未拡張、後続 PR
 
 Control Plane:
-- [ ] `lib/carbuncle/resolver/engines/ractor/control_plane_ractor.rb` 拡張 — `get_config` / `set_config` / `engine_info` の 3 メソッド追加 (Q3 / Q5)
-- [ ] auth header (`auth: Bearer <token>\n`) を connection の 1 行目で検証 (Q4)
-- [ ] `OpenSSL.fixed_length_secure_compare` で token 比較 (Q4)
-- [ ] `Engine#start` で `SecureRandom.hex(32)` を生成し `config.control.token_file` に書き出す
+- [x] `lib/carbuncle/resolver/engines/ractor/control_plane_ractor.rb` 拡張 — `get_config` / `set_config` / `engine_info` の 3 メソッド追加 (Q3 / Q5)。HOT_RELOADABLE = %i[policy logging telemetry]、deep_diff で他は -32002 restart_required、Config::Schema.validate! 失敗で -32003 validation_failed
+- [x] auth header (`auth: Bearer <token>\n`) を connection の 1 行目で検証 (Q4)。`IO.select` 2 秒 timeout で silent client から保護
+- [x] `OpenSSL.fixed_length_secure_compare` で token 比較 (Q4)
+- [x] `Engine#start` で `SecureRandom.hex(32)` を生成し `config.control.token_file` に書き出す。`token_file: nil` (テスト) では token はメモリ内のみ
 - [x] `lib/carbuncle/resolver/shared/contract.rb` で `CONTRACT_VERSION = 1` を一元定数化
 
 公開境界 (`control/`):
@@ -745,6 +745,8 @@ deploy / exe:
 テスト:
 - [x] `test/shared/test_telemetry_db.rb` (partition / rollup / retention / provisional) — 11 ケース
 - [x] `test/engines/ractor/test_telemetry_query_events.rb` (Listener → Telemetry → SQLite 二重) — 2 ケース (blocked_only mode で blocked row が観測される / allow row が drop される)
+- [x] `test/control/test_set_config.rb` (Q3 / Q5) — get_config mask / hot-reload accept (policy / logging) / restart_required (listen) / validation_failed / engine_info contract_version の 5 ケース
+- [x] `test/control/test_token_auth.rb` (Q4: missing / mismatch / match / case-insensitive header) — 4 ケース
 - [ ] `test/engines/ractor/test_telemetry_query_events.rb` (Listener → Telemetry → SQLite + JSON log 二重)
 - [ ] `test/control/test_openapi_contract.rb` (Q6)
 - [ ] `test/control/test_set_config.rb` (Q3 / Q5)
@@ -758,10 +760,10 @@ deploy / exe:
 - [ ] `docs/phase2-dogfood.md` — 7 日 dogfooding ログ、incident、最終 SQLite サイズ実測
 
 ADR (design doc 更新):
-- [ ] ADR-023 (retention sweep = Telemetry Ractor 内 Thread) — Q1
-- [ ] ADR-024 (rollup = 1h batch + 5m provisional) — Q2
-- [ ] ADR-025 (token auth = 接続 1 行目 `auth: Bearer`) — Q4
-- [x] ADR-026 (sqlite3 Ractor 戦略 = main thread Thread 所有 + TelemetryRactor relay) — P2-S1 結果反映 (2026-05-23)
+- [x] ADR-023 (retention sweep = Telemetry Ractor 内 Thread) — Q1 (2026-05-24)
+- [x] ADR-024 (rollup = 1h batch + 5m provisional) — Q2 (2026-05-24 / 実装は 60s tick)
+- [x] ADR-025 (token auth = 接続 1 行目 `auth: Bearer`) — Q4 (2026-05-24)
+- [x] ADR-026 (sqlite3 Ractor 戦略 = main thread Thread 所有 + TelemetryRactor relay) — P2-S1 結果反映 (2026-05-23、G1 実装時に `Ractor.yield` 削除発見を反映して改訂)
 
 完了基準 §2:
 - [ ] §2.1 `rake test` green
@@ -770,7 +772,7 @@ ADR (design doc 更新):
 - [ ] §2.4 `rake control:smoke` 6 メソッド green
 - [ ] §2.5 家庭内 7 日連続稼働 / 再起動 0 / SERVFAIL < 0.1% / SQLite < 1 GB
 - [ ] §2.6 systemd unit + journalctl 確認
-- [ ] §2.7 contract_version=1 が meta + engine_info に出る
+- [x] §2.7 contract_version=1 が meta + engine_info に出る (Shared::Contract::VERSION = 1、TelemetryDB が meta テーブルに、ControlPlaneRactor が engine_info JSON-RPC レスポンスに含める)
 - [ ] §2.8 P2-S1 / P2-S2 スパイクレポート
 - [ ] §2.9 ADR-023〜026 design doc 反映
 - [ ] §2.10 `docs/phase2-dogfood.md` 完成
@@ -785,6 +787,7 @@ ADR (design doc 更新):
 - **2026-05-23** **ADR-026 (sqlite3 Ractor 戦略)** を `dns-resolver-design.md` §13 に追加。ADR-023〜025 は実装着手時に確定記録予定。
 - **2026-05-23** **Telemetry SQLite 基盤 (G1) 完了**: `shared/contract.rb` (CONTRACT_VERSION=1)、`shared/telemetry_db.rb` (SQLite handle + PRAGMAS + queries_YYYYMMDD 動的作成 + stats_hourly UPSERT + provisional + drop_old_partitions + meta CRUD)、`shared/telemetry_writer.rb` (row 構築 + blocked_only gate + client 正規化) を実装。`control/schema/v1.sql` (DDL) + `control/schema/README.md` (列挙値 / 命名 / 後方互換ルール) を凍結。RBS 3 種追加、`test/shared/test_telemetry_db.rb` で 11 ケース (partition / rollup with extra_total / provisional UPSERT / empty hour / retention DROP / reopen 後の永続性 など)。`rake test` 109 runs / 314 assertions / 0 failures、`rake standard` clean、`rake steep` 0 errors。TelemetryRactor 拡張は別 commit (ADR-026 の relay 設計を実装) で対応。
 - **2026-05-24** **TelemetryRactor relay + Listener 配線 (G1 完了)**: Messages::ResolveReply に decision / cache / dnssec_state / upstream / rcode を追加 (nil 許容)、Iterator の handle_request / run_state_machine が `[bytes, meta]` を返す形に変更、Listener が `TelemetryWriter.build_query_row` で row を組み立てて `[:record_query, row]` を Telemetry に送る配線を追加。Config に `telemetry_db_path` / `telemetry_retention_days` / `query_log` を追加。Engine#start に TelemetryDB instantiate + main Ractor inbox を読む **router Thread** + SQLite 書き込み専用 **writer Thread** を追加。Engine#stats も snapshot 経路を `@stats_snapshot_queue` 経由に切り替え (router Thread が振り分け)。`test/engines/ractor/test_telemetry_query_events.rb` で end-to-end (blocked NXDOMAIN → SQLite に row 観測 / allow row drop) を 2 ケース検証。**`Ractor.yield` は Ruby 4.0.4 で削除されていることが判明** (Ractor.singleton_methods に存在しない)、設計を一段書き直し: TelemetryRactor は yield ではなく `main_ractor << msg` で送るパターンに統一。decision enum も Phase 1 Policy.match の既存 symbol (`block_nxdomain` / `block_null` / `block_refused`) に揃えて schema/README + telemetry_db を修正 (`block_nx` / `block_zero` は廃止)。`rake test` 111 runs / 328 assertions / 0 failures、`rake standard` clean、`rake steep` 0 errors。
+- **2026-05-24** **Control Plane 拡張 (G3/G4) 完了**: ControlPlaneRactor に token 認証 (`auth: Bearer <hex64>\n` を接続 1 行目で `OpenSSL.fixed_length_secure_compare` で検証、IO.select 2 秒 timeout で silent client 防護)、`get_config` / `set_config` / `engine_info` 3 メソッドを追加。`HOT_RELOADABLE = %i[policy logging telemetry]`、deep_diff で他キー変更は -32002 restart_required、Config::Schema.validate! 失敗で -32003 validation_failed、get_config は control.token を `******` でマスク。Engine#start で `SecureRandom.hex(32)` 生成 + `config.control.token_file` (nil 可) に mode 0640 で書き出し。Phase 1 既存 ControlPlaneRactor の `Ractor.receive_if` (Ruby 4.0.4 未サポート、Phase 1 で気づかなかった bug) を **Thread + Ractor.receive + socket close** パターンに置換 (stopper Thread が `:stop` 受信時に server.close、main loop が IOError で break)。`Config::SCHEMA` を `Ractor.make_shareable` でラップ (Ractor 内 `validate!` 時の IsolationError を回避)。テストは `test/control/test_token_auth.rb` 4 ケース + `test/control/test_set_config.rb` 5 ケース。ADR-023〜025 を design doc §13 に追加 + ADR-026 を `Ractor.yield` 削除発見を反映して改訂。`rake test` 121 runs / 354 assertions / 0 failures、`rake standard` clean、`rake steep` 0 errors。
 
 ---
 
