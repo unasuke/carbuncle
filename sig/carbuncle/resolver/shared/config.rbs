@@ -3,6 +3,7 @@ module Carbuncle
     module Shared
       class Config
         DEFAULT_CONTROL_SOCKET: String
+        DEFAULT_CONTROL_TOKEN_FILE: String
         DEFAULT_CACHE_DIR: String
         SCHEMA: Hash[Symbol, Hash[Symbol, untyped]]
 
@@ -22,6 +23,7 @@ module Carbuncle
         attr_reader telemetry_db_path: String?
         attr_reader telemetry_retention_days: Integer
         attr_reader query_log: Symbol
+        attr_reader control_token_file: String?
 
         def initialize: (
           Hash[Symbol, untyped],
@@ -39,7 +41,8 @@ module Carbuncle
           engine: String,
           ?telemetry_db_path: String?,
           ?telemetry_retention_days: Integer,
-          ?query_log: Symbol
+          ?query_log: Symbol,
+          ?control_token_file: String?
         ) -> void
 
         class ValidationError < StandardError

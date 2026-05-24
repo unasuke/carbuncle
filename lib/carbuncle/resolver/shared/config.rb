@@ -10,6 +10,7 @@ module Carbuncle
       # exe/carbuncle-resolver and (Phase 2) by Control Plane set_config.
       class Config
         DEFAULT_CONTROL_SOCKET = "/run/carbuncle/control.sock"
+        DEFAULT_CONTROL_TOKEN_FILE = "/run/carbuncle/control.token"
         DEFAULT_CACHE_DIR = "/var/lib/carbuncle/blocklists"
 
         # Engine-facing struct: the duck Engines::Ractor::Engine expects.
@@ -18,12 +19,14 @@ module Carbuncle
         attr_reader :raw, :listen_specs, :limits, :initial_snapshot, :root_hints,
           :iterator_count, :workers_per_listener, :worker_local_size,
           :cache_max_entries, :refresh_interval, :log_level, :control_socket,
-          :engine, :telemetry_db_path, :telemetry_retention_days, :query_log
+          :engine, :telemetry_db_path, :telemetry_retention_days, :query_log,
+          :control_token_file
 
         def initialize(raw, listen_specs:, limits:, initial_snapshot:, root_hints:,
           iterator_count:, workers_per_listener:, worker_local_size:,
           cache_max_entries:, refresh_interval:, log_level:, control_socket:, engine:,
-          telemetry_db_path: nil, telemetry_retention_days: 30, query_log: :blocked_only)
+          telemetry_db_path: nil, telemetry_retention_days: 30, query_log: :blocked_only,
+          control_token_file: nil)
           @raw = raw
           @listen_specs = listen_specs.freeze
           @limits = limits
@@ -40,6 +43,7 @@ module Carbuncle
           @telemetry_db_path = telemetry_db_path
           @telemetry_retention_days = telemetry_retention_days
           @query_log = query_log.to_sym
+          @control_token_file = control_token_file
         end
 
         class ValidationError < StandardError
@@ -51,7 +55,7 @@ module Carbuncle
           end
         end
 
-        SCHEMA = {
+        SCHEMA = Ractor.make_shareable({
           engine: {required: false, type: String, in: %w[ractor]},
           listen: {required: false, type: Hash},
           cache: {required: false, type: Hash},
@@ -62,7 +66,7 @@ module Carbuncle
           dnssec: {required: false, type: Hash},
           telemetry: {required: false, type: Hash},
           upstream: {required: false, type: Hash}
-        }.freeze
+        })
 
         # @param path [String]
         # @return [Hash{Symbol=>Object}] raw validated config (before Engine struct construction)
@@ -129,7 +133,8 @@ module Carbuncle
             engine: overrides[:engine] || hash[:engine] || "ractor",
             telemetry_db_path: overrides[:telemetry_db_path] || telemetry_block[:db_path],
             telemetry_retention_days: telemetry_block[:retention_days] || 30,
-            query_log: (overrides[:query_log] || logging_block[:query_log] || "blocked_only").to_sym
+            query_log: (overrides[:query_log] || logging_block[:query_log] || "blocked_only").to_sym,
+            control_token_file: overrides[:control_token_file] || control_block[:token_file]
           )
         end
 
