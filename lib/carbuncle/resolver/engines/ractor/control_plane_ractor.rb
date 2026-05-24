@@ -178,9 +178,14 @@ module Carbuncle
               if telemetry
                 telemetry << [:dump, ::Ractor.current]
                 snapshot = ::Ractor.receive
+                # Normalize to the openapi.yaml stats shape (mirrors
+                # Engine#stats): expose `engine` from engine_info and rename
+                # the Telemetry Ractor's internal :_uptime_sec key.
+                snapshot[:engine] = engine_info[:engine]
+                snapshot[:uptime_sec] = snapshot.delete(:_uptime_sec)
                 {jsonrpc: "2.0", result: snapshot, id: id}
               else
-                {jsonrpc: "2.0", result: {}, id: id}
+                {jsonrpc: "2.0", result: {engine: engine_info[:engine], uptime_sec: 0.0}, id: id}
               end
             when "engine_info"
               uptime_sec = (Time.now.to_f * 1000 - engine_info[:started_at_epoch_ms]) / 1000.0
