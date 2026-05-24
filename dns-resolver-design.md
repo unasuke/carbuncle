@@ -1611,24 +1611,83 @@ P2-S1 (2026-05-23) で確認した結果:
 
 詳細: `spikes/phase2/p2_s1.md`。
 
-**決定**:
+**決定** (G1 実装時 2026-05-24 に追加発見で改訂):
 
 1. **`TelemetryDB`** (`lib/carbuncle/resolver/shared/telemetry_db.rb`) は純粋な Ruby class とし、SQLite3::Database を保持する。**main thread からのみインスタンス化される**。
-2. **`TelemetryRactor`** はメッセージング hub として残し、`[:record_query, row]` を受けたら in-memory counter を更新したのち **`Ractor.yield [:db_write, row]`** で外向きに流す。SQLite には触らない。
-3. **`Engine#start`** (main thread) で 2 つの Thread を起動:
-   - **relay Thread**: `loop { _, msg = ::Ractor.select(telemetry); queue << msg }` で telemetry の yield を取り出して内部 Queue へ詰める
-   - **writer Thread**: `loop { msg = queue.pop; case msg; when [:db_write, row]; db.insert_query(row); when [:rollup_now]; db.rollup_hour(...); when [:retention_sweep]; db.drop_old_partitions(...) end }`
-4. **rollup / retention タイマー**: TelemetryRactor 内で `Thread.new { loop { sleep; Ractor.current << [:rollup_now] } }` を立てる (Ractor 内 Thread は SQLite に触らないので OK)。tick を受けると TelemetryRactor が `Ractor.yield [:rollup_now]` を流し、writer Thread が DB 操作する。
+2. **`TelemetryRactor`** はメッセージング hub として残し、`[:record_query, row]` を受けたら in-memory counter を更新したのち **`main_ractor << [:db_write, row]`** で main Ractor (= Engine#start を呼んだ Ractor) の inbox に push する。SQLite には触らない。
 
-**根拠**: sqlite3 gem の `Ractor.unsafe` マークを変えるには gem 本体の修正が必要で carbuncle のスコープ外。本 ADR の方式なら gem に手を入れずに対応でき、Ractor 設計の枠組み (Engine + Supervisor + Ractor 群) は維持できる。relay + writer の 2 Thread は main thread 上で完結し、Ractor の isolation を侵さない。
+   > **追加発見**: 本 ADR の当初草稿は `Ractor.yield [:db_write, row]` を使う設計だったが、G1 実装中に **Ruby 4.0.4 で `Ractor.yield` が singleton method から削除されている** ことが判明 (`Ractor.singleton_methods` に `:yield` 不在)。代替として TelemetryRactor の spawn 引数 `main_ractor:` で main Ractor 参照を受け取り、`main_ractor << msg` で送るパターンに変更した。Ractor 参照自体は shareable。
+3. **`Engine#start`** (main thread) で 2 つの Thread を起動:
+   - **router Thread**: `loop { msg = ::Ractor.receive; case ...; when :db_write|:rollup|:sweep; writer_queue << msg; when Hash with :_uptime_sec; stats_queue << msg }` で main Ractor inbox を drain し、型ごとに振り分ける。
+   - **writer Thread**: `loop { msg = writer_queue.pop; case msg.first; when :db_write; db.insert_query(...); when :rollup; db.rollup_hour(...); when :sweep; db.drop_old_partitions(...) end }` で SQLite 書き込み。
+4. **`Engine#stats` の snapshot 取得**: 既存 `telemetry << [:dump, ::Ractor.current]; ::Ractor.receive` パスは router Thread が main inbox を占有するため衝突。router Thread が snapshot Hash を `stats_queue` に流し、`Engine#stats` は `stats_queue.pop` で受け取る形に切替 (router Thread 不在時 = `db_path: nil` のときは Phase 1 互換で `::Ractor.receive` 直接)。
+5. **rollup / retention タイマー**: TelemetryRactor 内で `Thread.new { loop { sleep; Ractor.current << [:rollup_now] } }` を立てる (Ractor 内 Thread は SQLite に触らないので OK)。tick を受けると TelemetryRactor が `main_ractor << [:rollup, hour_ms, provisional]` で流し、writer Thread が DB 操作する。
+
+**根拠**: sqlite3 gem の `Ractor.unsafe` マークを変えるには gem 本体の修正が必要で carbuncle のスコープ外。本 ADR の方式なら gem に手を入れずに対応でき、Ractor 設計の枠組み (Engine + Supervisor + Ractor 群) は維持できる。router + writer の 2 Thread は main thread 上で完結し、Ractor の isolation を侵さない。
 
 **トレードオフ**:
 
-- Engine の main thread に Thread が 2 本増える (relay + writer)。Engine#stop で順序立てて join する必要あり。
-- TelemetryRactor の SQLite 書き込みパスは「Ractor.yield → main thread relay → Queue → writer Thread」と段数が増える。レイテンシは telemetry の fire-and-forget 性質上問題にならない (DNS 応答パスには乗らない) が、観測する際は段ごとに JSON ログを出すこと。
-- 将来 sqlite3 gem が Ractor-safe になれば、relay + writer Thread を削除して TelemetryRactor 内に取り込み直せる。本 ADR を superseded にして単純化する余地を残す。
+- Engine の main thread に Thread が 2 本増える (router + writer)。Engine#stop で順序立てて join する必要あり (`__router_stop__` 自送信 + writer queue に `__writer_stop__`)。
+- TelemetryRactor の SQLite 書き込みパスは「main Ractor inbox → router Thread → writer queue → writer Thread」と段数が増える。レイテンシは telemetry の fire-and-forget 性質上問題にならない (DNS 応答パスには乗らない) が、観測する際は段ごとに JSON ログを出すこと。
+- `Engine#stats` の `::Ractor.receive` を `stats_queue.pop` に切替えたため、Phase 1 互換コードを残す必要がある (router Thread を起動するかどうかは config の `telemetry_db_path` 有無で分岐)。
+- 将来 sqlite3 gem が Ractor-safe になれば、router + writer Thread を削除して TelemetryRactor 内に取り込み直せる。本 ADR を superseded にして単純化する余地を残す。
 
-**関連**: Phase 2 spec §6.1 / Q15、`spikes/phase2/p2_s1.md`、ADR-022 (Ractor タイマーフォールバック — relay Thread の `Ractor.select` も timeout なしで OK な設計にする)
+**関連**: Phase 2 spec §6.1 / Q15、`spikes/phase2/p2_s1.md`、ADR-022 (Ractor タイマーフォールバック)、ADR-023 / ADR-024 (rollup / retention タイマーの実装場所)
+
+### ADR-023: retention sweep = Telemetry Ractor 内 Thread
+
+**背景**: Phase 2 spec §6.1 / Q1 で retention sweep (`queries_YYYYMMDD` 古いパーティションの DROP) の実装場所が論点になった。外部依存ゼロ (cron / systemd timer なし) + 観測しやすい一元化が要件。
+
+**決定**: TelemetryRactor 内で `Thread.new { loop { sleep 3600; ::Ractor.current << [:retention_sweep] } }` を立てる。tick を受けて TelemetryRactor が `main_ractor << [:sweep]` を流し、writer Thread が `TelemetryDB#drop_old_partitions(Time.now)` を実行する。
+
+**根拠**: cron / systemd timer 外部依存を持たない設計を Phase 0 から貫いている (ADR-016 fuzz 運用と同じ思想)。Ractor 内 Thread は SQLite を直接叩かないので unsafe error は出ない (ADR-026 + P2-S1 spike で検証)。1 時間 1 回の sweep は overhead 無視できる。
+
+**トレードオフ**: Telemetry Ractor 内に Thread が 1 本 (rollup 用と合わせて計 2 本) 入る。シャットダウン時の Thread join 順序に注意。Ractor 終了 (`:stop`) で内部 Thread は自動的に GC されるので明示的 kill は不要。
+
+**関連**: ADR-026 (writer Thread)、ADR-024 (rollup タイマー)、Phase 2 spec §6.1 / Q1
+
+### ADR-024: stats_hourly rollup = 1 時間バッチ + 5 分 provisional
+
+**背景**: Phase 2 spec §6.1 / Q2 で `stats_hourly` テーブルの更新タイミングが論点になった。Web UI からの読み出し時点で「現在進行中の hour も含めて」見えてほしい (operator が今日のブロック率を即座に確認したい) 一方、過去の hour は確定値で残したい。
+
+**決定**: TelemetryRactor 内で `Thread.new { loop { sleep 60; ... } }` を立て、60 秒に 1 回 `[:rollup_now, hour_ms, true]` を送る。writer Thread が `TelemetryDB#rollup_hour(hour_ms, provisional: true)` を実行し、現在 hour の `stats_hourly` 行を UPSERT (`provisional = 1`)。hour 境界を跨いだら次の tick で `provisional = false` で finalize される (`ON CONFLICT(hour) DO UPDATE` で同じ行を上書き)。
+
+`provisional INTEGER NOT NULL DEFAULT 0` を contract v1 で `stats_hourly` に含める。UI クライアントは `provisional = 1` の行を視覚的に区別して表示する (striped 等)。
+
+**根拠**: バッチ集計 + 短い provisional refresh で「確定 hour は変わらない、現在 hour だけ毎分更新」というクリーンな契約を実現できる。p99 / その他高コスト集計を Phase 3 で追加するときも、`provisional = 1` 行を毎分丸ごと書き直すことで実装が単純化される。
+
+**トレードオフ**: 60 秒に 1 回 sweep + writer 経由なので、ピーク時の writer queue 滞留に注意。実用上 60 秒 1 回 + retention sweep 1 時間 1 回 = `:sweep` メッセージは無視できる量。Phase 2 spec §6.1 のサンプルコードでは 5 分 (300 秒) ごとを想定していたが、実装は 60 秒に短縮 (実装簡略化)。Web UI 体感の鮮度が問題になれば Phase 3 で短縮検討。
+
+**関連**: ADR-023 (retention タイマー)、ADR-026 (writer Thread)、Phase 2 spec §6.1 / Q2
+
+### ADR-025: Control Plane token auth フレーム形式 = 接続 1 行目 `auth: Bearer <token>`
+
+**背景**: Phase 2 spec §6.3 / Q4 で IPC 認証フォーマットを決める必要があった。HTTP `Authorization: Bearer` ヘッダーは慣例的だが、JSON-RPC 2.0 over UDS では「最初の 1 メッセージ」を auth に使うか別フレームに使うかの設計選択がある。設計 doc §8.3 の "Authorization: Bearer" は HTTP 風表記の引用。
+
+**決定**: 接続直後の **1 行目を `auth: Bearer <hex64>\n`** にする。`auth:` ヘッダー名は case-insensitive で受け、`Bearer ` 以降の token 値は厳密一致 (`OpenSSL.fixed_length_secure_compare`)。一致しなければ `{"jsonrpc":"2.0","error":{"code":-32001,"message":"unauthorized"},"id":null}` を返して接続 close。token が `nil` で起動された場合 (development / Phase 1 backwards-compat) は auth check 自体を skip。
+
+```
+Client -> Server:
+  auth: Bearer <64-char hex>\n
+  {"jsonrpc":"2.0","method":"stats","id":1}\n
+
+Server (token 一致):
+  {"jsonrpc":"2.0","result":{...},"id":1}\n
+
+Server (token 不一致 / auth 行 missing / silent client):
+  {"jsonrpc":"2.0","error":{"code":-32001,"message":"unauthorized"},"id":null}\n
+  (connection close)
+```
+
+token 自体は `SecureRandom.hex(32)` (32 byte hex = 64 char) で Engine 起動時に生成し、`config.control.token_file` に mode 0640 で永続化される (carbuncle-web 等のクライアントが読む)。`config.control.token_file = nil` のときは token はメモリ内のみ (テスト用)。
+
+実装上、`conn.gets` は IO.select で 2 秒 timeout 付き — silent client が server を長時間掴むことを防ぐ。
+
+**根拠**: HTTP-style ヘッダーは見慣れた表現で運用者が `socat - UNIX-CONNECT:...` で手動デバッグするとき書きやすい (`printf 'auth: Bearer X\n{"jsonrpc":...}\n'`)。JSON-RPC 2.0 仕様には認証フィールドがないので、メソッド呼び出しの前に out-of-band 1 行を置く方式が無難。HTTP fully 互換にしない (`Content-Length` 等は持たない) ので「JSON-RPC over UDS + auth プリアンブル」という独自仕様だが、用途が IPC ローカルに限定されているので問題なし。
+
+**トレードオフ**: token をメモリ + 平文ファイルで持つので、ホストのファイルシステム読み取り権限を持つ攻撃者は token を取れる (root / carbuncle-web group メンバー)。systemd `RuntimeDirectory=carbuncle` + mode 0750 + `RuntimeDirectoryMode=0750` でこれを抑える (§9.4.2)。token rotation は resolver 再起動でのみ — Phase 5 で rotation API を検討する余地あり。
+
+**関連**: ADR-010 (Control Plane token + socket permission、上位方針)、Phase 2 spec §6.3 / Q4、`lib/carbuncle/resolver/engines/ractor/control_plane_ractor.rb` の `token_ok?`
 
 ---
 
