@@ -123,7 +123,7 @@ module Carbuncle
             limits: limits,
             initial_snapshot: initial_snapshot,
             root_hints: root_hints,
-            iterator_count: overrides[:iterator_count] || hash.dig(:engine, :iterator_count),
+            iterator_count: overrides[:iterator_count] || (hash[:engine].is_a?(Hash) ? hash[:engine][:iterator_count] : nil),
             workers_per_listener: overrides[:workers] || (hash[:listen] && hash[:listen][:workers_per_listener]),
             worker_local_size: cache_block[:worker_local_size] || 1000,
             cache_max_entries: cache_block[:max_entries] || 100_000,
