@@ -1,0 +1,48 @@
+# Carbuncle DNS — local development compose.
+#
+# Phase 2 spec §6.6 / Q25 — resolver service only. The `web:` service
+# block is the Phase 2.5 carbuncle-web placeholder; uncomment it once
+# the separate carbuncle-web repository ships an image. Compose v2
+# naming convention: file is `compose.yml`, not `docker-compose.yml`.
+#
+# Usage:
+#   docker compose up resolver
+#   dig @127.0.0.1 -p 5353 example.com.
+
+services:
+  resolver:
+    build:
+      context: .
+    image: carbuncle-resolver:dev
+    container_name: carbuncle-resolver
+    restart: unless-stopped
+    volumes:
+      - ./compose/resolver-config.yaml:/etc/carbuncle/resolver.yaml:ro
+      - resolver-data:/var/lib/carbuncle
+      - resolver-run:/run/carbuncle
+    ports:
+      - "5353:5353/udp"
+      - "5353:5353/tcp"
+    # The container drops to UID 1000 inside; the named volumes inherit
+    # 1000:1000 ownership from the runtime stage's chown.
+
+  # ---- Phase 2.5 placeholder ----
+  # Uncomment when carbuncle-web is published (separate repo, ADR-003).
+  # The web service is expected to read TelemetryDB read-only and the
+  # control socket via the Bearer token written to
+  # /run/carbuncle/control.token.
+  # web:
+  #   image: ghcr.io/unasuke/carbuncle-web:latest
+  #   container_name: carbuncle-web
+  #   restart: unless-stopped
+  #   volumes:
+  #     - resolver-data:/var/lib/carbuncle:ro
+  #     - resolver-run:/run/carbuncle:ro
+  #   ports:
+  #     - "3000:3000"
+  #   depends_on:
+  #     - resolver
+
+volumes:
+  resolver-data:
+  resolver-run:

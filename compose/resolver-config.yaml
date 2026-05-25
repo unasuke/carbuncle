@@ -1,0 +1,36 @@
+# Carbuncle DNS resolver — dev / compose configuration.
+#
+# Mounted read-only at /etc/carbuncle/resolver.yaml by compose.yml.
+# This file targets the local dev container (USER 1000:1000); production
+# operators should NOT copy it as-is — see docs/operations.md (Phase 2.5)
+# for the recommended /etc/carbuncle/resolver.yaml layout under systemd.
+
+engine: ractor
+
+listen:
+  udp:
+    - "0.0.0.0:5353"
+  tcp:
+    - "0.0.0.0:5353"
+
+cache:
+  max_entries: 10000
+  worker_local_size: 500
+
+policy:
+  block_mode: nxdomain
+  refresh_interval: 86400
+  # blocklists: []   # uncomment with {type: plain, path: ...} entries to test blocking
+  # allowlist_file: /etc/carbuncle/allowlist.txt
+
+logging:
+  level: info
+  query_log: blocked_only
+
+telemetry:
+  db_path: /var/lib/carbuncle/stats.db
+  retention_days: 30
+
+control:
+  ipc_socket: /run/carbuncle/control.sock
+  token_file: /run/carbuncle/control.token
