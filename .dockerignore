@@ -1,0 +1,56 @@
+# Keep the build context small; lift only the files needed to install
+# bundles and compile the C extension. test/spike/doc trees and any local
+# bundle output are excluded — the builder stage re-runs bundle install
+# from the gemspec.
+
+.git
+.gitignore
+.gitattributes
+.github
+.standard.yml
+
+# Build / coverage artefacts
+tmp/
+log/
+coverage/
+.bundle
+vendor/bundle
+*.gem
+*.rbc
+ext/carbuncle/Makefile
+ext/carbuncle/mkmf.log
+ext/carbuncle/*.o
+ext/carbuncle/*.so
+lib/carbuncle/carbuncle.so
+lib/carbuncle/carbuncle.bundle
+
+# Editor / OS metadata
+.DS_Store
+.idea/
+.vscode/
+
+# Tests and dev-only assets are not needed in the runtime image
+test/
+spikes/
+docs/
+
+# Source-tree documentation files
+README.md
+CHANGELOG.md
+CODE_OF_CONDUCT.md
+LICENSE.txt
+CLAUDE.md
+dns-resolver-design.md
+dns-resolver-phase0-spec.md
+dns-resolver-phase1-spec.md
+dns-resolver-phase1.5-spec.md
+dns-resolver-phase2-spec.md
+
+# RBS signatures are only useful at dev time
+sig/
+
+# Compose / deploy assets live in the build context but are mounted at
+# runtime, not baked into the image
+compose/
+deploy/
+control/
