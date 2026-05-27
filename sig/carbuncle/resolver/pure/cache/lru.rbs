@@ -11,7 +11,7 @@ module Carbuncle
 
           def initialize: (capacity: Integer, ?accept_indeterminate: bool) -> void
           def get: (Key, ?now: Float?) -> Entry?
-          def put: (Key, Entry) -> nil
+          def put: (Key, Entry) -> Integer
           def evict_expired: (Float now) -> Integer
           def size: () -> Integer
           def keys: () -> Array[Key]

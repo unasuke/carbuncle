@@ -35,18 +35,21 @@ module Carbuncle
           # @param key [Key]
           # @param entry [Entry]
           # @return [void]
+          # @return [Integer] number of entries shifted out to make room.
+          #   0 when the entry was unacceptable, when the key already existed
+          #   (in-place update), or when capacity was not exceeded.
           def put(key, entry)
-            unless acceptable?(entry)
-              return
-            end
+            return 0 unless acceptable?(entry)
 
             @store.delete(key) if @store.key?(key)
             @store[key] = entry
 
+            evicted = 0
             while @store.size > @capacity
               @store.shift
+              evicted += 1
             end
-            nil
+            evicted
           end
 
           # Scan all entries and drop expired ones.
