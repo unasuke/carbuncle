@@ -62,7 +62,10 @@ module Carbuncle
             fetch_limiter = Carbuncle::Resolver::Engines::Ractor::FetchLimiter.spawn(limit: limits.per_ns_inflight)
             @ractors[:fetch_limiter] = fetch_limiter
 
-            cache = Carbuncle::Resolver::Engines::Ractor::CacheRactor.spawn(capacity: cache_size)
+            cache = Carbuncle::Resolver::Engines::Ractor::CacheRactor.spawn(
+              capacity: cache_size,
+              telemetry: telemetry
+            )
             @ractors[:cache] = cache
 
             policy_gate = Carbuncle::Resolver::Engines::Ractor::PolicyGateRactor.spawn(

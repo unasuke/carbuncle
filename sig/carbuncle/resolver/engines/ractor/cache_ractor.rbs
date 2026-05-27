@@ -3,7 +3,8 @@ module Carbuncle
     module Engines
       module Ractor
         module CacheRactor
-          def self?.spawn: (capacity: Integer) -> ::Ractor
+          def self?.spawn: (capacity: Integer, ?telemetry: ::Ractor?) -> ::Ractor
+          def self?.emit: (::Ractor?, String, untyped, **untyped) -> void
         end
       end
     end

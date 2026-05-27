@@ -7,6 +7,11 @@ module Carbuncle
         # Central LRU + coalescing in-flight table + WL invalidation broadcast.
         # See Phase 1 spec §6.5 / Q5 / Q6 / Q28 / Q32.
         #
+        # Phase 2 spec §6.2 / Q20 — also emits five debug-level cache.*
+        # telemetry events (hit / miss / coalesced / put / evict) when the
+        # spawner passes a `telemetry:` Ractor reference. Drop the argument
+        # (or leave it nil) to fall back to Phase 1 behavior.
+        #
         # Protocol:
         #   [:get, key, requester]   → :cache_hit / :wait / :iterate
         #   [:put, key, entry]       → drain waiters with :resolved + broadcast :wl_cache_flush
@@ -17,9 +22,11 @@ module Carbuncle
         #   :stop                    → exit
         module CacheRactor
           # @param capacity [Integer]
+          # @param telemetry [::Ractor?] when given, cache.* events are
+          #   forwarded for the JsonLogger to filter by level.
           # @return [::Ractor]
-          def self.spawn(capacity:)
-            ::Ractor.new(capacity, name: "cache") do |cap|
+          def self.spawn(capacity:, telemetry: nil)
+            ::Ractor.new(capacity, telemetry, name: "cache") do |cap, tel|
               lru = Carbuncle::Resolver::Pure::Cache::LRU.new(capacity: cap)
               in_flight = {} # Cache::Key => Array<Ractor>
               iterators = [] # set later via :set_iterators
@@ -37,19 +44,29 @@ module Carbuncle
                   entry = lru.get(key, now: now)
                   if entry
                     requester << [:cache_hit, key, entry]
+                    Carbuncle::Resolver::Engines::Ractor::CacheRactor.emit(tel, "cache.hit", key)
                   elsif in_flight.key?(key)
                     in_flight[key] << requester
                     requester << [:wait, key]
+                    Carbuncle::Resolver::Engines::Ractor::CacheRactor.emit(tel, "cache.coalesced", key,
+                      waiter_count: in_flight[key].size)
                   else
                     in_flight[key] = []
                     requester << [:iterate, key]
+                    Carbuncle::Resolver::Engines::Ractor::CacheRactor.emit(tel, "cache.miss", key)
                   end
                 when :put
                   _, key, entry = msg
-                  lru.put(key, entry)
+                  evicted = lru.put(key, entry)
                   waiters = in_flight.delete(key) || []
                   waiters.each { |w| w << [:resolved, key, entry] }
                   iterators.each { |r| r << [:wl_cache_flush] }
+                  Carbuncle::Resolver::Engines::Ractor::CacheRactor.emit(tel, "cache.put", key,
+                    ttl: entry.respond_to?(:ttl) ? entry.ttl : nil)
+                  if evicted > 0
+                    Carbuncle::Resolver::Engines::Ractor::CacheRactor.emit(tel, "cache.evict", nil,
+                      count: evicted)
+                  end
                 when :iterate_failed
                   _, key = msg
                   waiters = in_flight.delete(key) || []
@@ -63,6 +80,27 @@ module Carbuncle
                 end
               end
             end
+          end
+
+          # Send a debug-level cache.* event to the Telemetry Ractor.
+          # Phase 2 spec §6.2 / Q20: payload mirrors the cache key tuple
+          # (name / qtype / qclass) plus event-specific extras. Drops if
+          # telemetry is nil (Phase 1 standalone spawn).
+          #
+          # @param tel [::Ractor?]
+          # @param name [String] event name (e.g. "cache.hit")
+          # @param key [Object, nil] Cache::Key; nil for cache.evict
+          # @param extras [Hash] additional payload fields
+          def self.emit(tel, name, key, **extras)
+            return unless tel
+            payload = {}
+            if key
+              payload[:name] = key.respond_to?(:name_lc) ? key.name_lc : nil
+              payload[:qtype] = key.respond_to?(:qtype) ? key.qtype : nil
+              payload[:qclass] = key.respond_to?(:qclass) ? key.qclass : nil
+            end
+            payload.merge!(extras)
+            tel << [:event, :debug, name, payload]
           end
         end
       end
