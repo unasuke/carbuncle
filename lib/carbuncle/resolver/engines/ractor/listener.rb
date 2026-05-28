@@ -86,6 +86,9 @@ module Carbuncle
                 buckets.shift while buckets.size > bucket_cap
                 unless allowed
                   tel << [:increment, :queries_rate_limited] if tel
+                  Carbuncle::Resolver::Engines::Ractor::Listener.emit_query_event(
+                    tel, "query.rate_limited", :info, client_addr: client_addr
+                  )
                   refused_bytes = Carbuncle::Resolver::Engines::Ractor::Listener.build_refused(packet)
                   Carbuncle::Resolver::Engines::Ractor::Listener.send_back(t, sock, conn, from, refused_bytes) if refused_bytes
                   next
@@ -96,6 +99,24 @@ module Carbuncle
                   query = Carbuncle::Resolver::Pure::Wire.decode(packet)
                 rescue Carbuncle::Resolver::Pure::Wire::DecodeError
                   next
+                end
+
+                # Phase 2 spec §6.2 / Q20 — query.received (debug). Fires
+                # between decode and Iterator dispatch. qname is included
+                # only when the listener is configured with query_log=:full
+                # (§9.3.9 privacy).
+                qq = query.questions.first
+                if qq
+                  received_payload = {
+                    listener_id: my_id.to_s,
+                    transport: t,
+                    client_addr: client_addr,
+                    qtype: qq.qtype
+                  }
+                  received_payload[:qname] = qq.qname if qlog == :full
+                  Carbuncle::Resolver::Engines::Ractor::Listener.emit_query_event(
+                    tel, "query.received", :debug, **received_payload
+                  )
                 end
 
                 corr_counter += 1
@@ -113,13 +134,34 @@ module Carbuncle
                 if reply.respond_to?(:response_bytes)
                   Carbuncle::Resolver::Engines::Ractor::Listener.send_back(t, sock, conn, from, reply.response_bytes)
                   response_sent_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-                  # Phase 2 spec §6.2 / ADR-026: build the telemetry row and
-                  # hand it off to TelemetryRactor. blocked_only mode drops
-                  # allow-decision rows from SQLite (the in-memory counter on
-                  # the Telemetry side still tracks them via :record_query).
+                  # Phase 2 spec §6.2 + plan fluffy-sniffing-candy.md — emit
+                  # query.resolved / query.blocked depending on decision,
+                  # then hand the row to TelemetryRactor (record_query).
+                  # Order is: response -> query.* event -> record_query.
                   if tel && reply.respond_to?(:decision)
                     qq = query.questions.first
                     if qq
+                      latency_ms = (response_sent_at - recv_at) * 1000.0
+                      decision = reply.decision
+                      if decision == "allow"
+                        unless qlog == :blocked_only
+                          Carbuncle::Resolver::Engines::Ractor::Listener.emit_query_event(
+                            tel, "query.resolved", :info,
+                            qname: qq.qname, qtype: qq.qtype,
+                            decision: decision, cache: reply.cache,
+                            rcode: reply.rcode, latency_ms: latency_ms
+                          )
+                        end
+                      else
+                        # block_* / refused -> query.blocked (cache and
+                        # latency are intentionally omitted per spec §6.2).
+                        Carbuncle::Resolver::Engines::Ractor::Listener.emit_query_event(
+                          tel, "query.blocked", :info,
+                          qname: qq.qname, qtype: qq.qtype,
+                          decision: decision, rcode: reply.rcode
+                        )
+                      end
+
                       row = Carbuncle::Resolver::Shared::TelemetryWriter.build_query_row(
                         qname: qq.qname,
                         qtype: qq.qtype,
@@ -195,6 +237,16 @@ module Carbuncle
             Carbuncle::Resolver::Pure::Wire.encode(response)
           rescue
             nil
+          end
+
+          # Phase 2 spec §6.2 — emit a query.* telemetry event. nil-safe so
+          # Phase 1 callers (no telemetry Ractor) can still spawn Listener.
+          # JsonLogger inside TelemetryRactor filters by `level`, so emit
+          # cost in production (info-only logs) is one Ractor message per
+          # debug event; gating is option A (no extra emit-side check).
+          def self.emit_query_event(tel, name, level, **payload)
+            return unless tel
+            tel << [:event, level, name, payload]
           end
         end
       end
