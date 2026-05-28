@@ -108,6 +108,29 @@ class TestTelemetryQueryEvents < Minitest::Test
     refute_includes qnames, "example.com.", "allow row should be dropped under blocked_only"
   end
 
+  # Regression for the query.* events added in plan fluffy-sniffing-candy.md:
+  # the new query.blocked event also travels through the Telemetry Ractor,
+  # but it must NOT reach the SQLite :db_write path — only :record_query
+  # rows are persisted. A single blocked query should therefore produce
+  # exactly one queries_* row, not two.
+  def test_query_blocked_event_does_not_pollute_sqlite
+    snapshot = P.build(block_exact: ["blocked.example.com"])
+    config = build_config(initial_snapshot: snapshot, query_log: :blocked_only)
+    @engine = E::Engine.new(config)
+    @engine_thread = Thread.new { @engine.start }
+
+    listen_port = config.listen_specs.find { |s| s[:transport] == :udp }[:port]
+    wait_until { port_open_udp?(listen_port) }
+    sleep 0.2
+
+    query = WireBuilder.query(qname: "blocked.example.com.", qtype: W::TYPE[:A], id: 0x7777)
+    udp_query(listen_port, W.encode(query))
+
+    wait_until(timeout: 5) { count_rows >= 1 }
+    sleep 0.3 # allow any stray event to (incorrectly) become a row
+    assert_equal 1, count_rows, "query.blocked event must not add an extra SQLite row"
+  end
+
   private
 
   def build_config(initial_snapshot:, query_log: :blocked_only)
