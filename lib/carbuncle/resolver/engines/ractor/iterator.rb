@@ -183,6 +183,16 @@ module Carbuncle
                   # Same self-resend filter as cache lookup.
                   receive_for([:granted]) if fl_r
                   acquired_addrs << addr_str
+                  if tel_r
+                    qn, qt = Pure::Iterative.outgoing_question(state)
+                    tel_r << [:event, :debug, "iterator.upstream_query", {
+                      ns_addr: addr_str,
+                      qname_intermediate: qn,
+                      qtype: qt,
+                      depth: state.depth,
+                      sidequery_budget_remaining: state.sidequery_budget
+                    }]
+                  end
                   bytes = udp_send_recv(addr, packet, limits.upstream_timeout_ms)
                   fl_r << [:release, addr_str] if fl_r
                   acquired_addrs.delete(addr_str)
