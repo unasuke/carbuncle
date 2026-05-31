@@ -59,7 +59,10 @@ module Carbuncle
             @ractors[:telemetry] = telemetry
             start_telemetry_threads if @telemetry_db
 
-            fetch_limiter = Carbuncle::Resolver::Engines::Ractor::FetchLimiter.spawn(limit: limits.per_ns_inflight)
+            fetch_limiter = Carbuncle::Resolver::Engines::Ractor::FetchLimiter.spawn(
+              limit: limits.per_ns_inflight,
+              telemetry: telemetry
+            )
             @ractors[:fetch_limiter] = fetch_limiter
 
             cache = Carbuncle::Resolver::Engines::Ractor::CacheRactor.spawn(
