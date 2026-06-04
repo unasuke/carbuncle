@@ -25,6 +25,7 @@ options = OptionParser.new do |o|
   o.on("--allowlist PATH") { |v| overrides[:allowlist_path] = v }
   o.on("--block-mode MODE", %w[nxdomain null refused]) { |v| overrides[:block_mode] = v }
   o.on("--log-level LEVEL", %w[debug info warn error]) { |v| overrides[:log_level] = v }
+  o.on("--write-token PATH", "write the control-plane token to PATH at startup") { |v| overrides[:control_token_file] = v }
   o.on("--version") do
     puts Carbuncle::VERSION
     exit 0

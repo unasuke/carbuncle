@@ -41,6 +41,9 @@ carbuncle-web) は同じ group に属している必要がある (運用上の g
 トークン (`SecureRandom.hex(32)`) を生成し、そのファイルに **mode 0640 + 末尾改行付き**
 で書き出す。`token_file` が未設定 (テスト等) ならトークンはメモリ内のみで認証は無効。
 
+書き出し先は CLI フラグ `--write-token PATH` で上書きできる (YAML の
+`control.token_file` より優先)。例: `carbuncle-resolver --config ... --write-token /run/carbuncle/control.token`。
+
 接続したら、JSON-RPC リクエストを送る **前に 1 行目** として次のフレームを送る
 (ADR-025):
 

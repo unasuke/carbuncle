@@ -193,8 +193,10 @@ control:
   token_file: /run/carbuncle/control.token
 ```
 
-- CLI フラグ (`--listen` / `--log-level` / `--block-mode` 等) は YAML より優先される。
-  全フラグは `carbuncle-resolver --help`。
+- CLI フラグ (`--listen` / `--log-level` / `--block-mode` / `--write-token` 等) は
+  YAML より優先される。全フラグは `carbuncle-resolver --help`。
+- `--write-token PATH` は起動時生成トークンの書き出し先を上書きする
+  (`control.token_file` の override、[`control-plane.md`](control-plane.md) §2)。
 - `telemetry.db_path` を設定しない限り SQLite ファイルは作られない
   ([`telemetry-schema.md`](telemetry-schema.md) §1)。
 - 起動時、`control.token_file` に 64 文字 hex トークンが mode 0640 で書き出される
