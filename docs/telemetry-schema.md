@@ -1,0 +1,183 @@
+# Carbuncle DNS — Telemetry SQLite 運用ガイド
+
+Phase 2 spec §6.1 / §6.2 — resolver が書き出す telemetry SQLite データベースを
+運用者・外部コンシューマ (carbuncle-web、ad hoc な `sqlite3` CLI) が読むための
+ガイド。
+
+**正典 (source of truth) は分けて管理している。** 本書は「使い方」に集中し、
+スキーマの確定仕様は以下に委ねる:
+
+- [`control/schema/v1.sql`](../control/schema/v1.sql) — 凍結済み DDL
+- [`control/schema/README.md`](../control/schema/README.md) — **列挙値・partition 命名・後方互換ルールの正典**
+- [`lib/carbuncle/resolver/shared/telemetry_db.rb`](../lib/carbuncle/resolver/shared/telemetry_db.rb) — ランタイム実装
+
+列挙値 (`decision` / `cache` / `dnssec_state` など) の完全な意味と、外部リーダーが
+守るべき互換性ルールは `control/schema/README.md` を参照すること。本書では重複させない。
+
+---
+
+## 1. telemetry を有効にする
+
+telemetry SQLite は **`telemetry.db_path` が設定されているときだけ** 作られる。
+未設定なら resolver は in-memory カウンタ (control plane の `stats` で取得可能) のみ
+動かし、SQLite ファイルは一切作らない。
+
+```yaml
+# /etc/carbuncle/resolver.yaml
+telemetry:
+  db_path: /var/lib/carbuncle/stats.db   # これが無いと SQLite は無効
+  retention_days: 30                      # default 30
+
+logging:
+  level: info            # debug / info / warn / error。default info
+  query_log: blocked_only # blocked_only (default) | full
+```
+
+- `logging.query_log` が `blocked_only` (default) のとき、`decision = 'allow'` の行は
+  `queries_YYYYMMDD` に **insert されない**。許可クエリの件数は `stats_hourly.total`
+  にのみ反映される。プライバシー上、許可ドメイン名を残したくない家庭内運用での既定。
+- `full` にすると全クエリ (qname 込み) が partition に記録される。
+- `cache.* / fetch_limiter.* / iterator.upstream_query` の debug イベントは
+  `logging.level: debug` のときだけ JSON ログに出る。これらは SQLite には書かれない
+  (JSON ログ専用、§6.2)。SQLite に入るのは `[:record_query, row]` 経路の 1 クエリ
+  1 行だけ。
+
+---
+
+## 2. ファイルの場所と構成
+
+| ファイル | 役割 |
+|----------|------|
+| `stats.db` | 本体 (`telemetry.db_path` で指定したパス) |
+| `stats.db-wal` | WAL (Write-Ahead Log) サイドカー |
+| `stats.db-shm` | WAL 共有メモリインデックス |
+
+WAL モードで動くため `-wal` / `-shm` の 2 ファイルが同じディレクトリに生成される。
+リーダー (carbuncle-web 等) は **3 ファイルすべてに read 権限** が必要。書き込むのは
+resolver の UID だけ。
+
+テーブルは 3 つ。詳細は `control/schema/README.md` §2 を参照:
+
+| table | 概要 |
+|-------|------|
+| `meta` | key/value。`contract_version` などを保持 |
+| `queries_YYYYMMDD` | UTC 日付ごとの partition。1 クエリ 1 行 (blocked_only では非 allow のみ) |
+| `stats_hourly` | UTC 1 時間ごとの集計。`provisional = 1` は進行中の時間 |
+
+partition 名は **UTC 日付** で決まる (JST 変換は書き込み時に行わない)。詳細は
+README §3。
+
+---
+
+## 3. 安全な読み方
+
+resolver を止めずに読む。WAL モードなので concurrent reader は壊れないが、必ず
+**read-only** で開くこと:
+
+```sh
+# read-only で開く (file: URI + mode=ro)。誤って WAL を巻き戻さない。
+sqlite3 'file:/var/lib/carbuncle/stats.db?mode=ro' \
+  'SELECT key, value FROM meta;'
+```
+
+`contract_version` を最初に確認し、`1` 以外なら本書の前提が崩れている可能性がある
+(将来の破壊的変更時に bump される、README §1):
+
+```sh
+sqlite3 'file:/var/lib/carbuncle/stats.db?mode=ro' \
+  "SELECT value FROM meta WHERE key = 'contract_version';"
+```
+
+partition テーブルは遅延作成なので、まだクエリが来ていない日付のテーブルは存在
+しない。リーダーは `queries_20260101` が無く `queries_20260201` がある状況を許容
+すること (README §6.4)。存在確認は:
+
+```sh
+sqlite3 'file:/var/lib/carbuncle/stats.db?mode=ro' \
+  "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'queries_%' ORDER BY name;"
+```
+
+---
+
+## 4. 運用クエリ集
+
+`control/schema/README.md` §8 のサンプルに加えて、運用でよく使うもの。日付
+`20260601` の部分は対象日 (UTC) に置き換える。
+
+```sql
+-- 今日ブロックされたクエリの直近 100 件
+SELECT ts, client, qname, qtype, decision
+FROM   queries_20260601
+WHERE  decision IN ('block_nxdomain', 'block_refused', 'block_null')
+ORDER  BY ts DESC
+LIMIT  100;
+
+-- 今日いちばんブロックされているドメイン上位 20
+SELECT qname, COUNT(*) AS hits
+FROM   queries_20260601
+WHERE  decision LIKE 'block_%'
+GROUP  BY qname
+ORDER  BY hits DESC
+LIMIT  20;
+
+-- 直近 24 時間のブロック率 (stats_hourly は allow も total に含む)
+SELECT hour,
+       blocked,
+       total,
+       CASE WHEN total > 0 THEN ROUND(blocked * 100.0 / total, 2) ELSE NULL END AS block_pct
+FROM   stats_hourly
+WHERE  hour >= (strftime('%s','now') - 86400) * 1000
+ORDER  BY hour DESC;
+
+-- SERVFAIL を返したクエリ (rcode = 2) — 上流障害の調査
+SELECT ts, client, qname, qtype, upstream
+FROM   queries_20260601
+WHERE  rcode = 2
+ORDER  BY ts DESC
+LIMIT  50;
+
+-- レイテンシの時間帯別平均 (provisional 行も含む)
+SELECT hour, ROUND(avg_latency_ms, 1) AS avg_ms, total
+FROM   stats_hourly
+ORDER  BY hour DESC
+LIMIT  24;
+```
+
+> `p99_latency_ms` は Phase 2 では常に NULL (Phase 3 で埋める)。`provisional = 1` の
+> 行は進行中の時間で、値はまだ変わりうる。UI ではストライプ表示等で区別すること
+> (README §4.5)。
+
+---
+
+## 5. retention と partition の注意
+
+- 古い partition は **hourly の retention sweep** が `now.utc - retention_days` より
+  古い `queries_YYYYMMDD` を `DROP TABLE` する (README §7、ADR-023)。`stats_hourly` と
+  `meta` は削除されない。
+- `telemetry.retention_days` を縮めると、次の sweep で古い partition が黙って消える。
+  リーダーは partition の欠落を許容すること。
+- 30 日 retention での想定 SQLite サイズは < 1 GB (実測値は `docs/phase2-dogfood.md`
+  に記録予定)。これを大きく超える場合は `query_log` が `full` になっていないか、
+  retention が長すぎないかを疑う。
+
+---
+
+## 6. バックアップ
+
+resolver 稼働中でも WAL モード + `.backup` で一貫スナップショットが取れる。生 `cp`
+は WAL に残った行を取りこぼすので使わないこと (README §7):
+
+```sh
+sqlite3 /var/lib/carbuncle/stats.db ".backup '/var/backups/carbuncle-stats-$(date -u +%Y%m%d).db'"
+```
+
+---
+
+## 7. 外部コンシューマ (carbuncle-web 等) 向け
+
+- 読む前に必ず `meta.contract_version = 1` を確認し、pin すること。
+- 列挙値・列追加・partition 欠落の扱いは `control/schema/README.md` §6 の後方互換
+  ルールに従う。未知の `decision` 値を `blocked` に分類しない、列は ordinal でなく
+  名前で select する、など。
+- control plane (`stats` / `engine_info`) 経由のリアルタイム値については
+  [`control-plane.md`](control-plane.md) を参照。
