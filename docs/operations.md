@@ -8,11 +8,10 @@ Phase 2 spec §6.5 / §6.6 / design doc §9.3.8 / §9.4.2 — resolver をホス
 - control plane (socket / token / JSON-RPC) → [`control-plane.md`](control-plane.md)
 - RactorEngine の sizing / 内部構成 → [`ractor-engine.md`](ractor-engine.md)
 
-> **状態の注記 (2026-06):** `deploy/systemd/` 配下の unit ファイル
-> (`carbuncle-resolver.service` / `.sysusers` / `.tmpfiles`) は **まだ本リポジトリに
-> commit されていない** (Phase 2 残作業)。本書の §3 はそれらの確定済み内容を
-> 先行ドキュメント化したもの。ファイルが追加されるまでは、本書の記載をそのまま
-> `deploy/systemd/` に置く想定で読むこと。Docker での動かし方 (§2) は今すぐ使える。
+> **状態の注記:** systemd unit ファイル (`deploy/systemd/carbuncle-resolver.service`
+> / `.sysusers` / `.tmpfiles`) はリポジトリに同梱済み。`systemd-analyze verify` は
+> ディレクティブ妥当性 OK (dev 環境ではバイナリ未インストールの警告のみ)。実機での
+> 7 日連続稼働検証と P2-S2 サンドボックス syscall 検証は Phase 2 残作業。
 
 ---
 

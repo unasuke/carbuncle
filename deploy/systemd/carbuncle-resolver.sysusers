@@ -1,0 +1,3 @@
+# systemd-sysusers(5) — dedicated system user for the Carbuncle DNS resolver.
+# Install as /etc/sysusers.d/carbuncle-resolver.conf, then `systemd-sysusers`.
+u carbuncle - "Carbuncle DNS" /var/lib/carbuncle /usr/sbin/nologin

@@ -1,0 +1,8 @@
+# systemd-tmpfiles(5) — runtime directory for the control socket + token.
+# Install as /etc/tmpfiles.d/carbuncle-resolver.conf, then `systemd-tmpfiles --create`.
+#
+# Group is carbuncle-web so the (separately packaged) carbuncle-web service can
+# read control.sock (0660) and control.token (0640). The carbuncle-web group
+# must exist before this runs; if carbuncle-web is not deployed, change the
+# group to carbuncle.
+d /run/carbuncle 0750 carbuncle carbuncle-web -
