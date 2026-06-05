@@ -8,12 +8,19 @@ Gem::Specification.new do |spec|
   spec.authors = ["Yusuke Nakamura"]
   spec.email = ["yusuke1994525@gmail.com"]
 
-  spec.summary = "TODO: Write a short summary, because RubyGems requires one."
-  spec.description = "TODO: Write a longer description or delete this line."
+  spec.summary = "Full-service DNS resolver in Ruby with pluggable concurrency engines and pi-hole-style domain blocking"
+  spec.description = "A from-scratch full-service DNS resolver in Ruby: a pure logic layer over " \
+    "pluggable engine backends (Ractor today, Fiber planned), with pi-hole-style domain blocking and " \
+    "SQLite telemetry for home-network use."
   spec.homepage = "https://github.com/unasuke/carbuncle"
   spec.license = "MIT"
   spec.required_ruby_version = ">= 3.2.0"
-  spec.metadata["allowed_push_host"] = "TODO: Set to your gem server 'https://example.com'"
+  # No public release: carbuncle is deployed via `gem build` + git push (see
+  # docs/operations.md §9), not pushed to a gem server. allowed_push_host is
+  # kept as a guard so `gem push` / `rake release` cannot accidentally publish
+  # to rubygems.org. `.invalid` is a reserved TLD (RFC 6761) that never
+  # resolves; set this to a real host only when public release is intended.
+  spec.metadata["allowed_push_host"] = "https://rubygems.invalid"
   spec.metadata["homepage_uri"] = spec.homepage
   spec.metadata["source_code_uri"] = "https://github.com/unasuke/carbuncle"
   spec.metadata["changelog_uri"] = "https://github.com/unasuke/carbuncle/blob/main/CHANGELOG.md"
