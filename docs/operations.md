@@ -62,14 +62,29 @@ u carbuncle - "Carbuncle DNS" /var/lib/carbuncle /usr/sbin/nologin
 d /run/carbuncle 0750 carbuncle carbuncle-web -
 ```
 
-適用:
+適用 (drop-in ディレクトリは存在しないことがあるので `install -D` で親ごと作る):
 
 ```sh
-sudo cp deploy/systemd/carbuncle-resolver.sysusers  /etc/sysusers.d/carbuncle-resolver.conf
-sudo cp deploy/systemd/carbuncle-resolver.tmpfiles  /etc/tmpfiles.d/carbuncle-resolver.conf
+sudo install -Dm644 deploy/systemd/carbuncle-resolver.sysusers /etc/sysusers.d/carbuncle-resolver.conf
+sudo install -Dm644 deploy/systemd/carbuncle-resolver.tmpfiles /etc/tmpfiles.d/carbuncle-resolver.conf
 sudo systemd-sysusers
 sudo systemd-tmpfiles --create
 ```
+
+`/etc/sysusers.d/` と `/etc/tmpfiles.d/` は `sysusers.d(5)` / `tmpfiles.d(5)` が読む正規の
+drop-in 先だが、ディストリ既定では未作成のことがある (`/usr/lib/...` 側だけ存在する)。
+`install -D` (または事前の `mkdir -p`) で作ってから配置する。
+
+> **`carbuncle-web` group の注意**: `.tmpfiles` は `/run/carbuncle` の group を
+> `carbuncle-web` にしている (web から socket/token を読ませるため)。その group が
+> 無い環境では `systemd-tmpfiles --create` が「unknown group」で失敗する。
+> carbuncle-web を入れないなら、配置した `/etc/tmpfiles.d/carbuncle-resolver.conf` の
+> group を `carbuncle` に書き換える (ファイル内コメント参照) か、先に
+> `sudo groupadd -r carbuncle-web` で作っておく。
+
+> **sysusers/tmpfiles を使わない手も可**: 手動 deploy なら drop-in を使わず直接
+> `sudo useradd -r -d /var/lib/carbuncle -s /usr/sbin/nologin carbuncle` でユーザを作っても
+> よい (`/run/carbuncle` は service unit の `RuntimeDirectory=carbuncle` が起動時に作る)。
 
 > `StateDirectory=carbuncle` / `RuntimeDirectory=carbuncle` を service unit が指定して
 > いるため、systemd 自身も起動時に `/var/lib/carbuncle` (0750) と `/run/carbuncle`
@@ -264,3 +279,150 @@ printf 'auth: Bearer %s\n{"jsonrpc":"2.0","method":"engine_info","id":1}\n' "$TO
 Phase 2 の完了基準には「家庭内 LAN で secondary DNS として 7 日連続稼働、再起動 0、
 SERVFAIL < 0.1%、SQLite < 1 GB」が含まれる (spec §2.5)。観測ログ・incident・最終
 SQLite サイズ実測は `docs/phase2-dogfood.md` に記録する (運用後に確定)。
+
+---
+
+## 9. Raspberry Pi (aarch64) ネイティブ deploy
+
+家庭内 Pi (Pi 4/5 + 64bit OS) で secondary DNS として動かすための具体手順。
+**Pi 上でビルドする**前提 (ARM の C 拡張をクロスビルドするより素直)。§1〜§7 の
+generic な手順を Pi 向けに具体化したもの。
+
+### 9.1 前提確認
+
+```sh
+uname -m            # => aarch64
+cat /etc/os-release # Debian bookworm (Pi OS 64bit) / Ubuntu
+```
+
+### 9.2 ビルド依存
+
+```sh
+sudo apt update
+sudo apt install -y git build-essential libsqlite3-dev libyaml-dev \
+  libssl-dev zlib1g-dev libffi-dev libreadline-dev autoconf
+```
+
+`libsqlite3-dev` / `libyaml-dev` は C 拡張・sqlite3・psych のビルドに必須。残りは
+Ruby 本体ビルド用。
+
+### 9.3 Ruby 4.0.4 をシステム prefix に
+
+Pi OS の apt Ruby は 3.1 系。systemd の `User=carbuncle` から exec できるよう、
+ユーザローカル (rbenv) ではなく `/opt` 配下に置く。
+
+```sh
+git clone https://github.com/rbenv/ruby-build.git /tmp/ruby-build
+sudo PREFIX=/usr/local /tmp/ruby-build/install.sh
+sudo ruby-build 4.0.4 /opt/rubies/4.0.4    # Pi 4/5 で ~15分
+# "definition not found" なら ruby-build を git pull して再実行
+```
+
+### 9.4 carbuncle のビルド + gem install
+
+```sh
+sudo git clone <carbuncle repo> /opt/carbuncle/src
+cd /opt/carbuncle/src
+export PATH=/opt/rubies/4.0.4/bin:$PATH
+
+gem install bundler
+bundle lock --add-platform aarch64-linux   # lock に arm64 を追加
+bundle install
+bundle exec rake compile                    # C 拡張が通るか先に確認
+
+gem build carbuncle.gemspec                  # gemspec は git ls-files を呼ぶので git repo 必須
+sudo /opt/rubies/4.0.4/bin/gem install carbuncle-*.gem
+sudo ln -sf /opt/rubies/4.0.4/bin/carbuncle-resolver /usr/local/bin/carbuncle-resolver
+carbuncle-resolver --version
+```
+
+`gem install` 済みなら `require "carbuncle"` は RubyGems 経由で解決するので、実行時に
+bundler や checkout 依存はない (unit の `ExecStart=/usr/local/bin/carbuncle-resolver`
+がそのまま使える)。
+
+### 9.5 unit・ユーザ・設定
+
+§3 (systemd インストール) と §4 (設定ファイル) に従う。`/etc/carbuncle/resolver.yaml`
+は `listen` を 53、`telemetry.db_path` を設定すること (未設定だと SQLite 無効)。
+
+### 9.6 port 53 の競合解消
+
+Pi OS / Ubuntu では `systemd-resolved` が 53 を握っていることが多い:
+
+```sh
+# Ubuntu 系: stub listener を無効化
+sudo mkdir -p /etc/systemd/resolved.conf.d
+printf '[Resolve]\nDNSStubListener=no\n' | sudo tee /etc/systemd/resolved.conf.d/no-stub.conf
+sudo systemctl restart systemd-resolved
+sudo ss -ulpn 'sport = :53'   # 53 が空いたか確認
+```
+
+### 9.7 起動
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now carbuncle-resolver
+journalctl -u carbuncle-resolver -f
+dig @127.0.0.1 example.com.   # Pi 自身 → 別端末から @<PiのIP>
+```
+
+最後にルータの secondary DNS に Pi の IP を登録 → dogfooding 開始。
+
+### 9.8 GitHub を経由しない git push deploy
+
+開発マシンから Pi へ直接 push して、2 回目以降の更新を自動デプロイする構成。
+
+**Pi 側 (一度だけ):**
+
+```sh
+# SSH ユーザ (例: pi) 所有で bare repo を作る
+git init --bare /opt/carbuncle/repo.git
+# bare を実体としてローカル clone (これが build 対象。.git を持つので gemspec が動く)
+git clone /opt/carbuncle/repo.git /opt/carbuncle/src
+```
+
+`/opt/carbuncle/repo.git/hooks/post-receive` (`chmod +x` する):
+
+```sh
+#!/bin/sh
+set -eu
+WORK=/opt/carbuncle/src
+export PATH=/opt/rubies/4.0.4/bin:$PATH
+
+git -C "$WORK" fetch origin
+git -C "$WORK" reset --hard origin/main
+cd "$WORK"
+bundle install
+bundle exec rake compile
+gem build carbuncle.gemspec
+gem install carbuncle-*.gem
+sudo systemctl restart carbuncle-resolver
+echo "deployed $(git -C "$WORK" rev-parse --short HEAD)"
+```
+
+**開発マシン側:**
+
+```sh
+ssh-copy-id user@resolver-host.local
+git remote add pi ssh://user@resolver-host.local/opt/carbuncle/repo.git
+git push pi main     # push → 自動で checkout → compile → gem install → restart
+```
+
+注意点:
+
+- **gemspec の `git ls-files`**: `carbuncle.gemspec` はファイル列挙に `git ls-files -z`
+  を使うため、build する作業ツリーが `.git` を持つ git repo である必要がある (Dockerfile
+  が `git init` を合成しているのと同じ理由)。「bare + 作業用 clone」構成はこれを満たす。
+  bare へ直接 `git --work-tree ... checkout` する方式は `git ls-files` が GIT_DIR を見失い
+  `gem build` が失敗しやすいので避ける。
+- **sudo**: フックは push してきた SSH ユーザ権限で動く。`systemctl restart` には root が
+  要るので sudoers に絞った NOPASSWD を 1 行:
+  ```
+  pi ALL=(root) NOPASSWD: /usr/bin/systemctl restart carbuncle-resolver
+  ```
+  (`/opt/rubies` をユーザ書き込み可にしておけば `gem install` の sudo は不要)
+- **失敗時の安全性**: `set -e` でフック途中失敗時は restart まで到達しないので、稼働中の
+  サービスは古い gem のまま動き続ける。
+- **シンプル版**: 自動化不要なら、bare に `git push pi main` だけして Pi に SSH し手で
+  deploy しても良い。あるいは非 bare repo で `git config receive.denyCurrentBranch
+  updateInstead` にすると push で work tree が即更新される (build/restart は別途)。
