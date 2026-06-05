@@ -44,6 +44,14 @@ namespace :conformance do
   end
 end
 
+namespace :control do
+  desc "Smoke-test the Control Plane: spawn a ControlPlaneRactor and call all 6 JSON-RPC methods over the token-auth path"
+  task :smoke do
+    require_relative "test/control/smoke_runner"
+    ControlSmokeRunner.run!
+  end
+end
+
 steep_loaded =
   begin
     require "steep/rake_task"
