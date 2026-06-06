@@ -31,7 +31,11 @@ module Carbuncle
           :pending,      # Hash for transitional payload (e.g., {addr:, packet:})
           :final,        # for phase==:done: response Message; for :failed: rcode symbol
           :last_sent_tx, # last TXID we sent upstream (for response correlation)
-          :inflight_addr # address of currently-inflight upstream query
+          :inflight_addr, # address of currently-inflight upstream query
+          # sidequery (glueless / out-of-bailiwick NS address resolution)
+          :parent,           # suspended parent State when this is a sub-resolution; nil at top level
+          :oob_targets_used, # count of NS names sidequeried this resolution (vs max_out_of_bailiwick_target)
+          :sidequery         # {ns_name:, family:} when this State is a sub-resolution; nil otherwise
         )
 
         ROOT = "."
@@ -71,7 +75,10 @@ module Carbuncle
             pending: nil,
             final: nil,
             last_sent_tx: nil,
-            inflight_addr: nil
+            inflight_addr: nil,
+            parent: nil,
+            oob_targets_used: 0,
+            sidequery: nil
           )
         end
 
@@ -154,11 +161,12 @@ module Carbuncle
           expected_case = randomize_case(outgoing_qname, entropy)
           next_candidate = pick_candidate(state)
           if next_candidate.nil?
-            return state.with(phase: :failed, final: :servfail)
+            return settle(state, :fail, :servfail)
           end
           unless next_candidate.addr
-            # Need to resolve NS address first; Phase 0 simplification: skip such candidate.
-            return apply_random_bytes(advance_past_candidate(state), bytes)
+            # Glueless / out-of-bailiwick NS: resolve its address via a sidequery
+            # (a sub-resolution started from the root hints) before we can query it.
+            return start_sidequery(state, next_candidate, bytes)
           end
           packet = build_query_packet(tx, expected_case, outgoing_qtype, state.qclass)
           state.with(
@@ -383,8 +391,12 @@ module Carbuncle
         end
         private_class_method :build_query_packet
 
+        # Prefer an untried candidate that already has an address; only fall back
+        # to an address-less one (which needs a sidequery) when no glued candidate
+        # remains. This avoids spending sidequeries when usable glue is present.
         def self.pick_candidate(state)
-          state.current_ns_candidates.find { |c| !state.tried_ns.include?(c) }
+          untried = state.current_ns_candidates.reject { |c| state.tried_ns.include?(c) }
+          untried.find { |c| c.addr } || untried.first
         end
         private_class_method :pick_candidate
 
@@ -423,36 +435,60 @@ module Carbuncle
         private_class_method :rr_type
 
         def self.finalize_answer(state, _msg, answers)
-          # Prepend any CNAME RRs followed to get here so the client sees the
-          # full chain (qname CNAME ... target, target <qtype> ...).
-          full = state.cname_answer_rrs + answers
-          response = build_response(state, rcode: Wire::RCODE[:noerror], answers: full, authority: [], additional: [])
-          state.with(phase: :done, final: response)
+          settle(state, :answer, answers)
         end
         private_class_method :finalize_answer
 
         def self.finalize_nx(state, msg, _zone_cut)
-          authority = msg.authority.select { |rr| rr.is_a?(Wire::RR::SOA) }
-          response = build_response(state, rcode: Wire::RCODE[:nxdomain], answers: state.cname_answer_rrs, authority: authority, additional: [])
-          state.with(phase: :done, final: response)
+          settle(state, :nxdomain, msg.authority.select { |rr| rr.is_a?(Wire::RR::SOA) })
         end
         private_class_method :finalize_nx
 
         def self.finalize_nodata(state, msg, _zone_cut)
-          authority = msg.authority.select { |rr| rr.is_a?(Wire::RR::SOA) }
-          response = build_response(state, rcode: Wire::RCODE[:noerror], answers: state.cname_answer_rrs, authority: authority, additional: [])
-          state.with(phase: :done, final: response)
+          settle(state, :nodata, msg.authority.select { |rr| rr.is_a?(Wire::RR::SOA) })
         end
         private_class_method :finalize_nodata
+
+        # Single chokepoint for terminal outcomes. At the top level it produces the
+        # client response (or :failed); inside a sidequery (state.sidequery set) it
+        # never finalizes — it folds the outcome back into the suspended parent.
+        #
+        # @param kind [:answer, :nxdomain, :nodata, :fail]
+        # @param payload [Array<RR>|Symbol] answer RRs (:answer), authority SOA
+        #   (:nxdomain/:nodata), or an rcode symbol (:fail)
+        def self.settle(state, kind, payload)
+          if state.sidequery
+            addrs = (kind == :answer) ? payload.map { |rr| rr.addr } : []
+            return resume_parent(state, addrs)
+          end
+          case kind
+          when :answer
+            # Prepend any CNAME RRs followed to get here so the client sees the
+            # full chain (qname CNAME ... target, target <qtype> ...).
+            resp = build_response(state, rcode: Wire::RCODE[:noerror], answers: state.cname_answer_rrs + payload, authority: [], additional: [])
+            state.with(phase: :done, final: resp)
+          when :nxdomain
+            resp = build_response(state, rcode: Wire::RCODE[:nxdomain], answers: state.cname_answer_rrs, authority: payload, additional: [])
+            state.with(phase: :done, final: resp)
+          when :nodata
+            resp = build_response(state, rcode: Wire::RCODE[:noerror], answers: state.cname_answer_rrs, authority: payload, additional: [])
+            state.with(phase: :done, final: resp)
+          when :fail
+            state.with(phase: :failed, final: payload)
+          else
+            raise "unknown settle kind: #{kind.inspect}"
+          end
+        end
+        private_class_method :settle
 
         def self.follow_cname(state, cname)
           new_chain = state.cname_chain + [state.qname]
           target = cname.target.downcase
           if new_chain.include?(target)
-            return state.with(phase: :failed, final: :servfail)
+            return settle(state, :fail, :servfail)
           end
           if new_chain.length > state.limits.max_cname_chain
-            return state.with(phase: :failed, final: :servfail)
+            return settle(state, :fail, :servfail)
           end
           # A CNAME target usually lives in a different zone, so the servers that
           # answered the previous qname have no authority over it. Restart the
@@ -486,15 +522,15 @@ module Carbuncle
             glue_zone: current_zone_cut(state)
           )
           if candidates.empty?
-            return state.with(phase: :failed, final: :servfail)
+            return settle(state, :fail, :servfail)
           end
           new_depth = state.depth + 1
           if new_depth > state.limits.max_depth
-            return state.with(phase: :failed, final: :servfail)
+            return settle(state, :fail, :servfail)
           end
           remaining_budget = state.sidequery_budget - 1
           if remaining_budget < 0
-            return state.with(phase: :failed, final: :servfail)
+            return settle(state, :fail, :servfail)
           end
           # QMin: advance one progress label every time an intermediate stage
           # produced a referral. At final stage the progress stays put so we
@@ -515,7 +551,7 @@ module Carbuncle
         def self.retry_or_fallback(state, reason:)
           remaining = state.sidequery_budget - 1
           if remaining < 0
-            return state.with(phase: :failed, final: :servfail)
+            return settle(state, :fail, :servfail)
           end
           # Mark current NS as tried; if more candidates remain, retry; else fail.
           current = state.current_ns_candidates.find { |c| c.addr == state.inflight_addr }
@@ -528,15 +564,131 @@ module Carbuncle
               phase: :need_clock
             )
           else
-            state.with(
-              tried_ns: new_tried,
-              sidequery_budget: remaining,
-              phase: :failed,
-              final: :servfail
-            )
+            settle(state.with(tried_ns: new_tried, sidequery_budget: remaining), :fail, :servfail)
           end
         end
         private_class_method :retry_or_fallback
+
+        # Begin (or skip) a sidequery for an address-less NS candidate. Guards:
+        #   - in-domain glueless NS (lame: resolving it needs its own zone) → skip
+        #   - an ancestor is already resolving this name (cycle) → skip
+        #   - max_out_of_bailiwick_target reached → skip
+        #   - sidequery_budget exhausted → fail (folds to parent if we are a sub)
+        # When skipping we advance past the candidate and retry the same step.
+        def self.start_sidequery(state, candidate, bytes)
+          if Delegation.bailiwick?(zone: candidate.zone_cut, name: candidate.name) ||
+              ancestor_resolving?(state, candidate.name) ||
+              state.oob_targets_used >= state.limits.max_out_of_bailiwick_target
+            return apply_random_bytes(advance_past_candidate(state), bytes)
+          end
+          remaining = state.sidequery_budget - 1
+          return settle(state, :fail, :servfail) if remaining < 0
+          build_sidequery_state(
+            ns_name: candidate.name, family: :A, parent: state,
+            budget: remaining, oob: state.oob_targets_used + 1
+          )
+        end
+        private_class_method :start_sidequery
+
+        def self.ancestor_resolving?(state, name)
+          cur = state
+          while cur
+            return true if cur.qname == name
+            cur = cur.parent
+          end
+          false
+        end
+        private_class_method :ancestor_resolving?
+
+        # Fold a finished sidequery back into the suspended parent. `addrs` are the
+        # NS addresses found (empty on failure/NXDOMAIN/NODATA). Shared budget and
+        # oob counter are propagated back from the sub.
+        def self.resume_parent(sub, addrs)
+          parent = sub.parent
+          sq = sub.sidequery
+          budget = sub.sidequery_budget
+          oob = sub.oob_targets_used
+
+          if !addrs.empty?
+            ns_name = sq[:ns_name]
+            candidates = parent.current_ns_candidates.flat_map do |c|
+              if c.name == ns_name && c.addr.nil?
+                addrs.map { |a| NSCandidate.new(name: c.name, addr: a, ttl: c.ttl, zone_cut: c.zone_cut) }
+              else
+                [c]
+              end
+            end
+            parent.with(
+              current_ns_candidates: candidates.freeze,
+              sidequery_budget: budget,
+              oob_targets_used: oob,
+              expected_case: nil,
+              phase: :need_clock
+            )
+          elsif sq[:family] == :A
+            # No A address — fall back to AAAA for the same NS name.
+            build_sidequery_state(ns_name: sq[:ns_name], family: :AAAA, parent: parent, budget: budget, oob: oob)
+          else
+            # Neither A nor AAAA — this NS is unresolvable; drop it and continue.
+            tried = parent.current_ns_candidates.select { |c| c.name == sq[:ns_name] && c.addr.nil? }
+            parent.with(
+              tried_ns: (parent.tried_ns + tried).freeze,
+              sidequery_budget: budget,
+              oob_targets_used: oob,
+              expected_case: nil,
+              phase: :need_clock
+            )
+          end
+        end
+        private_class_method :resume_parent
+
+        # Construct a sub-resolution State for an NS name's address. Starts at
+        # :need_clock (cache lookup is skipped for sidequeries in v1) and inherits
+        # the parent's root hints, minimization policy, and shared budget pool.
+        def self.build_sidequery_state(ns_name:, family:, parent:, budget:, oob:)
+          qtype = (family == :AAAA) ? Wire::TYPE[:AAAA] : Wire::TYPE[:A]
+          State.new(
+            client_query: build_subquery_message(ns_name, qtype, parent.qclass),
+            qname: ns_name,
+            qtype: qtype,
+            qclass: parent.qclass,
+            current_ns_candidates: parent.root_hints.dup.freeze,
+            tried_ns: [].freeze,
+            root_hints: parent.root_hints,
+            qname_minimization: parent.qname_minimization,
+            cname_chain: [].freeze,
+            cname_answer_rrs: [].freeze,
+            minimization_progress: initial_minimization_progress(ns_name, parent.qname_minimization),
+            pending_validation: nil,
+            expected_case: nil,
+            depth: 0,
+            sidequery_budget: budget,
+            now: nil,
+            limits: parent.limits,
+            phase: :need_clock,
+            pending: nil,
+            final: nil,
+            last_sent_tx: nil,
+            inflight_addr: nil,
+            parent: parent,
+            oob_targets_used: oob,
+            sidequery: {ns_name: ns_name, family: family}.freeze
+          )
+        end
+        private_class_method :build_sidequery_state
+
+        def self.build_subquery_message(qname, qtype, qclass)
+          Wire::Message.new(
+            header: Wire::Header.new(
+              id: 0, qr: 0, opcode: 0, aa: 0, tc: 0, rd: 0, ra: 0,
+              z: 0, ad: 0, cd: 0, rcode: 0,
+              qd_count: 1, an_count: 0, ns_count: 0, ar_count: 0
+            ),
+            questions: [Wire::Question.new(qname: qname, qtype: qtype, qclass: qclass)].freeze,
+            answers: [].freeze, authority: [].freeze, additional: [].freeze, edns: nil
+          )
+        end
+        private_class_method :build_subquery_message
       end
     end
   end

@@ -15,6 +15,7 @@ class TestSyncDriverE2E < Minitest::Test
   CNAME_TARGET_IP = "192.0.2.20"
   SUB_IP = "192.0.2.30"
   CROSS_ZONE_IP = "192.0.2.77"
+  SIDEQUERY_IP = "192.0.2.88"
 
   def setup
     @stub = build_stub
@@ -59,6 +60,15 @@ class TestSyncDriverE2E < Minitest::Test
     a = response.answers.find { |rr| rr.is_a?(W::RR::A) }
     refute_nil a, "expected an A record resolved cross-zone"
     assert_equal CROSS_ZONE_IP, a.addr.to_s
+  end
+
+  def test_glueless_out_of_bailiwick_delegation_resolves_via_sidequery
+    start_driver
+    response = ask("sq.example.com.", W::TYPE[:A], transport: :udp)
+    assert_equal W::RCODE[:noerror], response.header.rcode
+    a = response.answers.find { |rr| rr.is_a?(W::RR::A) }
+    refute_nil a, "expected sq.example.com. to resolve after a sidequery for ns.example.net."
+    assert_equal SIDEQUERY_IP, a.addr.to_s
   end
 
   def test_blocked_returns_nxdomain
@@ -142,7 +152,11 @@ class TestSyncDriverE2E < Minitest::Test
       W::RR::A.new(name: "sub.example.com.", ttl: 60, addr: IPAddr.new(SUB_IP).freeze)
     ]
     example = StubAuthoritative::Zone.new(
-      name: "example.com.", records: example_records, soa: soa_example, referrals: {}
+      name: "example.com.", records: example_records, soa: soa_example,
+      # Glueless out-of-bailiwick delegation: sq.example.com. is delegated to a
+      # nameserver in example.net. with no glue, so the resolver must sidequery
+      # that NS's address (regression for app.example.com → ns.cloudflare.com).
+      referrals: {"sq.example.com." => {ns: ["ns.example.net."], glue: []}}
     )
     net = StubAuthoritative::Zone.new(
       name: "net.", records: [], soa: soa_net,
@@ -150,7 +164,13 @@ class TestSyncDriverE2E < Minitest::Test
     )
     example_net = StubAuthoritative::Zone.new(
       name: "example.net.",
-      records: [W::RR::A.new(name: "target.example.net.", ttl: 60, addr: IPAddr.new(CROSS_ZONE_IP).freeze)],
+      records: [
+        W::RR::A.new(name: "target.example.net.", ttl: 60, addr: IPAddr.new(CROSS_ZONE_IP).freeze),
+        # ns.example.net. resolves here (the sidequery target), and this server is
+        # also the delegated authority for sq.example.com.
+        W::RR::A.new(name: "ns.example.net.", ttl: 60, addr: IPAddr.new("127.0.0.1").freeze),
+        W::RR::A.new(name: "sq.example.com.", ttl: 60, addr: IPAddr.new(SIDEQUERY_IP).freeze)
+      ],
       soa: soa_example_net, referrals: {}
     )
 

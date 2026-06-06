@@ -1,0 +1,141 @@
+# frozen_string_literal: true
+
+require "test_helper"
+
+# Sidequery: when a referral's NS is glueless and out-of-bailiwick (its address
+# is not in the parent's glue), the resolver must resolve that NS name's address
+# via a sub-resolution started from the root hints, inject the address back into
+# the parent's candidate, and continue. (Regression: app.example.com,
+# whose zone example.com is delegated to ns.cloudflare.com with no glue from
+# .dev.) QMIN is left off here so the outgoing query is always the full qname.
+class TestIterativeSidequery < Minitest::Test
+  W = Carbuncle::Resolver::Pure::Wire
+  I = Carbuncle::Resolver::Pure::Iterative
+  S = Carbuncle::Resolver::Shared
+
+  ROOT_HINT = I::NSCandidate.new(name: "a.root.test.", addr: IPAddr.new("127.0.0.1").freeze, ttl: 3600, zone_cut: ".")
+
+  def root_hints
+    [ROOT_HINT]
+  end
+
+  # Prime a resolution and place it "at" the given server set (so the next query
+  # goes to them) in the :need_query phase.
+  def primed(qname, candidates:, qmin: false)
+    query = WireBuilder.query(qname: qname, qtype: W::TYPE[:A])
+    st = I.initial(query: query, limits: S::LIMITS_V0, root_hints: root_hints, qname_minimization: qmin)
+    st = I.apply_cache_hit(st, nil)
+    st = st.with(current_ns_candidates: candidates.freeze)
+    st = I.apply_clock(st, 1.0)
+    I.apply_random_bytes(st, "\x00".b * 18)
+  end
+
+  def reprime(st, now)
+    st = I.apply_clock(st, now)
+    I.apply_random_bytes(st, "\x00".b * 18)
+  end
+
+  def parent_server(zone)
+    I::NSCandidate.new(name: "ns.#{zone}", addr: IPAddr.new("192.0.2.1").freeze, ttl: 3600, zone_cut: zone)
+  end
+
+  def mkmsg(state, answers: [], authority: [], additional: [], aa: 0, rcode: 0)
+    _, oqt = I.outgoing_question(state)
+    rq = W::Question.new(qname: state.expected_case, qtype: oqt, qclass: state.qclass)
+    W::Message.new(
+      header: W::Header.new(
+        id: state.last_sent_tx, qr: 1, opcode: 0, aa: aa, tc: 0, rd: 0, ra: 0,
+        z: 0, ad: 0, cd: 0, rcode: rcode,
+        qd_count: 1, an_count: answers.length, ns_count: authority.length, ar_count: additional.length
+      ),
+      questions: [rq].freeze, answers: answers.freeze,
+      authority: authority.freeze, additional: additional.freeze, edns: nil
+    )
+  end
+
+  def soa(zone)
+    W::RR::SOA.new(name: zone, ttl: 3600, mname: "ns.#{zone}", rname: "admin.#{zone}",
+      serial: 1, refresh: 3600, retry: 600, expire: 1209600, minimum: 300)
+  end
+
+  # com delegates child_zone to ns_name with NO glue.
+  def glueless_referral(state, child_zone, ns_name)
+    mkmsg(state, authority: [W::RR::NS.new(name: child_zone, ttl: 3600, nsdname: ns_name)])
+  end
+
+  def apply(state, msg)
+    I.apply_response(state, W.encode(msg), state.inflight_addr)
+  end
+
+  def test_sidequery_starts_for_glueless_oob_ns
+    state = primed("www.example.com.", candidates: [parent_server("com.")])
+    state = apply(state, glueless_referral(state, "example.com.", "ns.example.net."))
+    refute_equal :failed, state.phase
+    c = state.current_ns_candidates.find { |x| x.name == "ns.example.net." }
+    refute_nil c
+    assert_nil c.addr, "out-of-bailiwick NS with no glue is address-less"
+
+    state = reprime(state, 2.0)
+    refute_nil state.sidequery, "an address-less NS must trigger a sidequery"
+    assert_equal "ns.example.net.", state.sidequery[:ns_name]
+    assert_equal :A, state.sidequery[:family]
+    assert_equal "ns.example.net.", state.qname
+    assert_equal root_hints, state.current_ns_candidates, "sidequery restarts from the root hints"
+    refute_nil state.parent
+    assert_equal "www.example.com.", state.parent.qname
+    assert_equal 1, state.oob_targets_used
+  end
+
+  def test_sidequery_resolves_and_injects_address_into_parent
+    state = primed("www.example.com.", candidates: [parent_server("com.")])
+    state = apply(state, glueless_referral(state, "example.com.", "ns.example.net."))
+    state = reprime(state, 2.0) # now a sidequery sub-resolution for ns.example.net.
+
+    # sub resolves the NS name from root; feed it the A answer.
+    state = reprime(state, 3.0)
+    a = W::RR::A.new(name: "ns.example.net.", ttl: 3600, addr: IPAddr.new("203.0.113.9").freeze)
+    state = apply(state, mkmsg(state, answers: [a], aa: 1))
+
+    assert_nil state.sidequery, "back at the parent resolution"
+    assert_equal "www.example.com.", state.qname
+    c = state.current_ns_candidates.find { |x| x.name == "ns.example.net." }
+    refute_nil c
+    assert_equal "203.0.113.9", c.addr.to_s, "resolved address injected into the parent candidate"
+    assert_equal :need_clock, state.phase
+  end
+
+  def test_aaaa_fallback_when_a_is_empty
+    state = primed("www.example.com.", candidates: [parent_server("com.")])
+    state = apply(state, glueless_referral(state, "example.com.", "ns.example.net."))
+    state = reprime(state, 2.0) # A sidequery
+    assert_equal :A, state.sidequery[:family]
+
+    state = reprime(state, 3.0)
+    # NODATA for the A query → fall back to AAAA.
+    state = apply(state, mkmsg(state, authority: [soa("example.net.")], aa: 1))
+    refute_nil state.sidequery
+    assert_equal :AAAA, state.sidequery[:family]
+    assert_equal "ns.example.net.", state.sidequery[:ns_name]
+  end
+
+  def test_in_domain_glueless_ns_is_skipped_not_sidequeried
+    state = primed("www.example.com.", candidates: [parent_server("com.")])
+    # In-domain NS (ns.example.com.) with no glue is a lame delegation; resolving
+    # it would require example.com. itself → skip rather than loop.
+    state = apply(state, glueless_referral(state, "example.com.", "ns.example.com."))
+    state = reprime(state, 2.0)
+    assert_nil state.sidequery, "must not sidequery an in-domain glueless NS"
+    assert_equal :failed, state.phase
+    assert_equal :servfail, state.final
+  end
+
+  def test_sidequery_skipped_when_oob_target_limit_reached
+    state = primed("www.example.com.", candidates: [parent_server("com.")])
+    state = apply(state, glueless_referral(state, "example.com.", "ns.example.net."))
+    state = state.with(oob_targets_used: S::LIMITS_V0.max_out_of_bailiwick_target)
+    state = reprime(state, 2.0)
+    assert_nil state.sidequery, "must not exceed max_out_of_bailiwick_target"
+    assert_equal :failed, state.phase
+    assert_equal :servfail, state.final
+  end
+end

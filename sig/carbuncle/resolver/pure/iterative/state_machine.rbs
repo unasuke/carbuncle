@@ -35,6 +35,9 @@ module Carbuncle
           attr_reader final: untyped
           attr_reader last_sent_tx: Integer?
           attr_reader inflight_addr: untyped
+          attr_reader parent: State?
+          attr_reader oob_targets_used: Integer
+          attr_reader sidequery: Hash[Symbol, untyped]?
 
           def self.new: (
             client_query: Wire::Message,
@@ -56,7 +59,10 @@ module Carbuncle
             pending: Hash[Symbol, untyped]?,
             final: untyped,
             last_sent_tx: Integer?,
-            inflight_addr: untyped
+            inflight_addr: untyped,
+            parent: State?,
+            oob_targets_used: Integer,
+            sidequery: Hash[Symbol, untyped]?
           ) -> State
 
           def with: (**untyped) -> State
