@@ -118,4 +118,37 @@ class TestQnameMinimization < Minitest::Test
     assert_equal "example.com.", name
     assert_equal W::TYPE[:A], type
   end
+
+  def test_qmin_descends_on_ns_in_answer_section
+    # When the queried server is authoritative for the child zone too, an
+    # intermediate "X NS" query is answered authoritatively with the NS RRset in
+    # the ANSWER section (aa=1) instead of a referral in AUTHORITY. The resolver
+    # must still descend, otherwise the NS RRset is ignored and it SERVFAILs
+    # (regression: www.youtube.com, whose CNAME target sits under l.google.com,
+    # a zone served by google.com's own nameservers).
+    state = initial_with_qmin("example.com.")
+    state = I.apply_cache_hit(state, nil)
+    state = I.apply_clock(state, 1.0)
+    state = I.apply_random_bytes(state, "\x00".b * 18)
+
+    answer = W::Message.new(
+      header: W::Header.new(
+        id: state.last_sent_tx, qr: 1, opcode: 0, aa: 1, tc: 0, rd: 0, ra: 0,
+        z: 0, ad: 0, cd: 0, rcode: 0,
+        qd_count: 1, an_count: 1, ns_count: 0, ar_count: 1
+      ),
+      questions: [W::Question.new(qname: state.expected_case, qtype: W::TYPE[:NS], qclass: W::CLASS_IN)].freeze,
+      answers: [W::RR::NS.new(name: "com.", ttl: 3600, nsdname: "a.gtld.com.")].freeze,
+      authority: [].freeze,
+      additional: [W::RR::A.new(name: "a.gtld.com.", ttl: 3600, addr: IPAddr.new("192.5.6.30").freeze)].freeze,
+      edns: nil
+    )
+    after = I.apply_response(state, W.encode(answer), state.inflight_addr)
+
+    refute_equal :failed, after.phase, "must descend on NS in the answer section, not SERVFAIL"
+    assert_equal 1, after.minimization_progress
+    cand = after.current_ns_candidates.find { |c| c.name == "a.gtld.com." }
+    refute_nil cand, "should descend to the child zone's nameserver"
+    assert_equal "192.5.6.30", cand.addr.to_s
+  end
 end

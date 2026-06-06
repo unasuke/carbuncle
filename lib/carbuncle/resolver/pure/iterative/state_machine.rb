@@ -201,6 +201,21 @@ module Carbuncle
 
           zone_cut = current_zone_cut(state)
 
+          # QNAME-minimization intermediate stage: we asked "<suffix>. NS". A zone
+          # cut's NS appear either as a referral (NS in AUTHORITY, aa=0) or — when
+          # the answering server is authoritative for the child zone too — as an
+          # authoritative answer (NS in ANSWER, aa=1; e.g. google.com's servers
+          # return l.google.com's NS in the answer section). Recognize both and
+          # descend, otherwise the NS RRset is ignored and the resolver retries
+          # every server and SERVFAILs. With no NS here, fall through to the
+          # normal handling below (empty-non-terminal handling is a follow-up).
+          if intermediate_stage?(state)
+            ns_records = (msg.answers + msg.authority).select do |rr|
+              rr.is_a?(Wire::RR::NS) && Delegation.bailiwick?(zone: zone_cut, name: rr.name)
+            end
+            return descend_referral(state, ns_records, msg.additional) unless ns_records.empty?
+          end
+
           rcode = msg.header.rcode
 
           if rcode == Wire::RCODE[:nxdomain]
