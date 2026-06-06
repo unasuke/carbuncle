@@ -1,0 +1,2 @@
+# Test fixture: hosts-format blocklist
+0.0.0.0 blocked-hosts.example.com

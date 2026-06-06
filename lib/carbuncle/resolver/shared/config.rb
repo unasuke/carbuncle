@@ -13,6 +13,11 @@ module Carbuncle
         DEFAULT_CONTROL_TOKEN_FILE = "/run/carbuncle/control.token"
         DEFAULT_CACHE_DIR = "/var/lib/carbuncle/blocklists"
 
+        # Valid blocklist source types accepted in YAML `policy.blocklists` and
+        # the CLI `--blocklist TYPE:PATH` flag. Mirrors Pure::Policy.load's case
+        # branches (URL fetching is wired separately and not accepted here).
+        BLOCKLIST_TYPES = %i[hosts adblock plain].freeze
+
         # Engine-facing struct: the duck Engines::Ractor::Engine expects.
         # All accessors return either explicit values from YAML or sensible
         # Phase 1 defaults.
@@ -162,15 +167,14 @@ module Carbuncle
         end
 
         def self.build_initial_snapshot(policy_block, overrides)
-          sources = []
-          if overrides[:blocklists]
-            sources.concat(overrides[:blocklists])
-          elsif policy_block[:blocklists]
-            Array(policy_block[:blocklists]).each do |entry|
-              # In Phase 1 each blocklist entry is a Hash {type:, path:}; URL fetching is wired separately.
-              sources << (entry.is_a?(Hash) ? entry : {type: :plain, path: entry})
+          sources =
+            if overrides[:blocklists]
+              normalize_blocklist_sources(overrides[:blocklists])
+            elsif policy_block[:blocklists]
+              normalize_blocklist_sources(Array(policy_block[:blocklists]))
+            else
+              []
             end
-          end
           allowlist = nil
           if overrides[:allowlist_path]
             allowlist = {path: overrides[:allowlist_path]}
@@ -179,6 +183,40 @@ module Carbuncle
           end
           block_mode = (overrides[:block_mode] || policy_block[:block_mode] || "nxdomain").to_sym
           Carbuncle::Resolver::Pure::Policy.load(sources: sources, allowlist: allowlist, block_mode: block_mode)
+        end
+
+        # Normalize blocklist entries (from YAML `policy.blocklists` or the CLI
+        # `--blocklist` override) into `{type: Symbol, path: String}` hashes that
+        # Pure::Policy.load understands, validating each entry. YAML values arrive
+        # as strings (symbolize_top only touches keys), so `type` is coerced with
+        # #to_sym here; a bare string entry is shorthand for a plain list.
+        # Collects all problems and raises a single ValidationError.
+        def self.normalize_blocklist_sources(entries)
+          errors = []
+          sources = Array(entries).each_with_index.map do |entry, i|
+            if entry.is_a?(Hash)
+              type = (entry[:type] || :plain).to_sym
+              path = entry[:path]
+            else
+              type = :plain
+              path = entry
+            end
+            path = path&.to_s
+
+            unless BLOCKLIST_TYPES.include?(type)
+              raw = entry.is_a?(Hash) ? entry[:type] : entry
+              errors << {path: "policy.blocklists[#{i}]", message: "unknown type #{raw.inspect} (expected #{BLOCKLIST_TYPES.map(&:to_s).join("|")})"}
+            end
+            if path.nil? || path.empty?
+              errors << {path: "policy.blocklists[#{i}]", message: "missing path"}
+            elsif !File.exist?(path)
+              errors << {path: "policy.blocklists[#{i}]", message: "blocklist file not found: #{path}"}
+            end
+
+            {type: type, path: path}
+          end
+          raise ValidationError.new(errors) unless errors.empty?
+          sources
         end
 
         def self.build_root_hints(_upstream_block, overrides)

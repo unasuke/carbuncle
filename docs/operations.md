@@ -192,7 +192,9 @@ cache:
 policy:
   block_mode: nxdomain    # nxdomain | null | refused
   refresh_interval: 86400
-  # blocklists: [{type: plain, path: /etc/carbuncle/blocklist.txt}]
+  # blocklists:                                          # type: hosts | adblock | plain
+  #   - {type: hosts, path: /etc/carbuncle/blocklist-hosts.txt}
+  #   - /etc/carbuncle/blocklist-plain.txt               # bare string = plain
   # allowlist_file: /etc/carbuncle/allowlist.txt
 
 logging:
@@ -210,6 +212,10 @@ control:
 
 - CLI フラグ (`--listen` / `--log-level` / `--block-mode` / `--write-token` 等) は
   YAML より優先される。全フラグは `carbuncle-resolver --help`。
+- `policy.blocklists` は YAML から読み込まれる。各要素は `{type: ..., path: ...}`
+  (`type` は `hosts` / `adblock` / `plain`)、または plain リストへのパス文字列。
+  不正な `type` や存在しない `path` は起動時に検証エラーで fail-fast する。`--blocklist`
+  フラグを併用した場合は YAML 側を完全に置き換える (上書き)。
 - `--write-token PATH` は起動時生成トークンの書き出し先を上書きする
   (`control.token_file` の override、[`control-plane.md`](control-plane.md) §2)。
 - `telemetry.db_path` を設定しない限り SQLite ファイルは作られない

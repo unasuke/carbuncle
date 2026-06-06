@@ -20,7 +20,8 @@ cache:
 policy:
   block_mode: nxdomain
   refresh_interval: 86400
-  # blocklists: []   # uncomment with {type: plain, path: ...} entries to test blocking
+  # blocklists:                                          # uncomment to test blocking
+  #   - {type: plain, path: /etc/carbuncle/blocklist.txt}
   # allowlist_file: /etc/carbuncle/allowlist.txt
 
 logging:

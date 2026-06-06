@@ -4,19 +4,14 @@
 # install under systemd (see docs/operations.md §3 / §9), NOT the Docker dev
 # config (that one lives at compose/resolver-config.yaml and listens on 5353).
 #
-# IMPORTANT — two settings are NOT read from this file in the current build and
-# must be passed as CLI flags on the systemd ExecStart line:
+# IMPORTANT — root hints are NOT read from this file in the current build and
+# must be passed as a CLI flag on the systemd ExecStart line:
 #
 #   * root hints  -> --root-hints /etc/carbuncle/named.root
 #       Required for iterative resolution; without it every query returns
 #       SERVFAIL. The YAML `upstream` block is ignored by Config today.
 #       Fetch the file: curl -fsSL https://www.internic.net/domain/named.root \
 #         -o /etc/carbuncle/named.root
-#
-#   * blocklists  -> --blocklist TYPE:PATH   (TYPE = hosts | adblock | plain)
-#       A `policy.blocklists` key here is currently NOT loaded (Config keeps the
-#       YAML `type` as a string while Policy.load matches the :hosts/:adblock/
-#       :plain symbols). Pass each blocklist as a --blocklist flag instead.
 #
 # Example ExecStart drop-in
 # (/etc/systemd/system/carbuncle-resolver.service.d/override.conf):
@@ -25,9 +20,7 @@
 #   ExecStart=
 #   ExecStart=/usr/local/bin/carbuncle-resolver \
 #     --config /etc/carbuncle/resolver.yaml \
-#     --root-hints /etc/carbuncle/named.root \
-#     --blocklist hosts:/etc/carbuncle/blocklist-hosts.txt \
-#     --blocklist adblock:/etc/carbuncle/blocklist-adblock.txt
+#     --root-hints /etc/carbuncle/named.root
 
 engine: ractor
 
@@ -44,8 +37,13 @@ cache:
 policy:
   block_mode: nxdomain     # nxdomain | null | refused
   refresh_interval: 86400  # blocklist/allowlist reload interval, seconds
-  allowlist_file: /etc/carbuncle/allowlist.txt   # allowlist IS read from YAML
-  # blocklists: NOT read from YAML today — use --blocklist on ExecStart (see top).
+  allowlist_file: /etc/carbuncle/allowlist.txt
+  blocklists:
+    # Each entry is {type: hosts|adblock|plain, path: ...}; a bare string is
+    # shorthand for a plain list. Missing files or unknown types fail startup.
+    - {type: hosts,   path: /etc/carbuncle/blocklist-hosts.txt}
+    - {type: adblock, path: /etc/carbuncle/blocklist-adblock.txt}
+    - /etc/carbuncle/blocklist-plain.txt
 
 logging:
   level: info              # debug | info | warn | error

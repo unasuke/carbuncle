@@ -6,6 +6,7 @@ module Carbuncle
         DEFAULT_CONTROL_TOKEN_FILE: String
         DEFAULT_CACHE_DIR: String
         SCHEMA: Hash[Symbol, Hash[Symbol, untyped]]
+        BLOCKLIST_TYPES: Array[Symbol]
 
         attr_reader raw: Hash[Symbol, untyped]
         attr_reader listen_specs: Array[Hash[Symbol, untyped]]
@@ -57,6 +58,7 @@ module Carbuncle
         def self.parse_listen_entry: (Symbol, String) -> Array[Hash[Symbol, untyped]]
         def self.build_limits: (Hash[Symbol, untyped], Hash[Symbol, untyped]) -> Carbuncle::Resolver::Shared::Limits
         def self.build_initial_snapshot: (Hash[Symbol, untyped], Hash[Symbol, untyped]) -> Carbuncle::Resolver::Pure::Policy::Snapshot
+        def self.normalize_blocklist_sources: (untyped entries) -> Array[Hash[Symbol, untyped]]
         def self.build_root_hints: (Hash[Symbol, untyped], Hash[Symbol, untyped]) -> Array[Carbuncle::Resolver::Pure::Iterative::NSCandidate]
         def self.stringify_keys: (untyped) -> untyped
         def self.symbolize_top: (untyped) -> untyped
