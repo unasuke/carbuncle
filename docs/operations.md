@@ -386,6 +386,11 @@ git clone /opt/carbuncle/repo.git /opt/carbuncle/src
 ```sh
 #!/bin/sh
 set -eu
+# A push exports GIT_DIR / GIT_QUARANTINE_PATH / etc. into the hook; they would
+# hijack the git commands run against the work tree below (symptom:
+# "fatal: not a git repository: '.'"). Clear them first.
+unset $(git rev-parse --local-env-vars)
+
 WORK=/opt/carbuncle/src
 export PATH=/opt/rubies/4.0.4/bin:$PATH
 
