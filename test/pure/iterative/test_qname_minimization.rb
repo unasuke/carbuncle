@@ -151,4 +151,38 @@ class TestQnameMinimization < Minitest::Test
     refute_nil cand, "should descend to the child zone's nameserver"
     assert_equal "192.5.6.30", cand.addr.to_s
   end
+
+  def test_qmin_advances_past_empty_non_terminal
+    # An interior label that exists but is not a zone cut answers "X NS" with
+    # NODATA (NOERROR, an SOA, no NS) — e.g. ns.cloudflare.com inside
+    # cloudflare.com, or sub.example.com. The resolver must advance one label and
+    # re-ask the SAME servers, not finalize. (Regression: app.example.com.)
+    state = initial_with_qmin("example.com.") # "com." (intermediate) -> "example.com." (final)
+    state = I.apply_cache_hit(state, nil)
+    state = I.apply_clock(state, 1.0)
+    state = I.apply_random_bytes(state, "\x00".b * 18)
+    before_candidates = state.current_ns_candidates
+
+    nodata = W::Message.new(
+      header: W::Header.new(
+        id: state.last_sent_tx, qr: 1, opcode: 0, aa: 1, tc: 0, rd: 0, ra: 0,
+        z: 0, ad: 0, cd: 0, rcode: 0,
+        qd_count: 1, an_count: 0, ns_count: 1, ar_count: 0
+      ),
+      questions: [W::Question.new(qname: state.expected_case, qtype: W::TYPE[:NS], qclass: W::CLASS_IN)].freeze,
+      answers: [].freeze,
+      authority: [W::RR::SOA.new(name: "com.", ttl: 300, mname: "ns.com.", rname: "admin.com.",
+        serial: 1, refresh: 3600, retry: 600, expire: 1209600, minimum: 300)].freeze,
+      additional: [].freeze, edns: nil
+    )
+    after = I.apply_response(state, W.encode(nodata), state.inflight_addr)
+
+    refute_equal :failed, after.phase, "NODATA at an interior label must not SERVFAIL"
+    refute_equal :done, after.phase, "NODATA at an interior label must not finalize"
+    assert_equal 1, after.minimization_progress
+    assert_equal before_candidates, after.current_ns_candidates, "re-ask the same servers for the longer name"
+    name, type = I.outgoing_question(after)
+    assert_equal "example.com.", name
+    assert_equal W::TYPE[:A], type
+  end
 end

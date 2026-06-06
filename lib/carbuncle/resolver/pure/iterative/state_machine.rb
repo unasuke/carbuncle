@@ -222,6 +222,14 @@ module Carbuncle
               rr.is_a?(Wire::RR::NS) && Delegation.bailiwick?(zone: zone_cut, name: rr.name)
             end
             return descend_referral(state, ns_records, msg.additional) unless ns_records.empty?
+            # No delegation at the minimized name. If the name merely exists with
+            # no NS (NODATA / empty non-terminal, e.g. ns.cloudflare.com inside
+            # cloudflare.com), advance one label and re-ask the same servers
+            # (RFC 9156 §2.3). NXDOMAIN falls through to finalize_nx below (the
+            # minimized name does not exist, so neither does the full name).
+            if msg.header.rcode != Wire::RCODE[:nxdomain]
+              return advance_minimization(state)
+            end
           end
 
           rcode = msg.header.rcode
@@ -547,6 +555,22 @@ module Carbuncle
           )
         end
         private_class_method :descend_referral
+
+        # QNAME-minimization: the minimized name exists but is not a zone cut
+        # (empty non-terminal / NODATA at an interior label). Reveal one more
+        # label and re-ask the SAME current servers; consumes a sidequery step.
+        def self.advance_minimization(state)
+          remaining = state.sidequery_budget - 1
+          return settle(state, :fail, :servfail) if remaining < 0
+          state.with(
+            minimization_progress: state.minimization_progress + 1,
+            sidequery_budget: remaining,
+            tried_ns: [].freeze,
+            expected_case: nil,
+            phase: :need_clock
+          )
+        end
+        private_class_method :advance_minimization
 
         def self.retry_or_fallback(state, reason:)
           remaining = state.sidequery_budget - 1
