@@ -437,7 +437,10 @@ module Carbuncle
           candidates = Delegation.candidates_from_referral(
             zone_cut: new_zone_cut,
             authority_ns: authority_ns,
-            additional: additional
+            additional: additional,
+            # Glue is trusted relative to the zone the responding server is
+            # authoritative for (the parent), not the child being delegated.
+            glue_zone: current_zone_cut(state)
           )
           if candidates.empty?
             return state.with(phase: :failed, final: :servfail)

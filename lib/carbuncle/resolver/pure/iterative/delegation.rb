@@ -24,9 +24,21 @@ module Carbuncle
           end
 
           # Given Authority NS records + Additional glue, build NSCandidate list.
-          # Only glue inside the bailiwick of `zone_cut` is trusted as an addr;
-          # bailiwick-external NS gets addr=nil and must be resolved via sidequery.
-          def candidates_from_referral(zone_cut:, authority_ns:, additional:)
+          #
+          # Glue (Additional A/AAAA) is trusted only if the glue owner name is
+          # in-bailiwick of `glue_zone` — the zone the responding server is
+          # authoritative for (i.e. the PARENT zone the referral came from),
+          # per RFC 8499's "in-bailiwick" definition. This is what lets the root
+          # referral's `*.gtld-servers.net` glue (in-bailiwick of `.`) be used to
+          # reach `com.`'s servers. `glue_zone` defaults to `zone_cut` for
+          # callers that don't distinguish parent/child.
+          #
+          # NS whose glue is absent or out-of-bailiwick gets addr=nil and must be
+          # resolved via sidequery (see state machine).
+          #
+          # `zone_cut` is the delegated CHILD zone, stored on each candidate.
+          def candidates_from_referral(zone_cut:, authority_ns:, additional:, glue_zone: nil)
+            glue_zone ||= zone_cut
             ns_names = authority_ns.map { |rr| rr.nsdname.downcase }.uniq
             glue = {}
             additional.each do |rr|
@@ -34,7 +46,7 @@ module Carbuncle
               when Wire::RR::A, Wire::RR::AAAA
                 key = rr.name.downcase
                 next unless ns_names.include?(key)
-                next unless bailiwick?(zone: zone_cut, name: key)
+                next unless bailiwick?(zone: glue_zone, name: key)
                 (glue[key] ||= []) << rr.addr
               end
             end

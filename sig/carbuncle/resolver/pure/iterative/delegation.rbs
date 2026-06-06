@@ -12,7 +12,7 @@ module Carbuncle
 
         module Delegation
           def self?.bailiwick?: (zone: String, name: String) -> bool
-          def self?.candidates_from_referral: (zone_cut: String, authority_ns: Array[untyped], additional: Array[untyped]) -> Array[NSCandidate]
+          def self?.candidates_from_referral: (zone_cut: String, authority_ns: Array[untyped], additional: Array[untyped], ?glue_zone: String?) -> Array[NSCandidate]
         end
       end
     end

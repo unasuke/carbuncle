@@ -48,4 +48,37 @@ class TestIterativeBailiwick < Minitest::Test
     assert_equal 1, candidates.length
     assert_equal "9.9.9.9", candidates.first.addr.to_s
   end
+
+  # Real-world root referral: the root delegates `com.` to `*.gtld-servers.net.`
+  # whose glue is out-of-bailiwick of the CHILD zone (`com.`) but in-bailiwick of
+  # the responding server's zone (the root `.`). With glue_zone set to the parent
+  # the glue must be trusted, otherwise no TLD ever resolves.
+  def test_glue_in_bailiwick_of_parent_zone_accepted
+    ns = W::RR::NS.new(name: "com.", ttl: 172800, nsdname: "l.gtld-servers.net.")
+    glue = W::RR::A.new(name: "l.gtld-servers.net.", ttl: 172800, addr: IPAddr.new("192.41.162.30").freeze)
+    candidates = I::Delegation.candidates_from_referral(
+      zone_cut: "com.",          # delegated child zone (stored on candidate)
+      glue_zone: ".",            # responding server (root) authority zone
+      authority_ns: [ns],
+      additional: [glue]
+    )
+    assert_equal 1, candidates.length
+    assert_equal "192.41.162.30", candidates.first.addr.to_s
+    assert_equal "com.", candidates.first.zone_cut
+  end
+
+  # Same referral WITHOUT glue_zone (defaults to zone_cut="com.") reproduces the
+  # old too-strict behavior: gtld-servers.net glue is dropped. This is the bug
+  # that made every real query SERVFAIL; the state machine now passes glue_zone.
+  def test_glue_zone_defaults_to_child_and_drops_parent_glue
+    ns = W::RR::NS.new(name: "com.", ttl: 172800, nsdname: "l.gtld-servers.net.")
+    glue = W::RR::A.new(name: "l.gtld-servers.net.", ttl: 172800, addr: IPAddr.new("192.41.162.30").freeze)
+    candidates = I::Delegation.candidates_from_referral(
+      zone_cut: "com.",
+      authority_ns: [ns],
+      additional: [glue]
+    )
+    assert_equal 1, candidates.length
+    assert_nil candidates.first.addr
+  end
 end
