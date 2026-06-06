@@ -1685,6 +1685,24 @@ token 自体は `SecureRandom.hex(32)` (32 byte hex = 64 char) で Engine 起動
 
 **根拠**: HTTP-style ヘッダーは見慣れた表現で運用者が `socat - UNIX-CONNECT:...` で手動デバッグするとき書きやすい (`printf 'auth: Bearer X\n{"jsonrpc":...}\n'`)。JSON-RPC 2.0 仕様には認証フィールドがないので、メソッド呼び出しの前に out-of-band 1 行を置く方式が無難。HTTP fully 互換にしない (`Content-Length` 等は持たない) ので「JSON-RPC over UDS + auth プリアンブル」という独自仕様だが、用途が IPC ローカルに限定されているので問題なし。
 
+### ADR-027: sidequery (glueless / out-of-bailiwick NS 解決) = 純粋層のサブ解決スタック
+
+**背景**: Phase 0 spec §329 / §385 は「glue の無い (または bailiwick 外で破棄した) NS は `addr=nil` の候補として積み、`next_action` がその NS 名の解決を sidequery として要求する」と規定していたが、実装は `# Phase 0 simplification: skip such candidate` で addr=nil 候補を全スキップしており未実装だった。実 DNS では TLD のネームサーバ (例 `example.com` → `ns.cloudflare.com`、`.dev` は glue を返せない) が glueless out-of-bailiwick なケースが多く、家庭内 dogfooding で `app.example.com` 等が SERVFAIL することで発覚 (2026-06-06)。
+
+**決定**: sidequery を **純粋層 (`Pure::Iterative`) のみ**で実装し、エンジン (`RactorEngine` の Iterator / `SyncDriver`) は無改変とする。両エンジンは `next_action` / `apply_*` を回す純粋 effect 解釈器なので、sidequery は「`State` に中断中の親をリンクしたサブ解決を積み、追加の `[:query_ns]` を出す」形で表現できる。
+
+- `State` に `parent` (中断中の親、nil=トップレベル) / `root_hints` (サブを root から起動) / `oob_targets_used` / `sidequery {ns_name:, family:}` を追加。
+- addr=nil 候補を選んだら `start_sidequery`: NS 名の A を root から解決するサブ State を返す (親は `parent` に退避)。
+- 終端遷移を単一ヘルパ `settle(state, kind, payload)` に集約。トップレベルはクライアント応答 (`:done`/`:failed`) を生成、サブは `resume_parent` で親へ積み戻す。
+- **A 先・AAAA フォールバック**: NS 名はまず A を解決し、空なら AAAA を試す (NS 到達には 1 アドレスで足り、budget 半減・v4-only でも安全)。
+- **DoS 上限**: `sidequery_budget` (32) と `max_out_of_bailiwick_target` (12) を**解決全体で共有**し親子で thread。
+- **循環検出**: in-domain glueless (lame) NS と、parent チェーンに同名が既出のケースを skip。
+- QNAME minimization は親の方針 (`qname_minimization`) をサブが継承。
+
+**根拠**: spec が想定した「`[:query_ns]` を出す」モデルに合致し、エンジン 2 実装を触らず純粋層のテストで完結できる。中間 NS アドレスのキャッシュ・空非終端 (ENT) の minimization advance・per-depth の `target_fetch_policy` は v1 では見送り (follow-up)。
+
+**関連**: Phase 0 spec §329 / §385、`test/pure/iterative/test_sidequery.rb`、`docs/phase2-dogfood.md` incident。同時期に CNAME クロスゾーン解決 (`follow_cname` を root 再解決 + CNAME 鎖累積) と QMIN の NS-in-answer descend も修正。
+
 **トレードオフ**: token をメモリ + 平文ファイルで持つので、ホストのファイルシステム読み取り権限を持つ攻撃者は token を取れる (root / carbuncle-web group メンバー)。systemd `RuntimeDirectory=carbuncle` + mode 0750 + `RuntimeDirectoryMode=0750` でこれを抑える (§9.4.2)。token rotation は resolver 再起動でのみ — Phase 5 で rotation API を検討する余地あり。
 
 **関連**: ADR-010 (Control Plane token + socket permission、上位方針)、Phase 2 spec §6.3 / Q4、`lib/carbuncle/resolver/engines/ractor/control_plane_ractor.rb` の `token_ok?`
