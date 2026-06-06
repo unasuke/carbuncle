@@ -1,0 +1,352 @@
+# frozen_string_literal: true
+
+require "sqlite3"
+require "json"
+require "time"
+require "optparse"
+require_relative "contract"
+require_relative "telemetry_db"
+
+module Carbuncle
+  module Resolver
+    module Shared
+      # Read-only telemetry summariser backing `carbuncle-telemetry`.
+      #
+      # Unlike `TelemetryDB` (which opens RW and creates tables as a side effect),
+      # this opens the SQLite file with `mode=ro` so it never disturbs a running
+      # resolver. Missing tables/partitions are tolerated: an empty DB yields a
+      # zero summary rather than crashing.
+      #
+      # All aggregation is over UTC hour buckets; the CLI converts hour timestamps
+      # to local time for display. The window covered by `#summary` is the `hours`
+      # most recent buckets up to and including the current (provisional) hour.
+      class TelemetrySummary
+        HOUR_MS = 3_600_000
+
+        attr_reader :path
+
+        def initialize(path:)
+          @path = path
+          @db = SQLite3::Database.new(
+            "file:#{path}?mode=ro",
+            flags: SQLite3::Constants::Open::READONLY | SQLite3::Constants::Open::URI
+          )
+        end
+
+        def close
+          @db&.close
+          @db = nil
+        end
+
+        # @param hours [Integer] number of trailing hour buckets to cover (>= 1)
+        # @param top [Integer] number of top blocked qnames to return (>= 1)
+        # @return [Hash] summary structure consumed by the formatters
+        def summary(hours:, top:)
+          now_s = Time.now.utc.to_i
+          h_ms = (now_s - (now_s % 3600)) * 1000
+          from_ms = h_ms - ((hours - 1) * HOUR_MS)
+          to_ms = h_ms + HOUR_MS
+
+          rows = stats_hourly_rows(from_ms, to_ms)
+          by_hour = rows.to_h { |r| [r[:hour_ms], r] }
+
+          {
+            meta: {
+              contract_version: contract_version,
+              db: @path,
+              hours: hours,
+              top: top,
+              generated_at: Time.now.utc.iso8601
+            },
+            period: period_stats(rows, from_ms, to_ms),
+            hourly: hourly_rows(by_hour, from_ms, to_ms),
+            top_blocked: top_blocked(from_ms, to_ms, top),
+            db_size: db_size
+          }
+        end
+
+        private
+
+        # ---------- stats_hourly (period + per-hour) ----------
+
+        def stats_hourly_rows(from_ms, to_ms)
+          return [] unless table_exists?("stats_hourly")
+          @db.execute(<<~SQL, [from_ms, to_ms]).map do |hour, total, blocked, cached, avg, provisional|
+            SELECT hour, total, blocked, cached, avg_latency_ms, provisional
+            FROM stats_hourly
+            WHERE hour >= ? AND hour < ?
+            ORDER BY hour ASC
+          SQL
+            {
+              hour_ms: hour,
+              total: total || 0,
+              blocked: blocked || 0,
+              cached: cached || 0,
+              avg_latency_ms: avg,
+              provisional: provisional == 1
+            }
+          end
+        end
+
+        def period_stats(rows, from_ms, to_ms)
+          total = rows.sum { |r| r[:total] }
+          blocked = rows.sum { |r| r[:blocked] }
+          cached = rows.sum { |r| r[:cached] }
+
+          weighted_num = 0.0
+          weighted_den = 0
+          rows.each do |r|
+            next if r[:avg_latency_ms].nil?
+            weighted_num += r[:avg_latency_ms] * r[:total]
+            weighted_den += r[:total]
+          end
+          avg_latency = weighted_den.zero? ? nil : weighted_num / weighted_den
+
+          {
+            from_ms: from_ms,
+            to_ms: to_ms,
+            total: total,
+            blocked: blocked,
+            cached: cached,
+            block_pct: total.zero? ? nil : blocked * 100.0 / total,
+            cache_pct: total.zero? ? nil : cached * 100.0 / total,
+            avg_latency_ms: total.zero? ? nil : avg_latency
+          }
+        end
+
+        # Emit every bucket in the window, zero-filling hours with no stats row.
+        def hourly_rows(by_hour, from_ms, to_ms)
+          buckets = []
+          hour = from_ms
+          while hour < to_ms
+            buckets << (by_hour[hour] || {
+              hour_ms: hour, total: 0, blocked: 0, cached: 0,
+              avg_latency_ms: nil, provisional: false
+            })
+            hour += HOUR_MS
+          end
+          buckets
+        end
+
+        # ---------- top blocked (queries_* partitions) ----------
+
+        def top_blocked(from_ms, to_ms, top)
+          parts = partition_tables_in_range(from_ms, to_ms)
+          return [] if parts.empty?
+
+          decisions_ph = TelemetryDB::BLOCKED_DECISIONS.map { "?" }.join(",")
+          subqueries = parts.map do |t|
+            "SELECT qname FROM #{t} WHERE ts >= ? AND ts < ? AND decision IN (#{decisions_ph})"
+          end
+          sql = "SELECT qname, COUNT(*) AS c FROM (#{subqueries.join(" UNION ALL ")}) " \
+            "GROUP BY qname ORDER BY c DESC, qname ASC LIMIT ?"
+
+          binds = []
+          parts.each { binds.concat([from_ms, to_ms, *TelemetryDB::BLOCKED_DECISIONS]) }
+          binds << top
+
+          @db.execute(sql, binds).map { |qname, count| {qname: qname, count: count} }
+        end
+
+        # queries_YYYYMMDD partitions whose UTC date falls within the window.
+        def partition_tables_in_range(from_ms, to_ms)
+          from_date = Time.at(from_ms / 1000.0).utc.strftime("%Y%m%d")
+          to_date = Time.at((to_ms - 1) / 1000.0).utc.strftime("%Y%m%d")
+          @db.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'queries_%'")
+            .map { |r| r[0] }
+            .select do |name|
+              m = name.match(/\Aqueries_(\d{8})\z/)
+              m && m[1] >= from_date && m[1] <= to_date
+            end
+        end
+
+        # ---------- meta / db size ----------
+
+        def contract_version
+          return nil unless table_exists?("meta")
+          row = @db.execute("SELECT value FROM meta WHERE key = ?", ["contract_version"]).first
+          return nil unless row && row[0]
+          Integer(row[0], exception: false) || row[0]
+        end
+
+        def db_size
+          db_bytes = File.size?(@path) || 0
+          wal_path = "#{@path}-wal"
+          wal_bytes = File.size?(wal_path) || 0
+          {db_bytes: db_bytes, wal_bytes: wal_bytes, total_bytes: db_bytes + wal_bytes}
+        end
+
+        def table_exists?(name)
+          !@db.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", [name]).empty?
+        end
+
+        # ================= CLI =================
+
+        class << self
+          # @return [Integer] exit status
+          def run(argv, out: $stdout, err: $stderr)
+            options = parse(argv, err: err)
+            return 0 if options.nil?
+
+            unless File.exist?(options.db)
+              err.puts "carbuncle-telemetry: telemetry DB not found: #{options.db} " \
+                "(--db で指定 / mode=ro 権限を確認)"
+              return 2
+            end
+
+            summary = new(path: options.db)
+            begin
+              data = summary.summary(hours: options.hours, top: options.top)
+            ensure
+              summary.close
+            end
+
+            cv = data[:meta][:contract_version]
+            if cv && cv != Contract::VERSION
+              err.puts "carbuncle-telemetry: warning: contract_version #{cv} != " \
+                "expected #{Contract::VERSION}; schema may be incompatible"
+            end
+
+            out.puts(options.json ? format_json(data) : format_text(data))
+            0
+          rescue SQLite3::Exception => e
+            err.puts "carbuncle-telemetry: SQLite error: #{e.message} " \
+              "(mode=ro / -shm の権限を確認)"
+            2
+          rescue OptionParser::ParseError
+            2
+          rescue => e
+            err.puts "carbuncle-telemetry: #{e.class}: #{e.message}"
+            2
+          end
+
+          Options = Struct.new(:db, :hours, :top, :json, keyword_init: true)
+
+          DEFAULT_DB = "/var/lib/carbuncle/stats.db"
+
+          def parse(argv, err: $stderr)
+            options = Options.new(db: DEFAULT_DB, hours: 24, top: 10, json: false)
+
+            parser = OptionParser.new do |o|
+              o.banner = "usage: carbuncle-telemetry [options]"
+              o.on("--db PATH", "telemetry SQLite path (default #{DEFAULT_DB})") { |v| options.db = v }
+              o.on("--hours N", Integer, "trailing hours to summarise (default 24)") { |v| options.hours = v }
+              o.on("--top N", Integer, "top blocked qnames to list (default 10)") { |v| options.top = v }
+              o.on("--json", "emit JSON instead of a text table") { options.json = true }
+              o.on("--version") do
+                puts Carbuncle::VERSION
+                return nil
+              end
+              o.on("--help") do
+                puts o
+                return nil
+              end
+            end
+
+            parser.parse!(argv)
+            if options.hours < 1
+              raise OptionParser::InvalidArgument, "--hours must be >= 1"
+            end
+            if options.top < 1
+              raise OptionParser::InvalidArgument, "--top must be >= 1"
+            end
+            options
+          rescue OptionParser::ParseError => e
+            err.puts "carbuncle-telemetry: #{e.message}"
+            err.puts parser if defined?(parser)
+            raise
+          end
+
+          # ---------- formatting ----------
+
+          def format_json(data)
+            JSON.pretty_generate({
+              meta: data[:meta],
+              period: {
+                from: iso_local(data[:period][:from_ms]),
+                to: iso_local(data[:period][:to_ms]),
+                total: data[:period][:total],
+                blocked: data[:period][:blocked],
+                cached: data[:period][:cached],
+                block_pct: data[:period][:block_pct],
+                cache_pct: data[:period][:cache_pct],
+                avg_latency_ms: data[:period][:avg_latency_ms]
+              },
+              hourly: data[:hourly].map do |h|
+                {
+                  hour: iso_local(h[:hour_ms]),
+                  total: h[:total],
+                  blocked: h[:blocked],
+                  cached: h[:cached],
+                  avg_latency_ms: h[:avg_latency_ms],
+                  provisional: h[:provisional]
+                }
+              end,
+              top_blocked: data[:top_blocked],
+              db_size: data[:db_size]
+            })
+          end
+
+          def format_text(data)
+            p = data[:period]
+            lines = []
+            lines << "Period: last #{data[:meta][:hours]}h " \
+              "(#{human_local(p[:from_ms])} – #{human_local(p[:to_ms])})"
+            lines << "Total:       #{p[:total]}"
+            lines << "Blocked:     #{p[:blocked]} (#{pct(p[:block_pct])})"
+            lines << "Cached:      #{p[:cached]} (#{pct(p[:cache_pct])})"
+            lines << "Avg latency: #{latency(p[:avg_latency_ms])}"
+            lines << ""
+            lines << "Hourly:"
+            lines << "  hour                 total  blocked  cached  avg_latency"
+            data[:hourly].each do |h|
+              flag = h[:provisional] ? " *" : ""
+              lines << format(
+                "  %-19s  %5d  %7d  %6d  %11s%s",
+                human_local(h[:hour_ms]), h[:total], h[:blocked], h[:cached],
+                latency(h[:avg_latency_ms]), flag
+              )
+            end
+            lines << ""
+            lines << "Top blocked:"
+            if data[:top_blocked].empty?
+              lines << "  (none)"
+            else
+              data[:top_blocked].each do |row|
+                lines << format("  %6d  %s", row[:count], row[:qname])
+              end
+            end
+            lines << ""
+            lines << "DB size: #{human_size(data[:db_size])}"
+            lines.join("\n")
+          end
+
+          def pct(value)
+            value.nil? ? "n/a" : format("%.1f%%", value)
+          end
+
+          def latency(value)
+            value.nil? ? "—" : format("%.1f ms", value)
+          end
+
+          def iso_local(epoch_ms)
+            Time.at(epoch_ms / 1000.0).iso8601
+          end
+
+          def human_local(epoch_ms)
+            Time.at(epoch_ms / 1000.0).strftime("%Y-%m-%d %H:%M")
+          end
+
+          def human_size(db_size)
+            "#{mib(db_size[:total_bytes])} " \
+              "(db #{mib(db_size[:db_bytes])} + wal #{mib(db_size[:wal_bytes])})"
+          end
+
+          def mib(bytes)
+            format("%.1f MiB", bytes / (1024.0 * 1024.0))
+          end
+        end
+      end
+    end
+  end
+end

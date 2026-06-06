@@ -64,6 +64,22 @@ module Carbuncle
           @stop = true
         end
 
+        # Resolve a client query end-to-end (iterative) and return the response
+        # Message, without binding any socket. Public so one-shot callers such as
+        # carbuncle-resolve can reuse the resolution loop. `handle` calls this with
+        # the default (qname_minimization off) to preserve historical behaviour;
+        # the one-shot CLI passes the daemon-matching default (on).
+        # @param query [Pure::Wire::Message]
+        # @param qname_minimization [Boolean]
+        # @return [Pure::Wire::Message]
+        def resolve(query, qname_minimization: false)
+          state = Pure::Iterative.initial(
+            query: query, limits: @limits, root_hints: @root_hints,
+            qname_minimization: qname_minimization
+          )
+          run_state_machine(state)
+        end
+
         private
 
         def install_signal_handlers
@@ -139,9 +155,7 @@ module Carbuncle
             return Pure::Wire.encode(blocked)
           end
 
-          state = Pure::Iterative.initial(query: query, limits: @limits, root_hints: @root_hints)
-          response = run_state_machine(state)
-          Pure::Wire.encode(response)
+          Pure::Wire.encode(resolve(query))
         rescue Pure::Wire::DecodeError => e
           @logger.warn("query.decode_error", error: e.message)
           nil

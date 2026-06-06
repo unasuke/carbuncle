@@ -30,6 +30,7 @@ module Carbuncle
 
         def start: () -> void
         def stop: () -> void
+        def resolve: (Pure::Wire::Message, ?qname_minimization: bool) -> Pure::Wire::Message
 
         private
         def install_signal_handlers: () -> void

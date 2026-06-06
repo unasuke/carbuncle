@@ -1,0 +1,6 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require "carbuncle"
+
+exit Carbuncle::Resolver::Shared::TelemetrySummary.run(ARGV)

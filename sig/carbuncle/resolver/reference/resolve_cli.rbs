@@ -1,0 +1,36 @@
+module Carbuncle
+  module Resolver
+    module Reference
+      module ResolveCLI
+        DEFAULT_TYPE: String
+
+        class Options < Struct[untyped]
+          attr_accessor name: String?
+          attr_accessor type: String
+          attr_accessor root_hints: String?
+          attr_accessor qmin: bool
+          attr_accessor json: bool
+        end
+
+        def self?.run: (Array[String], ?out: IO, ?err: IO) -> Integer
+        def self?.parse: (Array[String], ?err: IO) -> Options?
+        def self?.normalize_name: (String) -> String
+        def self?.parse_type: (String) -> Integer
+        def self?.build_query: (String, Integer) -> Pure::Wire::Message
+        def self?.build_driver: (Options) -> SyncDriver
+        def self?.format_text: (Pure::Wire::Message, Pure::Wire::Message) -> String
+        def self?.format_json: (Pure::Wire::Message, Pure::Wire::Message) -> String
+        def self?.rr_line: (untyped) -> String
+        def self?.rr_json: (untyped) -> Hash[Symbol, untyped]
+        def self?.rr_type_sym: (untyped) -> Symbol?
+        def self?.rr_type_label: (untyped) -> String
+        def self?.rr_json_type: (untyped) -> (String | Integer)
+        def self?.type_label: (Integer) -> String
+        def self?.json_type: (Integer) -> (String | Integer)
+        def self?.rcode_name: (Integer) -> String
+        def self?.rdata_text: (untyped) -> String
+        def self?.rdata_json: (untyped) -> untyped
+      end
+    end
+  end
+end

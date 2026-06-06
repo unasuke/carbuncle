@@ -270,11 +270,72 @@ printf 'auth: Bearer %s\n{"jsonrpc":"2.0","method":"engine_info","id":1}\n' "$TO
 | SQLite が書けない | `telemetry.db_path` のディレクトリが `ReadWritePaths` に入っているか。`/var/lib/carbuncle` が `carbuncle` 所有か |
 | control socket が無い / 繋がらない | [`control-plane.md`](control-plane.md) §7。`/run/carbuncle` の権限と group |
 | SERVFAIL が多い | telemetry SQLite で `rcode = 2` を集計 ([`telemetry-schema.md`](telemetry-schema.md) §4)。上流 / root hints / ネットワークを疑う |
+| 特定の名前だけ引けない | `carbuncle-resolve <name> --root-hints ...` で root から単発解決して切り分け。`--no-qmin` と比較して QMIN 起因かを確認 (§8.1) |
 | メモリ / CPU の sizing | [`ractor-engine.md`](ractor-engine.md) §2 の推奨値 (`iterators` / `workers` / `cache.max_entries`) |
 
 ---
 
-## 8. 家庭内 dogfooding
+## 8. 手元ツール (resolve / telemetry CLI)
+
+デーモンとは独立に動く 2 つのスタンドアロン CLI。どちらも稼働中の resolver を妨げない
+(`carbuncle-resolve` は別プロセスで bind せず解決、`carbuncle-telemetry` は SQLite を
+read-only で開く)。
+
+### 8.1 `carbuncle-resolve` — 単発 iterative 解決
+
+root hints から 1 つの名前を iterative 解決して結果を表示する。policy / blocklist を
+適用しない**純粋な名前解決**なので、「上流が怪しい」「QMIN で特定ゾーンが引けない」と
+いった解決バグの切り分けに使う。QNAME minimization は既定 on (デーモンと同じ挙動)。
+
+```sh
+# dig 風テキスト (;; status / ;; QUESTION / ;; ANSWER / ;; AUTHORITY)
+bundle exec exe/carbuncle-resolve www.youtube.com --type A \
+  --root-hints /etc/carbuncle/named.root
+
+# JSON
+bundle exec exe/carbuncle-resolve example.com --type A --json \
+  --root-hints /etc/carbuncle/named.root
+
+# QMIN を切って full-qname 解決と比較 (QMIN 起因かの切り分け)
+bundle exec exe/carbuncle-resolve sub.example.com --no-qmin \
+  --root-hints /etc/carbuncle/named.root
+```
+
+- 主要オプション: `--type`(`A` 既定 / `AAAA` `NS` `CNAME` `MX` `TXT` `SOA` `PTR`
+  `SRV`、数値 `65` や `TYPE65` も可)、`--root-hints PATH`(**必須**)、
+  `--qmin` / `--no-qmin`(既定 on)、`--json`、`--help`、`--version`。
+- exit code: 応答が得られれば 0(RCODE は出力に載る)、引数エラー / 内部例外で 2。
+
+### 8.2 `carbuncle-telemetry` — telemetry サマリ
+
+稼働中 resolver の telemetry SQLite を read-only で開き、総計 / 直近時間別 /
+top blocked / DB サイズのサマリを出す。
+
+```sh
+# テキストのサマリ表 (直近 24h)
+bundle exec exe/carbuncle-telemetry --db /var/lib/carbuncle/stats.db --hours 24
+
+# JSON (直近 6h、top 20)
+bundle exec exe/carbuncle-telemetry --db /var/lib/carbuncle/stats.db \
+  --hours 6 --top 20 --json
+```
+
+- 主要オプション: `--db PATH`(既定 `/var/lib/carbuncle/stats.db`)、`--hours N`
+  (既定 24、1 以上)、`--top N`(既定 10、1 以上)、`--json`、`--help`、`--version`。
+- 集計は UTC 時バケット単位、per-hour の時刻表示はローカル TZ。トラフィックの無い時間は
+  ゼロ行で補完される。`--json` の詳細スキーマは
+  `lib/carbuncle/resolver/shared/telemetry_summary.rb` を参照。
+- exit code: 成功 0、DB 不在 / SQLite エラー / 引数エラーで 2。`contract_version` が
+  期待値と違う場合は警告を出して続行する。
+
+> **WAL 注意**: `mode=ro` で稼働中の WAL DB を読むと未チェックポイント分が見えず僅かに
+> 古い場合がある(サマリ用途では許容)。`-shm` が読めない環境では権限エラーになりうる。
+
+生スキーマや SQL を直接叩く方法は [`telemetry-schema.md`](telemetry-schema.md) を参照。
+
+---
+
+## 9. 家庭内 dogfooding
 
 Phase 2 の完了基準には「家庭内 LAN で secondary DNS として 7 日連続稼働、再起動 0、
 SERVFAIL < 0.1%、SQLite < 1 GB」が含まれる (spec §2.5)。観測ログ・incident・最終
@@ -282,7 +343,7 @@ SQLite サイズ実測は `docs/phase2-dogfood.md` に記録する (運用後に
 
 ---
 
-## 9. Raspberry Pi (aarch64) ネイティブ deploy
+## 10. Raspberry Pi (aarch64) ネイティブ deploy
 
 家庭内 Pi (Pi 4/5 + 64bit OS) で secondary DNS として動かすための具体手順。
 **Pi 上でビルドする**前提 (ARM の C 拡張をクロスビルドするより素直)。§1〜§7 の
