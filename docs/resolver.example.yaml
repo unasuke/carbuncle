@@ -1,0 +1,60 @@
+# Carbuncle DNS resolver — example production config (native / systemd, non-Docker).
+#
+# Copy to /etc/carbuncle/resolver.yaml and adjust. This targets a native
+# install under systemd (see docs/operations.md §3 / §9), NOT the Docker dev
+# config (that one lives at compose/resolver-config.yaml and listens on 5353).
+#
+# IMPORTANT — two settings are NOT read from this file in the current build and
+# must be passed as CLI flags on the systemd ExecStart line:
+#
+#   * root hints  -> --root-hints /etc/carbuncle/named.root
+#       Required for iterative resolution; without it every query returns
+#       SERVFAIL. The YAML `upstream` block is ignored by Config today.
+#       Fetch the file: curl -fsSL https://www.internic.net/domain/named.root \
+#         -o /etc/carbuncle/named.root
+#
+#   * blocklists  -> --blocklist TYPE:PATH   (TYPE = hosts | adblock | plain)
+#       A `policy.blocklists` key here is currently NOT loaded (Config keeps the
+#       YAML `type` as a string while Policy.load matches the :hosts/:adblock/
+#       :plain symbols). Pass each blocklist as a --blocklist flag instead.
+#
+# Example ExecStart drop-in
+# (/etc/systemd/system/carbuncle-resolver.service.d/override.conf):
+#
+#   [Service]
+#   ExecStart=
+#   ExecStart=/usr/local/bin/carbuncle-resolver \
+#     --config /etc/carbuncle/resolver.yaml \
+#     --root-hints /etc/carbuncle/named.root \
+#     --blocklist hosts:/etc/carbuncle/blocklist-hosts.txt \
+#     --blocklist adblock:/etc/carbuncle/blocklist-adblock.txt
+
+engine: ractor
+
+listen:
+  # Bind on all interfaces for LAN clients. Restrict to a single address with
+  # e.g. "192.168.1.2:53" if you do not want to listen on every interface.
+  udp: ["0.0.0.0:53"]
+  tcp: ["0.0.0.0:53"]
+
+cache:
+  max_entries: 100000      # central LRU size; drop to ~50000 on a 2 GB Pi
+  worker_local_size: 1000  # per-worker local cache
+
+policy:
+  block_mode: nxdomain     # nxdomain | null | refused
+  refresh_interval: 86400  # blocklist/allowlist reload interval, seconds
+  allowlist_file: /etc/carbuncle/allowlist.txt   # allowlist IS read from YAML
+  # blocklists: NOT read from YAML today — use --blocklist on ExecStart (see top).
+
+logging:
+  level: info              # debug | info | warn | error
+  query_log: blocked_only  # blocked_only (privacy default) | full
+
+telemetry:
+  db_path: /var/lib/carbuncle/stats.db   # omit to disable SQLite (in-memory only)
+  retention_days: 30                      # query partitions older than this are dropped
+
+control:
+  ipc_socket: /run/carbuncle/control.sock
+  token_file: /run/carbuncle/control.token   # 64-char hex token written here at startup
