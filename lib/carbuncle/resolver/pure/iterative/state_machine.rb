@@ -222,14 +222,19 @@ module Carbuncle
               rr.is_a?(Wire::RR::NS) && Delegation.bailiwick?(zone: zone_cut, name: rr.name)
             end
             return descend_referral(state, ns_records, msg.additional) unless ns_records.empty?
-            # No delegation at the minimized name. If the name merely exists with
-            # no NS (NODATA / empty non-terminal, e.g. ns.cloudflare.com inside
-            # cloudflare.com), advance one label and re-ask the same servers
-            # (RFC 9156 §2.3). NXDOMAIN falls through to finalize_nx below (the
-            # minimized name does not exist, so neither does the full name).
-            if msg.header.rcode != Wire::RCODE[:nxdomain]
-              return advance_minimization(state)
-            end
+            # No delegation at the minimized name. If it merely exists with no NS
+            # (NODATA / empty non-terminal, e.g. ns.cloudflare.com inside
+            # cloudflare.com), reveal one more label and re-ask the same servers
+            # (RFC 9156 §2.3).
+            return advance_minimization(state) if msg.header.rcode != Wire::RCODE[:nxdomain]
+            # NXDOMAIN at an interior minimized label is NOT proof the full name is
+            # absent: awsdns/Route53 answer NXDOMAIN for an empty non-terminal
+            # instead of NODATA (RFC 8020 violation). Disable minimization for the
+            # rest of this resolution and re-ask the same servers with the full
+            # qname; a genuine NXDOMAIN resurfaces there authoritatively
+            # (RFC 9156 §2.4.1). Regression: x.com via {a..d}.{r10,u10}.twtrdns.net,
+            # whose interior u10/r10 ENTs return NXDOMAIN from awsdns.
+            return fallback_to_full_qname(state)
           end
 
           rcode = msg.header.rcode
@@ -571,6 +576,26 @@ module Carbuncle
           )
         end
         private_class_method :advance_minimization
+
+        # QNAME-minimization: an intermediate minimized (NS-type) query returned
+        # NXDOMAIN. Because awsdns/Route53 answer NXDOMAIN for empty non-terminals
+        # instead of NODATA, this is not proof the full name is absent. Jump
+        # straight to the final stage (full qname + client qtype) and re-ask the
+        # SAME servers; a genuine NXDOMAIN resurfaces there authoritatively
+        # (RFC 9156 §2.4.1). Consumes a sidequery step to bound the work.
+        def self.fallback_to_full_qname(state)
+          remaining = state.sidequery_budget - 1
+          return settle(state, :fail, :servfail) if remaining < 0
+          full_labels = state.qname.chomp(".").split(".")
+          state.with(
+            minimization_progress: full_labels.length - 1,
+            sidequery_budget: remaining,
+            tried_ns: [].freeze,
+            expected_case: nil,
+            phase: :need_clock
+          )
+        end
+        private_class_method :fallback_to_full_qname
 
         def self.retry_or_fallback(state, reason:)
           remaining = state.sidequery_budget - 1

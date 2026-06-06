@@ -185,4 +185,44 @@ class TestQnameMinimization < Minitest::Test
     assert_equal "example.com.", name
     assert_equal W::TYPE[:A], type
   end
+
+  def test_qmin_falls_back_to_full_qname_on_interior_nxdomain
+    # awsdns/Route53 answer NXDOMAIN (not NODATA) for an empty non-terminal, so
+    # an interior minimized "X NS" query can wrongly return NXDOMAIN even though
+    # the full name exists. The resolver must NOT finalize NXDOMAIN: it disables
+    # minimization and re-asks the SAME servers with the full qname, where a
+    # genuine NXDOMAIN would resurface authoritatively (RFC 9156 §2.4.1).
+    # Regression: x.com via {a..d}.{r10,u10}.twtrdns.net (interior u10/r10 ENTs).
+    state = initial_with_qmin("a.b.example.com.")
+    # Park at an interior label ("example.com." NS) so the fallback's jump to the
+    # final stage (progress 3) is distinguishable from a one-label advance.
+    state = state.with(minimization_progress: 1)
+    state = I.apply_cache_hit(state, nil)
+    state = I.apply_clock(state, 1.0)
+    state = I.apply_random_bytes(state, "\x00".b * 18)
+    before_candidates = state.current_ns_candidates
+
+    nxdomain = W::Message.new(
+      header: W::Header.new(
+        id: state.last_sent_tx, qr: 1, opcode: 0, aa: 1, tc: 0, rd: 0, ra: 0,
+        z: 0, ad: 0, cd: 0, rcode: W::RCODE[:nxdomain],
+        qd_count: 1, an_count: 0, ns_count: 1, ar_count: 0
+      ),
+      questions: [W::Question.new(qname: state.expected_case, qtype: W::TYPE[:NS], qclass: W::CLASS_IN)].freeze,
+      answers: [].freeze,
+      authority: [W::RR::SOA.new(name: "example.com.", ttl: 300, mname: "ns.example.com.", rname: "admin.example.com.",
+        serial: 1, refresh: 3600, retry: 600, expire: 1209600, minimum: 300)].freeze,
+      additional: [].freeze, edns: nil
+    )
+    after = I.apply_response(state, W.encode(nxdomain), state.inflight_addr)
+
+    refute_equal :failed, after.phase, "interior NXDOMAIN (ENT) must not SERVFAIL"
+    refute_equal :done, after.phase, "interior NXDOMAIN (ENT) must not finalize NXDOMAIN"
+    assert_equal 3, after.minimization_progress, "fallback jumps straight to the final (full-qname) stage"
+    refute I.intermediate_stage?(after)
+    assert_equal before_candidates, after.current_ns_candidates, "re-ask the same servers with the full qname"
+    name, type = I.outgoing_question(after)
+    assert_equal "a.b.example.com.", name
+    assert_equal W::TYPE[:A], type
+  end
 end
