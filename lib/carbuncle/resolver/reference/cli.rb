@@ -126,7 +126,13 @@ module Carbuncle
             end
             tokens = stripped.split(/\s+/)
             next if tokens.length < 4
-            name, _ttl, _cls, type, rdata = tokens
+            # Root hints come in two column layouts: "NAME TTL TYPE RDATA" (the
+            # IANA named.root format, which omits the class) and the longer
+            # "NAME TTL CLASS TYPE RDATA". RDATA is always the final token and
+            # TYPE the one before it, so index from the end to accept both.
+            name = tokens[0]
+            type = tokens[-2]
+            rdata = tokens[-1]
             case type.upcase
             when "NS"
               ns_names << rdata.downcase
