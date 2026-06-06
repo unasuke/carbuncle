@@ -19,7 +19,10 @@ module Carbuncle
           attr_reader qclass: Integer
           attr_reader current_ns_candidates: Array[NSCandidate]
           attr_reader tried_ns: Array[NSCandidate]
+          attr_reader root_hints: Array[NSCandidate]
+          attr_reader qname_minimization: bool
           attr_reader cname_chain: Array[String]
+          attr_reader cname_answer_rrs: Array[untyped]
           attr_reader minimization_progress: Integer
           attr_reader pending_validation: untyped
           attr_reader expected_case: String?
@@ -38,7 +41,10 @@ module Carbuncle
             qname: String, qtype: Integer, qclass: Integer,
             current_ns_candidates: Array[NSCandidate],
             tried_ns: Array[NSCandidate],
+            root_hints: Array[NSCandidate],
+            qname_minimization: bool,
             cname_chain: Array[String],
+            cname_answer_rrs: Array[untyped],
             minimization_progress: Integer,
             pending_validation: untyped,
             expected_case: String?,

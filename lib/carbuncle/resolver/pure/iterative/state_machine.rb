@@ -15,7 +15,10 @@ module Carbuncle
           :qclass,
           :current_ns_candidates,
           :tried_ns,
+          :root_hints,
+          :qname_minimization,
           :cname_chain,
+          :cname_answer_rrs,
           :minimization_progress,
           :pending_validation,
           :expected_case,
@@ -46,7 +49,6 @@ module Carbuncle
           q = query.questions.first
           raise ArgumentError, "no question" if q.nil?
           qname_lc = q.qname.downcase
-          initial_progress = qname_minimization ? 0 : (qname_lc.chomp(".").split(".").length - 1)
           State.new(
             client_query: query,
             qname: qname_lc,
@@ -54,8 +56,11 @@ module Carbuncle
             qclass: q.qclass,
             current_ns_candidates: root_hints.dup.freeze,
             tried_ns: [].freeze,
+            root_hints: root_hints.dup.freeze,
+            qname_minimization: qname_minimization,
             cname_chain: [].freeze,
-            minimization_progress: initial_progress,
+            cname_answer_rrs: [].freeze,
+            minimization_progress: initial_minimization_progress(qname_lc, qname_minimization),
             pending_validation: nil,
             expected_case: nil,
             depth: 0,
@@ -69,6 +74,15 @@ module Carbuncle
             inflight_addr: nil
           )
         end
+
+        # Initial QNAME-minimization progress for a (re)started resolution of
+        # `qname`. With minimization on, start at 0 (query the rightmost label
+        # first); with it off, jump straight to the final stage. Shared by
+        # `initial` and `follow_cname` (which restarts the target from root).
+        def self.initial_minimization_progress(qname, qname_minimization)
+          qname_minimization ? 0 : (qname.chomp(".").split(".").length - 1)
+        end
+        private_class_method :initial_minimization_progress
 
         # Derive the (qname, qtype) the resolver should send for the current
         # minimization step. Intermediate stages truncate the qname to the
@@ -394,37 +408,51 @@ module Carbuncle
         private_class_method :rr_type
 
         def self.finalize_answer(state, _msg, answers)
-          response = build_response(state, rcode: Wire::RCODE[:noerror], answers: answers, authority: [], additional: [])
+          # Prepend any CNAME RRs followed to get here so the client sees the
+          # full chain (qname CNAME ... target, target <qtype> ...).
+          full = state.cname_answer_rrs + answers
+          response = build_response(state, rcode: Wire::RCODE[:noerror], answers: full, authority: [], additional: [])
           state.with(phase: :done, final: response)
         end
         private_class_method :finalize_answer
 
         def self.finalize_nx(state, msg, _zone_cut)
           authority = msg.authority.select { |rr| rr.is_a?(Wire::RR::SOA) }
-          response = build_response(state, rcode: Wire::RCODE[:nxdomain], answers: [], authority: authority, additional: [])
+          response = build_response(state, rcode: Wire::RCODE[:nxdomain], answers: state.cname_answer_rrs, authority: authority, additional: [])
           state.with(phase: :done, final: response)
         end
         private_class_method :finalize_nx
 
         def self.finalize_nodata(state, msg, _zone_cut)
           authority = msg.authority.select { |rr| rr.is_a?(Wire::RR::SOA) }
-          response = build_response(state, rcode: Wire::RCODE[:noerror], answers: [], authority: authority, additional: [])
+          response = build_response(state, rcode: Wire::RCODE[:noerror], answers: state.cname_answer_rrs, authority: authority, additional: [])
           state.with(phase: :done, final: response)
         end
         private_class_method :finalize_nodata
 
         def self.follow_cname(state, cname)
           new_chain = state.cname_chain + [state.qname]
-          if new_chain.include?(cname.target.downcase)
+          target = cname.target.downcase
+          if new_chain.include?(target)
             return state.with(phase: :failed, final: :servfail)
           end
           if new_chain.length > state.limits.max_cname_chain
             return state.with(phase: :failed, final: :servfail)
           end
+          # A CNAME target usually lives in a different zone, so the servers that
+          # answered the previous qname have no authority over it. Restart the
+          # target's resolution from the root hints (resetting the per-qname
+          # minimization progress and delegation depth), and accumulate the CNAME
+          # RR so the eventual answer carries the full chain back to the client.
+          # cname_chain (loop guard) and sidequery_budget (shared per-query DoS
+          # budget) are preserved across hops.
           state.with(
-            qname: cname.target.downcase,
+            qname: target,
             cname_chain: new_chain.freeze,
-            current_ns_candidates: state.current_ns_candidates, # restart from root via referral
+            cname_answer_rrs: (state.cname_answer_rrs + [cname]).freeze,
+            current_ns_candidates: state.root_hints.dup.freeze,
+            minimization_progress: initial_minimization_progress(target, state.qname_minimization),
+            depth: 0,
             tried_ns: [].freeze,
             expected_case: nil,
             phase: :need_clock

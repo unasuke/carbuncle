@@ -14,6 +14,7 @@ class TestSyncDriverE2E < Minitest::Test
   EXAMPLE_IP = "192.0.2.10"
   CNAME_TARGET_IP = "192.0.2.20"
   SUB_IP = "192.0.2.30"
+  CROSS_ZONE_IP = "192.0.2.77"
 
   def setup
     @stub = build_stub
@@ -46,6 +47,18 @@ class TestSyncDriverE2E < Minitest::Test
     start_driver
     response = ask("cname.example.com.", W::TYPE[:A], transport: :udp)
     assert_equal W::RCODE[:noerror], response.header.rcode
+  end
+
+  def test_cross_zone_cname_resolves
+    start_driver
+    response = ask("extcname.example.com.", W::TYPE[:A], transport: :udp)
+    assert_equal W::RCODE[:noerror], response.header.rcode
+    # Answer carries the CNAME chain plus the address resolved from the other TLD.
+    assert response.answers.any? { |rr| rr.is_a?(W::RR::CNAME) && rr.target == "target.example.net." },
+      "expected the CNAME RR in the answer"
+    a = response.answers.find { |rr| rr.is_a?(W::RR::A) }
+    refute_nil a, "expected an A record resolved cross-zone"
+    assert_equal CROSS_ZONE_IP, a.addr.to_s
   end
 
   def test_blocked_returns_nxdomain
@@ -95,13 +108,24 @@ class TestSyncDriverE2E < Minitest::Test
       name: "example.com.", ttl: 3600, mname: "ns.example.com.", rname: "admin.example.com.",
       serial: 1, refresh: 3600, retry: 600, expire: 1209600, minimum: 300
     )
+    soa_net = W::RR::SOA.new(
+      name: "net.", ttl: 3600, mname: "ns1.net.", rname: "admin.net.",
+      serial: 1, refresh: 3600, retry: 600, expire: 1209600, minimum: 300
+    )
+    soa_example_net = W::RR::SOA.new(
+      name: "example.net.", ttl: 3600, mname: "ns.example.net.", rname: "admin.example.net.",
+      serial: 1, refresh: 3600, retry: 600, expire: 1209600, minimum: 300
+    )
 
     # NS names are placed inside the zone they delegate to so glue is bailiwick-valid
     # ("a.gtld-servers.test." would be out-of-bailiwick of com. and the resolver would
     # discard the glue per Unbound's harden-glue semantics).
     root = StubAuthoritative::Zone.new(
       name: ".", records: [], soa: soa_root,
-      referrals: {"com." => {ns: ["ns1.com."], glue: [{name: "ns1.com.", addr: "127.0.0.1"}]}}
+      referrals: {
+        "com." => {ns: ["ns1.com."], glue: [{name: "ns1.com.", addr: "127.0.0.1"}]},
+        "net." => {ns: ["ns1.net."], glue: [{name: "ns1.net.", addr: "127.0.0.1"}]}
+      }
     )
     com = StubAuthoritative::Zone.new(
       name: "com.", records: [], soa: soa_com,
@@ -110,6 +134,9 @@ class TestSyncDriverE2E < Minitest::Test
     example_records = [
       W::RR::A.new(name: "example.com.", ttl: 60, addr: IPAddr.new(EXAMPLE_IP).freeze),
       W::RR::CNAME.new(name: "cname.example.com.", ttl: 60, target: "example.com."),
+      # Cross-zone CNAME: target lives in a different TLD (example.net.), so the
+      # resolver must restart from root to resolve it (regression for www.youtube.com).
+      W::RR::CNAME.new(name: "extcname.example.com.", ttl: 60, target: "target.example.net."),
       W::RR::A.new(name: "allow.example.com.", ttl: 60, addr: IPAddr.new("198.51.100.7").freeze),
       W::RR::A.new(name: "blocked.example.com.", ttl: 60, addr: IPAddr.new("198.51.100.8").freeze),
       W::RR::A.new(name: "sub.example.com.", ttl: 60, addr: IPAddr.new(SUB_IP).freeze)
@@ -117,14 +144,25 @@ class TestSyncDriverE2E < Minitest::Test
     example = StubAuthoritative::Zone.new(
       name: "example.com.", records: example_records, soa: soa_example, referrals: {}
     )
+    net = StubAuthoritative::Zone.new(
+      name: "net.", records: [], soa: soa_net,
+      referrals: {"example.net." => {ns: ["ns.example.net."], glue: [{name: "ns.example.net.", addr: "127.0.0.1"}]}}
+    )
+    example_net = StubAuthoritative::Zone.new(
+      name: "example.net.",
+      records: [W::RR::A.new(name: "target.example.net.", ttl: 60, addr: IPAddr.new(CROSS_ZONE_IP).freeze)],
+      soa: soa_example_net, referrals: {}
+    )
 
-    StubAuthoritative.new(zones: [root, com, example])
+    StubAuthoritative.new(zones: [root, com, example, net, example_net])
   end
 
   def start_driver
     root_port = @stub.ports["."][:udp]
     tld_port = @stub.ports["com."][:udp]
     auth_port = @stub.ports["example.com."][:udp]
+    net_port = @stub.ports["net."][:udp]
+    example_net_port = @stub.ports["example.net."][:udp]
 
     root_hints = [
       Carbuncle::Resolver::Pure::Iterative::NSCandidate.new(
@@ -162,7 +200,9 @@ class TestSyncDriverE2E < Minitest::Test
       stub: @stub,
       tld_port: tld_port,
       auth_port: auth_port,
-      root_port: root_port
+      root_port: root_port,
+      net_port: net_port,
+      example_net_port: example_net_port
     )
     @driver_thread = Thread.new { @driver.start }
     100.times do
@@ -177,13 +217,15 @@ class TestSyncDriverE2E < Minitest::Test
   # candidate NS by name to find the right ephemeral port. The Pure
   # Iterative layer carries the NSCandidate name in state — we use that.
   class SmartDriver < R::SyncDriver
-    def initialize(stub:, root_port:, tld_port:, auth_port:, **kwargs)
+    def initialize(stub:, root_port:, tld_port:, auth_port:, net_port:, example_net_port:, **kwargs)
       super(**kwargs)
       @stub = stub
       @port_for_ns = {
         "a.root-servers.test." => root_port,
         "ns1.com." => tld_port,
-        "ns.example.com." => auth_port
+        "ns.example.com." => auth_port,
+        "ns1.net." => net_port,
+        "ns.example.net." => example_net_port
       }
     end
 
