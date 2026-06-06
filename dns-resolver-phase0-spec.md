@@ -328,7 +328,7 @@ NSCandidate = Data.define(
 
 `addr = nil` は「NS 名は分かっているがアドレス未解決」を意味し、`next_action` がその解決のための `[:query_ns, ...]` を sidequery として要求する (`sidequery_budget` を消費)。
 
-> **実装済み (2026-06-06)**: sidequery は純粋層のサブ解決スタックとして実装 (design doc ADR-027)。addr=nil 候補で NS 名の A/AAAA を root から再帰解決し、得たアドレスを親候補に注入して継続する。共有 `sidequery_budget` + `max_out_of_bailiwick_target`、in-domain glueless / parent チェーンの循環検出付き。なお下記「中間 NS が NODATA → minimization を 1 段スキップ」(空非終端処理) は引き続き follow-up。
+> **実装済み (2026-06-06)**: sidequery は純粋層のサブ解決スタックとして実装 (design doc ADR-027)。addr=nil 候補で NS 名の A/AAAA を root から再帰解決し、得たアドレスを親候補に注入して継続する。共有 `sidequery_budget` + `max_out_of_bailiwick_target`、in-domain glueless / parent チェーンの循環検出付き。下記「中間段が NODATA (空非終端) のとき minimization を 1 ラベル前進」も実装済み (NOERROR のみ前進、NXDOMAIN は RFC 8020 準拠で finalize)。
 
 **QNAME minimization (RFC 9156)**: Phase 0 で実装する。`State#minimization_progress` は **「現時点で upstream に晒した label 数」** を保持し、`apply_response` が NS referral を受けるたびに 1 ラベル先のクエリを生成する (`a.b.c.example.com` の解決で `.com` → `example.com.` → `c.example.com.` → ... と段階的)。中間問い合わせの qtype は **NS** を使い、目的 qtype は最終ラベルで 1 回だけ問う。失敗ケース (中間 NS が NODATA を返す) の扱いは RFC 9156 §2.3 に従い、minimization を 1 段スキップして再試行する。中間段階の試行も `sidequery_budget` を消費する。
 

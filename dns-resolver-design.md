@@ -1699,7 +1699,9 @@ token 自体は `SecureRandom.hex(32)` (32 byte hex = 64 char) で Engine 起動
 - **循環検出**: in-domain glueless (lame) NS と、parent チェーンに同名が既出のケースを skip。
 - QNAME minimization は親の方針 (`qname_minimization`) をサブが継承。
 
-**根拠**: spec が想定した「`[:query_ns]` を出す」モデルに合致し、エンジン 2 実装を触らず純粋層のテストで完結できる。中間 NS アドレスのキャッシュ・空非終端 (ENT) の minimization advance・per-depth の `target_fetch_policy` は v1 では見送り (follow-up)。
+**根拠**: spec が想定した「`[:query_ns]` を出す」モデルに合致し、エンジン 2 実装を触らず純粋層のテストで完結できる。
+
+**追補 (同日)**: sidequery が `ns1.example.net` を解決する際、QMIN 中間 `ns.cloudflare.com. NS` が NODATA (空非終端) を返し前進できずループする実機バグを受け、`apply_response` の中間段で「NS が無く NOERROR (NODATA) なら minimization を 1 ラベル前進し同サーバへ再問い合わせ」(RFC 9156 §2.3) も実装。NXDOMAIN は RFC 8020 準拠で前進させず finalize する。中間 NS アドレスのキャッシュ・per-depth の `target_fetch_policy` は引き続き follow-up。
 
 **関連**: Phase 0 spec §329 / §385、`test/pure/iterative/test_sidequery.rb`、`docs/phase2-dogfood.md` incident。同時期に CNAME クロスゾーン解決 (`follow_cname` を root 再解決 + CNAME 鎖累積) と QMIN の NS-in-answer descend も修正。
 
