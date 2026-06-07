@@ -103,6 +103,38 @@ class TestIterativeCnameCrossZone < Minitest::Test
     assert_equal W::RCODE[:noerror], state.final.header.rcode
   end
 
+  # Each CNAME hop is a fresh name lookup, so following one restores the per-qname
+  # sidequery budget and out-of-bailiwick target counter. Without this, a long
+  # cross-zone chain whose hops each need glueless OOB NS sidequeries (e.g.
+  # console.aws.amazon.com, 6 hops to separate awsdns zones) exhausts the shared
+  # budget and SERVFAILs even though each hop is cheap.
+  def test_cname_resets_sidequery_budget_and_oob_per_hop
+    state = primed(qname: "www.example.com.")
+    # Simulate a hop that nearly drained the shared budget / OOB target counter.
+    state = state.with(sidequery_budget: 1, oob_targets_used: S::LIMITS_V0.max_out_of_bailiwick_target)
+
+    state = I.apply_response(state, W.encode(cname_response(state, "target.other.net.")), state.inflight_addr)
+
+    assert_equal "target.other.net.", state.qname
+    assert_equal S::LIMITS_V0.sidequery_budget, state.sidequery_budget,
+      "each CNAME hop gets a fresh sidequery budget (total bounded by max_cname_chain)"
+    assert_equal 0, state.oob_targets_used, "OOB target counter resets per CNAME hop"
+  end
+
+  # A CNAME encountered INSIDE a sidequery sub-resolution must NOT reset the
+  # budget: resume_parent propagates the sub's budget back to the parent, so a
+  # reset there would refill the parent's shared per-resolution DoS budget.
+  def test_cname_inside_sidequery_sub_does_not_reset_budget
+    sub = primed(qname: "ns.example.net.")
+    parent = primed(qname: "www.example.com.")
+    sub = sub.with(parent: parent, sidequery: {ns_name: "ns.example.net.", family: :A}.freeze, sidequery_budget: 3)
+
+    sub = I.apply_response(sub, W.encode(cname_response(sub, "real.example.org.")), sub.inflight_addr)
+
+    assert_equal "real.example.org.", sub.qname
+    assert_equal 3, sub.sidequery_budget, "a CNAME inside a sidequery sub keeps the shared budget"
+  end
+
   def test_qmin_progress_recomputed_after_cname
     state = primed(qname: "www.example.com.", qmin: true)
     # Advance to the final minimization stage so a CNAME can be returned.

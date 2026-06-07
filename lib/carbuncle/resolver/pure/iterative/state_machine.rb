@@ -505,11 +505,22 @@ module Carbuncle
           end
           # A CNAME target usually lives in a different zone, so the servers that
           # answered the previous qname have no authority over it. Restart the
-          # target's resolution from the root hints (resetting the per-qname
-          # minimization progress and delegation depth), and accumulate the CNAME
-          # RR so the eventual answer carries the full chain back to the client.
-          # cname_chain (loop guard) and sidequery_budget (shared per-query DoS
-          # budget) are preserved across hops.
+          # target's resolution from the root hints. Each CNAME hop is effectively
+          # a fresh name lookup, so for a top-level chain we reset the per-qname
+          # work budgets too: minimization progress, delegation depth, and the
+          # sidequery budget / out-of-bailiwick target counter. The total work
+          # stays bounded because max_cname_chain caps the number of hops (worst
+          # case max_cname_chain * sidequery_budget sidequeries). Only cname_chain
+          # (the loop guard) is carried across hops. Without this reset, a long
+          # chain whose hops each delegate to distinct glueless out-of-bailiwick NS
+          # (e.g. console.aws.amazon.com, 6 hops to separate awsdns zones)
+          # exhausts the shared budget and SERVFAILs even though each hop is cheap.
+          #
+          # Inside a sidequery sub-resolution (parent set) we do NOT reset the
+          # budget: resume_parent propagates the sub's budget back to the parent,
+          # so a reset there would refill the parent's shared budget and defeat the
+          # per-resolution DoS guard. (NS hostnames should not be CNAMEs anyway.)
+          top_level = state.parent.nil?
           state.with(
             qname: target,
             cname_chain: new_chain.freeze,
@@ -517,6 +528,8 @@ module Carbuncle
             current_ns_candidates: state.root_hints.dup.freeze,
             minimization_progress: initial_minimization_progress(target, state.qname_minimization),
             depth: 0,
+            sidequery_budget: top_level ? state.limits.sidequery_budget : state.sidequery_budget,
+            oob_targets_used: top_level ? 0 : state.oob_targets_used,
             tried_ns: [].freeze,
             expected_case: nil,
             phase: :need_clock
