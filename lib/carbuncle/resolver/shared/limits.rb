@@ -42,7 +42,13 @@ module Carbuncle
         per_client_burst: 400,
         per_ns_inflight: 4,
         upstream_timeout_ms: 1500,
-        total_resolve_timeout_ms: 5000
+        # Deep cross-zone CNAME chains to glueless out-of-bailiwick NS (e.g.
+        # global.console.aws.amazon.com: 7 hops, ~70 upstream queries since each
+        # hop re-walks from root without delegation caching) take ~8s under QMIN.
+        # 5s cut them off before :done, so the answer was never cached and they
+        # stayed permanently unresolvable. Raised to 15s as a stopgap until
+        # delegation/NS caching lands (see .claude/plans/delegation-cache.md).
+        total_resolve_timeout_ms: 15000
       ).freeze
     end
   end
