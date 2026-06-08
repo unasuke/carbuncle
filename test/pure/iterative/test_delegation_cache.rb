@@ -27,6 +27,19 @@ class TestIterativeDelegationCache < Minitest::Test
     C::Delegation.new(zone_cut: zone_cut, ns_rrs: ns.freeze, addr_rrs_by_name: addrs.freeze)
   end
 
+  # --- cache_lookup internal flag (Ractor in-flight leak guard) ---
+
+  def test_cache_lookup_internal_flag
+    st = base("x.com.") # initial client query, phase :need_cache
+    assert_equal :cache_lookup, I.next_action(st)[0]
+    assert_equal false, I.next_action(st)[2], "initial client lookup uses coalescing :get"
+    # A CNAME target (cname_chain non-empty) must NOT register a coalescing
+    # in-flight entry — the iterator only drains the initial client qname.
+    assert_equal true, I.next_action(st.with(cname_chain: ["orig.example."].freeze))[2]
+    # A sub-resolution (parent set) is internal too.
+    assert_equal true, I.next_action(st.with(parent: st))[2]
+  end
+
   # --- apply_delegation ---
 
   def test_need_delegation_emits_lookup

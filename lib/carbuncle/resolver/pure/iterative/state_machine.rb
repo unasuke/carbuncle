@@ -129,11 +129,16 @@ module Carbuncle
           end
           case state.phase
           when :need_cache
-            # The 3rd element flags an internal (sub-resolution) lookup: the Ractor
-            # driver reads it via :peek (no coalescing in-flight registration, which
-            # the positive-only NS-address cache would never drain on failure) and
-            # does not count it in client cache_hits/misses.
-            [:cache_lookup, Cache::Key.new(name_lc: state.qname, qtype: state.qtype, qclass: state.qclass), !state.sidequery.nil?]
+            # The 3rd element flags an "internal" lookup: every :cache_lookup
+            # EXCEPT the initial client-query lookup. The Ractor driver registers a
+            # coalescing in-flight entry only for that initial :get (and drains it
+            # at :done/:iterate_failed); every other lookup — CNAME targets and
+            # sidequery sub-resolutions — must use read-only :peek instead, or its
+            # in-flight entry leaks forever and eventually wedges an iterator on a
+            # later :wait (daemon-only; SyncDriver has no coalescing). Internal
+            # lookups are also kept out of the client cache_hits/misses counters.
+            internal = !(state.parent.nil? && state.cname_chain.empty?)
+            [:cache_lookup, Cache::Key.new(name_lc: state.qname, qtype: state.qtype, qclass: state.qclass), internal]
           when :need_delegation
             [:delegation_lookup, state.qname]
           when :need_clock
