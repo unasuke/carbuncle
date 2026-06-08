@@ -14,6 +14,8 @@ module Carbuncle
         #
         # Protocol:
         #   [:get, key, requester]   → :cache_hit / :wait / :iterate
+        #   [:peek, key, requester]  → :peek_hit / :peek_miss (no in-flight side effect)
+        #   [:delegation_lookup, qname, requester] → [:delegation_result, qname, Delegation|nil]
         #   [:put, key, entry]       → drain waiters with :resolved + broadcast :wl_cache_flush
         #   [:iterate_failed, key]   → drain waiters with :iterate_failed
         #   [:flush]                 → reset LRU + broadcast :wl_cache_flush (in-flight kept)
@@ -55,6 +57,25 @@ module Carbuncle
                     requester << [:iterate, key]
                     Carbuncle::Resolver::Engines::Ractor::CacheRactor.emit(tel, "cache.miss", key)
                   end
+                when :peek
+                  # Read-only lookup used by internal sub-resolution (NS-address)
+                  # cache checks: returns hit/miss WITHOUT registering an in-flight
+                  # entry (which the positive-only NS cache would never drain on
+                  # failure). Not counted in client cache.hit/miss.
+                  _, key, requester = msg
+                  now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+                  entry = lru.get(key, now: now)
+                  requester << (entry ? [:peek_hit, key, entry] : [:peek_miss, key])
+                when :delegation_lookup
+                  _, qname, requester = msg
+                  now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+                  deleg = Carbuncle::Resolver::Pure::Cache.closest_delegation(
+                    lru, qname: qname, qclass: Carbuncle::Resolver::Pure::Wire::CLASS_IN, now: now
+                  )
+                  requester << [:delegation_result, qname, deleg]
+                  Carbuncle::Resolver::Engines::Ractor::CacheRactor.emit(
+                    tel, deleg ? "cache.delegation_hit" : "cache.delegation_miss", nil
+                  )
                 when :put
                   _, key, entry = msg
                   evicted = lru.put(key, entry)

@@ -179,6 +179,12 @@ module Carbuncle
             when :cache_lookup
               entry = @cache.get(action[1], now: monotonic)
               state = Pure::Iterative.apply_cache_hit(state, entry)
+            when :delegation_lookup
+              deleg = Pure::Cache.closest_delegation(@cache, qname: action[1], qclass: Pure::Wire::CLASS_IN, now: monotonic)
+              state = Pure::Iterative.apply_delegation(state, deleg)
+            when :cache_put
+              cache_ns_rrset(action[1], action[2])
+              state = Pure::Iterative.apply_cache_put_done(state)
             when :now
               state = Pure::Iterative.apply_clock(state, monotonic)
             when :random_bytes
@@ -233,6 +239,26 @@ module Carbuncle
 
         def monotonic
           Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        end
+
+        # Cache a delegation NS RRset or NS address (A/AAAA) from a :cache_put
+        # effect. Positive-only; TTL floored to the RRset minimum, capped at the
+        # positive ceiling.
+        def cache_ns_rrset(key, rrs)
+          return if rrs.nil? || rrs.empty?
+          ttl = [rrs.map(&:ttl).min, @limits.positive_max_ttl].min
+          entry = Pure::Cache::Entry.new(
+            owner: key.name_lc,
+            type: key.qtype,
+            rdata: rrs,
+            ttl: ttl,
+            inserted_at: monotonic,
+            dnssec_state: :indeterminate,
+            rrsig: nil,
+            negative: false,
+            negative_soa: nil
+          )
+          @cache.put(key, entry)
         end
 
         def cache_put_from(state, response_message)

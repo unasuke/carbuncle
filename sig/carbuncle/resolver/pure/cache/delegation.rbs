@@ -1,0 +1,16 @@
+module Carbuncle
+  module Resolver
+    module Pure
+      module Cache
+        class Delegation < Data
+          attr_reader zone_cut: String
+          attr_reader ns_rrs: Array[untyped]
+          attr_reader addr_rrs_by_name: Hash[String, Array[untyped]]
+          def self.new: (zone_cut: String, ns_rrs: Array[untyped], addr_rrs_by_name: Hash[String, Array[untyped]]) -> Delegation
+        end
+
+        def self.closest_delegation: (LRU lru, qname: String, qclass: Integer, now: Float) -> Delegation?
+      end
+    end
+  end
+end

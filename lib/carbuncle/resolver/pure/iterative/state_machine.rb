@@ -35,7 +35,10 @@ module Carbuncle
           # sidequery (glueless / out-of-bailiwick NS address resolution)
           :parent,           # suspended parent State when this is a sub-resolution; nil at top level
           :oob_targets_used, # count of NS names sidequeried this resolution (vs max_out_of_bailiwick_target)
-          :sidequery         # {ns_name:, family:} when this State is a sub-resolution; nil otherwise
+          :sidequery,        # {ns_name:, family:} when this State is a sub-resolution; nil otherwise
+          # delegation cache
+          :pending_cache_puts,           # Array of {key:, rrs:} RRsets (NS delegations / NS addresses) awaiting :cache_put
+          :started_from_delegation_cache # true if this qname's resolution began at a cached (non-root) delegation
         )
 
         ROOT = "."
@@ -78,7 +81,9 @@ module Carbuncle
             inflight_addr: nil,
             parent: nil,
             oob_targets_used: 0,
-            sidequery: nil
+            sidequery: nil,
+            pending_cache_puts: [].freeze,
+            started_from_delegation_cache: false
           )
         end
 
@@ -116,9 +121,21 @@ module Carbuncle
         # @param state [State]
         # @return [Array]
         def self.next_action(state)
+          # Drain queued delegation/NS-address cache writes before anything else
+          # (including terminal phases) so they are never dropped on completion.
+          unless state.pending_cache_puts.empty?
+            put = state.pending_cache_puts.first
+            return [:cache_put, put[:key], put[:rrs]]
+          end
           case state.phase
           when :need_cache
-            [:cache_lookup, Cache::Key.new(name_lc: state.qname, qtype: state.qtype, qclass: state.qclass)]
+            # The 3rd element flags an internal (sub-resolution) lookup: the Ractor
+            # driver reads it via :peek (no coalescing in-flight registration, which
+            # the positive-only NS-address cache would never drain on failure) and
+            # does not count it in client cache_hits/misses.
+            [:cache_lookup, Cache::Key.new(name_lc: state.qname, qtype: state.qtype, qclass: state.qclass), !state.sidequery.nil?]
+          when :need_delegation
+            [:delegation_lookup, state.qname]
           when :need_clock
             [:now]
           when :need_random
@@ -134,16 +151,81 @@ module Carbuncle
           end
         end
 
+        # Pop the delegation/NS-address cache write just handled by :cache_put.
+        def self.apply_cache_put_done(state)
+          state.with(pending_cache_puts: state.pending_cache_puts.drop(1).freeze)
+        end
+
         # @param state [State]
         # @param entry [Cache::Entry, nil]
         def self.apply_cache_hit(state, entry)
+          # Inside a sidequery sub-resolution the exact (ns_name, qtype) answer
+          # cache is the NS-address cache: a positive hit folds the addresses back
+          # into the suspended parent (no client response), a negative hit folds an
+          # empty set (→ AAAA fallback / drop), a miss proceeds to the delegation
+          # walk like any other name.
+          if state.sidequery
+            if entry.nil?
+              return state.with(phase: :need_delegation)
+            end
+            rr_class = (state.qtype == Wire::TYPE[:AAAA]) ? Wire::RR::AAAA : Wire::RR::A
+            addrs = entry.negative ? [] : entry.rdata.select { |rr| rr.is_a?(rr_class) }.map(&:addr)
+            return resume_parent(state, addrs)
+          end
+
           if entry
             response = build_response_from_cache(state, entry)
             state.with(phase: :done, final: response)
           else
-            state.with(phase: :need_clock)
+            # Answer-cache miss: try to start from the closest cached delegation
+            # instead of re-walking from the root hints.
+            state.with(phase: :need_delegation)
           end
         end
+
+        # Result of a :delegation_lookup effect (Cache::Delegation or nil). On a
+        # hit, install the cached zone's NS candidates and resume QName
+        # minimization one label below the zone cut; flag the resolution as
+        # cache-started so a later infrastructure failure can re-prime from root.
+        # On a miss, fall back to the root hints exactly as before.
+        # @param state [State]
+        # @param deleg [Cache::Delegation, nil]
+        def self.apply_delegation(state, deleg)
+          if deleg.nil?
+            return state.with(
+              current_ns_candidates: state.root_hints.dup.freeze,
+              minimization_progress: initial_minimization_progress(state.qname, state.qname_minimization),
+              started_from_delegation_cache: false,
+              phase: :need_clock
+            )
+          end
+          candidates = candidates_from_delegation(deleg)
+          progress = state.qname_minimization ? deleg.zone_cut.chomp(".").split(".").length : initial_minimization_progress(state.qname, false)
+          state.with(
+            current_ns_candidates: candidates.freeze,
+            minimization_progress: progress,
+            started_from_delegation_cache: true,
+            tried_ns: [].freeze,
+            expected_case: nil,
+            phase: :need_clock
+          )
+        end
+
+        # Build NSCandidate[] from a cached Cache::Delegation (zone_cut + NS RRs +
+        # cached A/AAAA addresses). NS names with no cached address get addr=nil
+        # and are resolved by sidequery, exactly like a fresh referral.
+        def self.candidates_from_delegation(deleg)
+          deleg.ns_rrs.flat_map do |ns_rr|
+            name = ns_rr.nsdname.downcase
+            addr_rrs = deleg.addr_rrs_by_name[name] || []
+            if addr_rrs.empty?
+              [NSCandidate.new(name: name, addr: nil, ttl: ns_rr.ttl, zone_cut: deleg.zone_cut)]
+            else
+              addr_rrs.map { |a| NSCandidate.new(name: name, addr: a.addr, ttl: ns_rr.ttl, zone_cut: deleg.zone_cut) }
+            end
+          end
+        end
+        private_class_method :candidates_from_delegation
 
         # @param state [State]
         # @param now [Float] monotonic seconds
@@ -361,12 +443,16 @@ module Carbuncle
         Question = Wire::Question
 
         def self.build_response_from_cache(state, entry)
+          # Prepend any CNAME RRs already followed to reach this qname so a cached
+          # answer hit mid-chain (e.g. follow_cname → :need_cache) still carries the
+          # full chain back to the client. cname_answer_rrs is empty for the initial
+          # client query, so this is a no-op there.
           if entry.negative
             authority = entry.negative_soa ? [entry.negative_soa] : []
             rcode = entry.rdata.empty? ? Wire::RCODE[:nxdomain] : Wire::RCODE[:noerror]
-            build_response(state, rcode: rcode, answers: [], authority: authority, additional: [])
+            build_response(state, rcode: rcode, answers: state.cname_answer_rrs, authority: authority, additional: [])
           else
-            build_response(state, rcode: Wire::RCODE[:noerror], answers: entry.rdata, authority: [], additional: [])
+            build_response(state, rcode: Wire::RCODE[:noerror], answers: state.cname_answer_rrs + entry.rdata, authority: [], additional: [])
           end
         end
         private_class_method :build_response_from_cache
@@ -471,8 +557,19 @@ module Carbuncle
         #   (:nxdomain/:nodata), or an rcode symbol (:fail)
         def self.settle(state, kind, payload)
           if state.sidequery
-            addrs = (kind == :answer) ? payload.map { |rr| rr.addr } : []
-            return resume_parent(state, addrs)
+            if kind == :answer
+              rr_class = (state.qtype == Wire::TYPE[:AAAA]) ? Wire::RR::AAAA : Wire::RR::A
+              addr_rrs = payload.select { |rr| rr.is_a?(rr_class) }
+              resumed = resume_parent(state, addr_rrs.map(&:addr))
+              # Cache the resolved NS address so later hops / queries reuse it via
+              # the :need_cache pre-check (drained by next_action on the parent).
+              unless addr_rrs.empty?
+                key = Cache::Key.new(name_lc: state.qname, qtype: state.qtype, qclass: state.qclass)
+                resumed = resumed.with(pending_cache_puts: (resumed.pending_cache_puts + [{key: key, rrs: addr_rrs}]).freeze)
+              end
+              return resumed
+            end
+            return resume_parent(state, [])
           end
           case kind
           when :answer
@@ -487,6 +584,24 @@ module Carbuncle
             resp = build_response(state, rcode: Wire::RCODE[:noerror], answers: state.cname_answer_rrs, authority: payload, additional: [])
             state.with(phase: :done, final: resp)
           when :fail
+            # If this resolution started from a cached delegation and hit an
+            # infrastructure failure (servfail), the cached delegation may be
+            # stale. Re-prime the current qname from the root hints once before
+            # giving up. Authoritative negatives (:nxdomain/:nodata) never reach
+            # here, so they are returned as-is.
+            if payload == :servfail && state.started_from_delegation_cache
+              return state.with(
+                current_ns_candidates: state.root_hints.dup.freeze,
+                minimization_progress: initial_minimization_progress(state.qname, state.qname_minimization),
+                started_from_delegation_cache: false,
+                depth: 0,
+                sidequery_budget: state.limits.sidequery_budget,
+                oob_targets_used: 0,
+                tried_ns: [].freeze,
+                expected_case: nil,
+                phase: :need_clock
+              )
+            end
             state.with(phase: :failed, final: payload)
           else
             raise "unknown settle kind: #{kind.inspect}"
@@ -530,9 +645,13 @@ module Carbuncle
             depth: 0,
             sidequery_budget: top_level ? state.limits.sidequery_budget : state.sidequery_budget,
             oob_targets_used: top_level ? 0 : state.oob_targets_used,
+            started_from_delegation_cache: false,
             tried_ns: [].freeze,
             expected_case: nil,
-            phase: :need_clock
+            # Check the target's answer cache, then start from the closest cached
+            # delegation (apply_cache_hit miss → :need_delegation), rather than
+            # re-walking the whole chain from the root every hop.
+            phase: :need_cache
           )
         end
         private_class_method :follow_cname
@@ -562,6 +681,10 @@ module Carbuncle
           # produced a referral. At final stage the progress stays put so we
           # continue iterating the same qname/qtype against the deeper NS.
           new_progress = intermediate_stage?(state) ? state.minimization_progress + 1 : state.minimization_progress
+          puts_ = referral_cache_puts(
+            zone_cut: new_zone_cut, authority_ns: authority_ns, additional: additional,
+            glue_zone: current_zone_cut(state), qclass: state.qclass
+          )
           state.with(
             current_ns_candidates: candidates.freeze,
             tried_ns: [].freeze,
@@ -569,10 +692,34 @@ module Carbuncle
             sidequery_budget: remaining_budget,
             minimization_progress: new_progress,
             expected_case: nil,
+            pending_cache_puts: (state.pending_cache_puts + puts_).freeze,
             phase: :need_clock
           )
         end
         private_class_method :descend_referral
+
+        # Delegation-cache writes for a referral: the full NS RRset under the child
+        # zone cut, plus each in-bailiwick glue address grouped by (ns_name, type).
+        # Returned as {key:, rrs:} entries for pending_cache_puts. Glue trust uses
+        # the same bailiwick rule as Delegation.candidates_from_referral.
+        def self.referral_cache_puts(zone_cut:, authority_ns:, additional:, glue_zone:, qclass:)
+          puts_ = [{key: Cache::Key.new(name_lc: zone_cut, qtype: Wire::TYPE[:NS], qclass: qclass), rrs: authority_ns}]
+          ns_names = authority_ns.map { |rr| rr.nsdname.downcase }.uniq
+          grouped = {}
+          additional.each do |rr|
+            next unless rr.is_a?(Wire::RR::A) || rr.is_a?(Wire::RR::AAAA)
+            name = rr.name.downcase
+            next unless ns_names.include?(name)
+            next unless Delegation.bailiwick?(zone: glue_zone, name: name)
+            t = rr.is_a?(Wire::RR::AAAA) ? Wire::TYPE[:AAAA] : Wire::TYPE[:A]
+            (grouped[[name, t]] ||= []) << rr
+          end
+          grouped.each do |(name, t), rrs|
+            puts_ << {key: Cache::Key.new(name_lc: name, qtype: t, qclass: qclass), rrs: rrs}
+          end
+          puts_
+        end
+        private_class_method :referral_cache_puts
 
         # QNAME-minimization: the minimized name exists but is not a zone cut
         # (empty non-terminal / NODATA at an interior label). Reveal one more
@@ -705,8 +852,10 @@ module Carbuncle
         private_class_method :resume_parent
 
         # Construct a sub-resolution State for an NS name's address. Starts at
-        # :need_clock (cache lookup is skipped for sidequeries in v1) and inherits
-        # the parent's root hints, minimization policy, and shared budget pool.
+        # :need_cache so it first consults the NS-address answer cache (folding a
+        # hit straight back to the parent via apply_cache_hit) and otherwise starts
+        # from the closest cached delegation. Inherits the parent's root hints,
+        # minimization policy, and shared budget pool.
         def self.build_sidequery_state(ns_name:, family:, parent:, budget:, oob:)
           qtype = (family == :AAAA) ? Wire::TYPE[:AAAA] : Wire::TYPE[:A]
           State.new(
@@ -727,14 +876,16 @@ module Carbuncle
             sidequery_budget: budget,
             now: nil,
             limits: parent.limits,
-            phase: :need_clock,
+            phase: :need_cache,
             pending: nil,
             final: nil,
             last_sent_tx: nil,
             inflight_addr: nil,
             parent: parent,
             oob_targets_used: oob,
-            sidequery: {ns_name: ns_name, family: family}.freeze
+            sidequery: {ns_name: ns_name, family: family}.freeze,
+            pending_cache_puts: [].freeze,
+            started_from_delegation_cache: false
           )
         end
         private_class_method :build_sidequery_state

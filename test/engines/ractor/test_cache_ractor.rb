@@ -110,4 +110,39 @@ class TestCacheRactor < Minitest::Test
     msg = Ractor.receive
     assert_equal :iterate, msg.first, "after flush, expected fresh iterate not cache_hit"
   end
+
+  def test_peek_hit_and_miss_without_in_flight
+    cache = @runner.register(:cache, CR.spawn(capacity: 100))
+    key = make_key
+    cache << [:peek, key, Ractor.current]
+    assert_equal :peek_miss, Ractor.receive.first
+
+    cache << [:put, key, make_entry(rdata: [W::RR::A.new(name: "example.com.", ttl: 60, addr: IPAddr.new("1.1.1.1").freeze)])]
+    cache << [:peek, key, Ractor.current]
+    assert_equal :peek_hit, Ractor.receive.first
+
+    # :peek must not register an in-flight entry (unlike :get on a miss).
+    cache << [:peek, make_key("absent.example.com."), Ractor.current]
+    Ractor.receive
+    cache << [:stats, Ractor.current]
+    assert_equal 0, Ractor.receive[:in_flight]
+  end
+
+  def test_delegation_lookup_returns_closest
+    cache = @runner.register(:cache, CR.spawn(capacity: 100))
+    cache << [:delegation_lookup, "x.example.com.", Ractor.current]
+    assert_nil Ractor.receive[2], "no cached delegation yet"
+
+    ns_key = C::Key.new(name_lc: "example.com.", qtype: W::TYPE[:NS], qclass: W::CLASS_IN)
+    ns_entry = C::Entry.new(owner: "example.com.", type: W::TYPE[:NS],
+      rdata: [W::RR::NS.new(name: "example.com.", ttl: 3600, nsdname: "ns.example.com.")].freeze,
+      ttl: 3600, inserted_at: Process.clock_gettime(Process::CLOCK_MONOTONIC),
+      dnssec_state: :indeterminate, rrsig: nil, negative: false, negative_soa: nil)
+    cache << [:put, ns_key, ns_entry]
+
+    cache << [:delegation_lookup, "a.b.example.com.", Ractor.current]
+    msg = Ractor.receive
+    assert_equal :delegation_result, msg.first
+    assert_equal "example.com.", msg[2].zone_cut
+  end
 end

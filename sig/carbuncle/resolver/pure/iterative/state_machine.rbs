@@ -2,8 +2,10 @@ module Carbuncle
   module Resolver
     module Pure
       module Iterative
-        type phase = :need_cache | :need_clock | :need_random | :need_query | :done | :failed
-        type effect = [:cache_lookup, Cache::Key]
+        type phase = :need_cache | :need_delegation | :need_clock | :need_random | :need_query | :done | :failed
+        type effect = [:cache_lookup, Cache::Key, bool]
+                    | [:delegation_lookup, String]
+                    | [:cache_put, Cache::Key, Array[untyped]]
                     | [:now]
                     | [:random_bytes, Integer]
                     | [:query_ns, IPAddr, String]
@@ -38,6 +40,8 @@ module Carbuncle
           attr_reader parent: State?
           attr_reader oob_targets_used: Integer
           attr_reader sidequery: Hash[Symbol, untyped]?
+          attr_reader pending_cache_puts: Array[untyped]
+          attr_reader started_from_delegation_cache: bool
 
           def self.new: (
             client_query: Wire::Message,
@@ -62,7 +66,9 @@ module Carbuncle
             inflight_addr: untyped,
             parent: State?,
             oob_targets_used: Integer,
-            sidequery: Hash[Symbol, untyped]?
+            sidequery: Hash[Symbol, untyped]?,
+            pending_cache_puts: Array[untyped],
+            started_from_delegation_cache: bool
           ) -> State
 
           def with: (**untyped) -> State
@@ -71,6 +77,8 @@ module Carbuncle
         def self.initial: (query: Wire::Message, limits: Shared::Limits, root_hints: Array[NSCandidate], ?qname_minimization: bool) -> State
         def self.next_action: (State) -> effect
         def self.apply_cache_hit: (State, Cache::Entry?) -> State
+        def self.apply_delegation: (State, Cache::Delegation?) -> State
+        def self.apply_cache_put_done: (State) -> State
         def self.apply_clock: (State, Float) -> State
         def self.apply_random_bytes: (State, String) -> State
         def self.apply_response: (State, String?, untyped) -> State

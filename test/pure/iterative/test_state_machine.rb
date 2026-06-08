@@ -27,8 +27,12 @@ class TestIterativeStateMachine < Minitest::Test
     assert_equal W::TYPE[:A], action[1].qtype
   end
 
-  def test_cache_miss_then_now
+  def test_cache_miss_then_delegation_then_now
+    # An answer-cache miss now consults the delegation cache before resolving;
+    # a delegation miss (nil) falls back to the root hints and proceeds.
     state = I.apply_cache_hit(fresh_state, nil)
+    assert_equal [:delegation_lookup, "example.com."], I.next_action(state)
+    state = I.apply_delegation(state, nil)
     assert_equal [:now], I.next_action(state)
   end
 

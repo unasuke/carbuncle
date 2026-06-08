@@ -132,12 +132,30 @@ module Carbuncle
                 case action.first
                 when :cache_lookup
                   cache_key = action[1]
+                  internal = action[2]
                   now = monotonic
                   entry = wl_cache.get(cache_key, now: now)
                   if entry
-                    tel_r << [:increment, :cache_hits] if tel_r
-                    cache_outcome = "hit"
+                    unless internal
+                      tel_r << [:increment, :cache_hits] if tel_r
+                      cache_outcome = "hit"
+                    end
                     state = Pure::Iterative.apply_cache_hit(state, entry)
+                    next
+                  end
+                  if internal
+                    # Internal sub-resolution (NS-address) lookup: read the central
+                    # LRU via :peek (no coalescing in-flight registration, which the
+                    # positive-only NS cache would never drain on failure). Not
+                    # counted in client cache stats.
+                    cache_r << [:peek, cache_key, ::Ractor.current]
+                    reply = receive_for(%i[peek_hit peek_miss])
+                    if reply.first == :peek_hit
+                      wl_cache.put(cache_key, reply[2])
+                      state = Pure::Iterative.apply_cache_hit(state, reply[2])
+                    else
+                      state = Pure::Iterative.apply_cache_hit(state, nil)
+                    end
                     next
                   end
                   emit_ractor_msg(tel_r, "iterator", "cache", "get")
@@ -171,6 +189,17 @@ module Carbuncle
                     cache_outcome = "miss"
                     state = Pure::Iterative.apply_cache_hit(state, nil)
                   end
+                when :delegation_lookup
+                  cache_r << [:delegation_lookup, action[1], ::Ractor.current]
+                  reply = receive_for(%i[delegation_result])
+                  state = Pure::Iterative.apply_delegation(state, reply[2])
+                when :cache_put
+                  put_entry = build_ns_cache_entry(action[1], action[2], limits, monotonic)
+                  if put_entry
+                    wl_cache.put(action[1], put_entry)
+                    cache_r << [:put, action[1], put_entry]
+                  end
+                  state = Pure::Iterative.apply_cache_put_done(state)
                 when :now
                   state = Pure::Iterative.apply_clock(state, monotonic)
                 when :random_bytes
@@ -274,6 +303,24 @@ module Carbuncle
             rescue
               nil
             end
+          end
+
+          # Positive cache entry for a delegation NS RRset or NS address (A/AAAA)
+          # from a :cache_put effect. Positive-only.
+          def self.build_ns_cache_entry(key, rrs, limits, now)
+            return nil if rrs.nil? || rrs.empty?
+            ttl = [rrs.map(&:ttl).min, limits.positive_max_ttl].min
+            Pure::Cache::Entry.new(
+              owner: key.name_lc,
+              type: key.qtype,
+              rdata: rrs,
+              ttl: ttl,
+              inserted_at: now,
+              dnssec_state: :indeterminate,
+              rrsig: nil,
+              negative: false,
+              negative_soa: nil
+            )
           end
 
           def self.build_cache_entry(query, response, limits, now)

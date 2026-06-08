@@ -149,7 +149,12 @@ module SmartDriverHarness
         "ns1.net." => net_port,
         "ns.example.net." => example_net_port
       }
+      @upstream_count = 0
     end
+
+    # Number of upstream (network) queries issued; used by the delegation-cache
+    # E2E to assert that a warm cache reduces the query count.
+    attr_reader :upstream_count
 
     private
 
@@ -164,6 +169,14 @@ module SmartDriverHarness
         when :cache_lookup
           entry = @cache.get(action[1], now: monotonic)
           state = Carbuncle::Resolver::Pure::Iterative.apply_cache_hit(state, entry)
+        when :delegation_lookup
+          deleg = Carbuncle::Resolver::Pure::Cache.closest_delegation(
+            @cache, qname: action[1], qclass: Carbuncle::Resolver::Pure::Wire::CLASS_IN, now: monotonic
+          )
+          state = Carbuncle::Resolver::Pure::Iterative.apply_delegation(state, deleg)
+        when :cache_put
+          send :cache_ns_rrset, action[1], action[2]
+          state = Carbuncle::Resolver::Pure::Iterative.apply_cache_put_done(state)
         when :now
           state = Carbuncle::Resolver::Pure::Iterative.apply_clock(state, monotonic)
         when :random_bytes
@@ -187,6 +200,7 @@ module SmartDriverHarness
     end
 
     def udp_send_recv_to(addr, port, packet, timeout_ms)
+      @upstream_count += 1
       ip = addr.respond_to?(:ip) ? addr.ip : addr
       sock = UDPSocket.new(ip.ipv6? ? Socket::AF_INET6 : Socket::AF_INET)
       begin
