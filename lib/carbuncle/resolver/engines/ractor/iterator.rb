@@ -197,7 +197,9 @@ module Carbuncle
                   put_entry = build_ns_cache_entry(action[1], action[2], limits, monotonic)
                   if put_entry
                     wl_cache.put(action[1], put_entry)
-                    cache_r << [:put, action[1], put_entry]
+                    # broadcast: false — delegation/NS puts are high-volume; a
+                    # whole-wl_cache-flush per put floods iterator mailboxes.
+                    cache_r << [:put, action[1], put_entry, false]
                   end
                   state = Pure::Iterative.apply_cache_put_done(state)
                 when :now

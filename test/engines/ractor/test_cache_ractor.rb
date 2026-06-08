@@ -145,4 +145,30 @@ class TestCacheRactor < Minitest::Test
     assert_equal :delegation_result, msg.first
     assert_equal "example.com.", msg[2].zone_cut
   end
+
+  def test_put_broadcast_flag_controls_wl_cache_flush
+    cache = @runner.register(:cache, CR.spawn(capacity: 100))
+    # Stand-in iterator that counts wl_cache_flush broadcasts.
+    iter = Ractor.new do
+      flushes = 0
+      loop do
+        m = Ractor.receive
+        break if m == :stop
+        flushes += 1 if m.is_a?(Array) && m.first == :wl_cache_flush
+        m[1] << flushes if m.is_a?(Array) && m.first == :count
+      end
+    end
+    @runner.register(:iter, iter)
+    cache << [:set_iterators, [iter]]
+
+    entry = make_entry(rdata: [W::RR::A.new(name: "example.com.", ttl: 60, addr: IPAddr.new("1.1.1.1").freeze)])
+    cache << [:put, make_key("a.example.com."), entry]          # legacy 3-element: broadcasts
+    cache << [:put, make_key("ns.example.com."), entry, false]  # delegation-style: no broadcast
+
+    cache << [:stats, Ractor.current] # barrier: cache has processed both puts
+    Ractor.receive
+    sleep 0.05 # let the single broadcast reach the iterator
+    iter << [:count, Ractor.current]
+    assert_equal 1, Ractor.receive, "only the broadcasting :put should flush wl caches"
+  end
 end

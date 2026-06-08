@@ -16,7 +16,9 @@ module Carbuncle
         #   [:get, key, requester]   → :cache_hit / :wait / :iterate
         #   [:peek, key, requester]  → :peek_hit / :peek_miss (no in-flight side effect)
         #   [:delegation_lookup, qname, requester] → [:delegation_result, qname, Delegation|nil]
-        #   [:put, key, entry]       → drain waiters with :resolved + broadcast :wl_cache_flush
+        #   [:put, key, entry, ?broadcast] → drain waiters with :resolved; broadcast
+        #                              :wl_cache_flush unless broadcast == false
+        #                              (delegation/NS-address puts pass false)
         #   [:iterate_failed, key]   → drain waiters with :iterate_failed
         #   [:flush]                 → reset LRU + broadcast :wl_cache_flush (in-flight kept)
         #   [:set_iterators, [...]]  → register Iterator Ractors to broadcast invalidations to
@@ -77,11 +79,21 @@ module Carbuncle
                     tel, deleg ? "cache.delegation_hit" : "cache.delegation_miss", nil
                   )
                 when :put
-                  _, key, entry = msg
+                  # Optional 4th element: broadcast wl_cache_flush to invalidate
+                  # worker-local caches. Defaults to true (legacy 3-element :put).
+                  # Delegation / NS-address puts pass false: the delegation cache
+                  # issues ~10-20 puts per resolution, and broadcasting a whole-
+                  # wl_cache flush for each one floods iterator mailboxes (each
+                  # receive_for re-queues the backlog, which only drains between
+                  # requests) until the daemon degrades and times out. Those
+                  # entries are positive and TTL-bounded, so skipping invalidation
+                  # is safe; the resolving worker still writes its own wl_cache.
+                  _, key, entry, broadcast = msg
+                  broadcast = true if broadcast.nil?
                   evicted = lru.put(key, entry)
                   waiters = in_flight.delete(key) || []
                   waiters.each { |w| w << [:resolved, key, entry] }
-                  iterators.each { |r| r << [:wl_cache_flush] }
+                  iterators.each { |r| r << [:wl_cache_flush] } if broadcast
                   Carbuncle::Resolver::Engines::Ractor::CacheRactor.emit(tel, "cache.put", key,
                     ttl: entry.respond_to?(:ttl) ? entry.ttl : nil)
                   if evicted > 0
