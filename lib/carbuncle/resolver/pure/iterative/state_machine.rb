@@ -454,7 +454,10 @@ module Carbuncle
           # client query, so this is a no-op there.
           if entry.negative
             authority = entry.negative_soa ? [entry.negative_soa] : []
-            rcode = entry.rdata.empty? ? Wire::RCODE[:nxdomain] : Wire::RCODE[:noerror]
+            # entry.negative is :nxdomain or :nodata; a NODATA must keep NOERROR
+            # (only the name's absence is NXDOMAIN). Inferring from rdata.empty?
+            # was wrong because both negatives store empty rdata.
+            rcode = (entry.negative == :nxdomain) ? Wire::RCODE[:nxdomain] : Wire::RCODE[:noerror]
             build_response(state, rcode: rcode, answers: state.cname_answer_rrs, authority: authority, additional: [])
           else
             build_response(state, rcode: Wire::RCODE[:noerror], answers: state.cname_answer_rrs + entry.rdata, authority: [], additional: [])

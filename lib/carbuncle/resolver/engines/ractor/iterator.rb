@@ -343,7 +343,9 @@ module Carbuncle
                 inserted_at: now,
                 dnssec_state: :indeterminate,
                 rrsig: nil,
-                negative: true,
+                # :nxdomain vs :nodata so a cached NODATA (NOERROR + no answer) is
+                # not reconstructed as NXDOMAIN on a later cache hit.
+                negative: (rcode == Pure::Wire::RCODE[:nxdomain]) ? :nxdomain : :nodata,
                 negative_soa: soa
               )
             elsif rcode == Pure::Wire::RCODE[:noerror] && !response.answers.empty?

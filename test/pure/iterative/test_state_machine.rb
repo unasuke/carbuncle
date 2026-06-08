@@ -27,6 +27,28 @@ class TestIterativeStateMachine < Minitest::Test
     assert_equal W::TYPE[:A], action[1].qtype
   end
 
+  def neg_entry(kind)
+    soa = W::RR::SOA.new(name: "example.com.", ttl: 60, mname: "ns.example.com.", rname: "a.example.com.",
+      serial: 1, refresh: 3600, retry: 600, expire: 1209600, minimum: 60)
+    C::Entry.new(owner: "example.com.", type: W::TYPE[:A], rdata: [].freeze, ttl: 60, inserted_at: 0.0,
+      dnssec_state: :indeterminate, rrsig: nil, negative: kind, negative_soa: soa)
+  end
+
+  # A cached NODATA (NOERROR + no answer) must stay NOERROR on a cache hit;
+  # only NXDOMAIN means the name is absent. Both store empty rdata, so the kind
+  # has to come from entry.negative, not from rdata.empty?.
+  def test_cached_nodata_hit_stays_noerror
+    st = I.apply_cache_hit(fresh_state, neg_entry(:nodata))
+    assert_equal :done, st.phase
+    assert_equal W::RCODE[:noerror], st.final.header.rcode
+    assert_empty st.final.answers
+  end
+
+  def test_cached_nxdomain_hit_is_nxdomain
+    st = I.apply_cache_hit(fresh_state, neg_entry(:nxdomain))
+    assert_equal W::RCODE[:nxdomain], st.final.header.rcode
+  end
+
   def test_cache_miss_then_delegation_then_now
     # An answer-cache miss now consults the delegation cache before resolving;
     # a delegation miss (nil) falls back to the root hints and proceeds.

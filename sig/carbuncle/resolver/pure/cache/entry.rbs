@@ -17,12 +17,15 @@ module Carbuncle
           attr_reader inserted_at: Float
           attr_reader dnssec_state: Symbol
           attr_reader rrsig: untyped
-          attr_reader negative: bool
+          # false for a positive entry; :nxdomain / :nodata for a negative one
+          # (so a cached NODATA is not reconstructed as NXDOMAIN). Legacy `true`
+          # is still accepted by non-interpreting callers (e.g. the LRU itself).
+          attr_reader negative: (bool | :nxdomain | :nodata)
           attr_reader negative_soa: untyped
           def self.new: (
             owner: String, type: Integer, rdata: Array[untyped], ttl: Integer,
             inserted_at: Float, dnssec_state: Symbol, rrsig: untyped,
-            negative: bool, negative_soa: untyped
+            negative: (bool | :nxdomain | :nodata), negative_soa: untyped
           ) -> Entry
         end
       end
