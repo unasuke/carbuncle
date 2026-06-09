@@ -140,7 +140,7 @@ module Carbuncle
                       tel_r << [:increment, :cache_hits] if tel_r
                       cache_outcome = "hit"
                     end
-                    state = Pure::Iterative.apply_cache_hit(state, entry)
+                    state = Pure::Iterative.apply_cache_hit(state, entry, now)
                     next
                   end
                   if internal
@@ -152,9 +152,9 @@ module Carbuncle
                     reply = receive_for(%i[peek_hit peek_miss])
                     if reply.first == :peek_hit
                       wl_cache.put(cache_key, reply[2])
-                      state = Pure::Iterative.apply_cache_hit(state, reply[2])
+                      state = Pure::Iterative.apply_cache_hit(state, reply[2], now)
                     else
-                      state = Pure::Iterative.apply_cache_hit(state, nil)
+                      state = Pure::Iterative.apply_cache_hit(state, nil, now)
                     end
                     next
                   end
@@ -172,14 +172,14 @@ module Carbuncle
                     tel_r << [:increment, :cache_hits] if tel_r
                     cache_outcome = "hit"
                     wl_cache.put(cache_key, msg[2])
-                    state = Pure::Iterative.apply_cache_hit(state, msg[2])
+                    state = Pure::Iterative.apply_cache_hit(state, msg[2], now)
                   when :wait
                     drained = receive_for(%i[resolved iterate_failed])
                     if drained.first == :resolved
                       tel_r << [:increment, :cache_hits] if tel_r
                       cache_outcome = "coalesced"
                       wl_cache.put(cache_key, drained[2])
-                      state = Pure::Iterative.apply_cache_hit(state, drained[2])
+                      state = Pure::Iterative.apply_cache_hit(state, drained[2], now)
                     else
                       tel_r << [:increment, :queries_servfail] if tel_r
                       return [Pure::Iterative.fail_response_for_query(query, :servfail), {cache: cache_outcome, upstream: upstream_addr}]
@@ -187,7 +187,7 @@ module Carbuncle
                   when :iterate
                     tel_r << [:increment, :cache_misses] if tel_r
                     cache_outcome = "miss"
-                    state = Pure::Iterative.apply_cache_hit(state, nil)
+                    state = Pure::Iterative.apply_cache_hit(state, nil, now)
                   end
                 when :delegation_lookup
                   cache_r << [:delegation_lookup, action[1], ::Ractor.current]

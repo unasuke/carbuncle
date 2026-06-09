@@ -178,7 +178,7 @@ module Carbuncle
             case action.first
             when :cache_lookup
               entry = @cache.get(action[1], now: monotonic)
-              state = Pure::Iterative.apply_cache_hit(state, entry)
+              state = Pure::Iterative.apply_cache_hit(state, entry, monotonic)
             when :delegation_lookup
               deleg = Pure::Cache.closest_delegation(@cache, qname: action[1], qclass: Pure::Wire::CLASS_IN, now: monotonic)
               state = Pure::Iterative.apply_delegation(state, deleg)

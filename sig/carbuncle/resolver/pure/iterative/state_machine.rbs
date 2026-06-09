@@ -76,7 +76,7 @@ module Carbuncle
 
         def self.initial: (query: Wire::Message, limits: Shared::Limits, root_hints: Array[NSCandidate], ?qname_minimization: bool) -> State
         def self.next_action: (State) -> effect
-        def self.apply_cache_hit: (State, Cache::Entry?) -> State
+        def self.apply_cache_hit: (State, Cache::Entry?, ?Float?) -> State
         def self.apply_delegation: (State, Cache::Delegation?) -> State
         def self.apply_cache_put_done: (State) -> State
         def self.apply_clock: (State, Float) -> State

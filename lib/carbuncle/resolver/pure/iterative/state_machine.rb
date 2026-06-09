@@ -163,7 +163,9 @@ module Carbuncle
 
         # @param state [State]
         # @param entry [Cache::Entry, nil]
-        def self.apply_cache_hit(state, entry)
+        # @param now [Float, nil] monotonic seconds; when given, served TTLs are
+        #   aged by the time the entry has spent in cache (now - inserted_at).
+        def self.apply_cache_hit(state, entry, now = nil)
           # Inside a sidequery sub-resolution the exact (ns_name, qtype) answer
           # cache is the NS-address cache: a positive hit folds the addresses back
           # into the suspended parent (no client response), a negative hit folds an
@@ -179,7 +181,7 @@ module Carbuncle
           end
 
           if entry
-            response = build_response_from_cache(state, entry)
+            response = build_response_from_cache(state, entry, now)
             state.with(phase: :done, final: response)
           else
             # Answer-cache miss: try to start from the closest cached delegation
@@ -447,20 +449,25 @@ module Carbuncle
 
         Question = Wire::Question
 
-        def self.build_response_from_cache(state, entry)
-          # Prepend any CNAME RRs already followed to reach this qname so a cached
-          # answer hit mid-chain (e.g. follow_cname → :need_cache) still carries the
-          # full chain back to the client. cname_answer_rrs is empty for the initial
-          # client query, so this is a no-op there.
+        def self.build_response_from_cache(state, entry, now = nil)
+          # Age the cached RRs by the time they have spent in cache so downstream
+          # caches don't re-hold them for the full original TTL (RFC 2181 §5.2).
+          # The stored entry is untouched (only this served copy is decremented),
+          # so the two-tier cache never double-ages. cname_answer_rrs are fresh
+          # RRs accumulated during this resolution and are left as-is.
+          remaining = now ? [entry.ttl - (now - entry.inserted_at).floor, 0].max : nil
+          age = lambda do |rr|
+            (remaining && rr.respond_to?(:with) && rr.respond_to?(:ttl)) ? rr.with(ttl: remaining) : rr
+          end
           if entry.negative
-            authority = entry.negative_soa ? [entry.negative_soa] : []
+            authority = entry.negative_soa ? [age.call(entry.negative_soa)] : []
             # entry.negative is :nxdomain or :nodata; a NODATA must keep NOERROR
             # (only the name's absence is NXDOMAIN). Inferring from rdata.empty?
             # was wrong because both negatives store empty rdata.
             rcode = (entry.negative == :nxdomain) ? Wire::RCODE[:nxdomain] : Wire::RCODE[:noerror]
             build_response(state, rcode: rcode, answers: state.cname_answer_rrs, authority: authority, additional: [])
           else
-            build_response(state, rcode: Wire::RCODE[:noerror], answers: state.cname_answer_rrs + entry.rdata, authority: [], additional: [])
+            build_response(state, rcode: Wire::RCODE[:noerror], answers: state.cname_answer_rrs + entry.rdata.map { |rr| age.call(rr) }, authority: [], additional: [])
           end
         end
         private_class_method :build_response_from_cache

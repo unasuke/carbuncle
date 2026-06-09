@@ -168,7 +168,7 @@ module SmartDriverHarness
         case action.first
         when :cache_lookup
           entry = @cache.get(action[1], now: monotonic)
-          state = Carbuncle::Resolver::Pure::Iterative.apply_cache_hit(state, entry)
+          state = Carbuncle::Resolver::Pure::Iterative.apply_cache_hit(state, entry, monotonic)
         when :delegation_lookup
           deleg = Carbuncle::Resolver::Pure::Cache.closest_delegation(
             @cache, qname: action[1], qclass: Carbuncle::Resolver::Pure::Wire::CLASS_IN, now: monotonic

@@ -49,6 +49,31 @@ class TestIterativeStateMachine < Minitest::Test
     assert_equal W::RCODE[:nxdomain], st.final.header.rcode
   end
 
+  # Served TTLs must be decremented by the time the entry has spent in cache
+  # (RFC 2181 §5.2), so downstream caches don't re-hold them for the full TTL.
+  def test_cache_hit_ages_ttl
+    rr = W::RR::A.new(name: "example.com.", ttl: 300, addr: IPAddr.new("1.2.3.4").freeze)
+    entry = C::Entry.new(owner: "example.com.", type: W::TYPE[:A], rdata: [rr].freeze, ttl: 300,
+      inserted_at: 100.0, dnssec_state: :indeterminate, rrsig: nil, negative: false, negative_soa: nil)
+    st = I.apply_cache_hit(fresh_state, entry, 100.0 + 42) # 42s in cache
+    a = st.final.answers.find { |r| r.is_a?(W::RR::A) }
+    assert_equal 258, a.ttl
+  end
+
+  def test_cache_hit_ttl_floored_at_zero
+    rr = W::RR::A.new(name: "example.com.", ttl: 60, addr: IPAddr.new("1.2.3.4").freeze)
+    entry = C::Entry.new(owner: "example.com.", type: W::TYPE[:A], rdata: [rr].freeze, ttl: 60,
+      inserted_at: 0.0, dnssec_state: :indeterminate, rrsig: nil, negative: false, negative_soa: nil)
+    st = I.apply_cache_hit(fresh_state, entry, 1000.0) # long past expiry window
+    assert_equal 0, st.final.answers.first.ttl
+  end
+
+  def test_cached_negative_soa_ttl_aged
+    st = I.apply_cache_hit(fresh_state, neg_entry(:nodata), 20.0) # neg_entry: inserted_at 0, ttl 60
+    soa = st.final.authority.find { |r| r.is_a?(W::RR::SOA) }
+    assert_equal 40, soa.ttl
+  end
+
   def test_cache_miss_then_delegation_then_now
     # An answer-cache miss now consults the delegation cache before resolving;
     # a delegation miss (nil) falls back to the root hints and proceeds.
