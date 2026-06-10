@@ -36,6 +36,9 @@ module Carbuncle
           def cache_size: () -> Integer
           def refresh_interval: () -> Integer
           def initial_snapshot: () -> Carbuncle::Resolver::Pure::Policy::Snapshot
+          def policy_reload_sources: () -> Array[Hash[Symbol, untyped]]?
+          def policy_reload_allowlist: () -> Hash[Symbol, untyped]?
+          def policy_reload_block_mode: () -> Symbol?
           def root_hints: () -> Array[Carbuncle::Resolver::Pure::Iterative::NSCandidate]
           def listen_specs: () -> Array[Hash[Symbol, untyped]]
         end

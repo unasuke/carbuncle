@@ -512,9 +512,11 @@ Web UI は別リポジトリ・別プロセスなので、この図には現れ�
 
 ### 6.2 並行性プリミティブ
 
+> **Phase 3 事実訂正 (ADR-028)**: 下記の `Async::IO::Socket` と §6.3 擬似コードは旧 `async-io` gem の API。実装 (Phase 3) では **素の Ruby socket を `Fiber.scheduler` 配下でそのまま使い** (`recvfrom` / `IO#wait_readable` / `accept` が透過的に yield する)、`Async::IO` は使わない。正は Phase 3 spec §6.1 と `lib/carbuncle/resolver/engines/fiber/*`。
+
 - ベースライブラリ: `async` gem (`Fiber.scheduler` 実装)
-- I/O: `Async::IO::Socket`
-- 待ち合わせ: `Async::Condition`, `Async::Queue`
+- I/O: 素の `UDPSocket` / `TCPServer` (scheduler が yield。旧 `Async::IO::Socket` は不使用)
+- 待ち合わせ: `Async::Condition`
 
 ### 6.3 1 クエリのフロー
 
@@ -891,6 +893,8 @@ resolver リポジトリが公開するのは、状態変更を伴う操作の�
 - このインターフェースは **意図的に小さく保つ**。リッチな問い合わせ (時系列、ログ検索など) は Web UI backend が telemetry DB を直接読んで実現し、IPC には載せない
 
 ### 8.3.1 Blocklist の取得とライフサイクル
+
+> **Phase 3 実装状況 (ADR-032)**: 本節の **ローカルファイル再読込** (起動時 + `refresh_interval` ポーリング + Control Plane `reload_policy`) は Phase 3 で両 Engine に実配線済み (`Shared::PolicyRefresh`、失敗時は直近 snapshot 保持)。一方 **URL からの HTTP コンディショナル取得** (`ETag` / `If-None-Match` / `FetchCache`) と Config の URL ソース対応は **Phase 4+ に送り**、Phase 3 では未配線 (`Pure::Policy::Fetcher` / `FetchCache` は存在するが呼ばれない)。以下の記述は最終形を表し、HTTP 取得部分は後続フェーズで満たす。
 
 - **取得タイミング**: resolver 起動時に 1 回、その後 `policy.refresh_interval` (デフォルト 24h) ごとに background fetch
 - **永続化**: ダウンロードした生ファイルは `policy.cache_dir` に URL のハッシュをファイル名として保存。次回起動時はまずこのキャッシュから snapshot を構築 → ネットワーク取得は別途裏で走らせる (起動時に upstream 死んでいても resolver は動く)
@@ -1709,6 +1713,52 @@ token 自体は `SecureRandom.hex(32)` (32 byte hex = 64 char) で Engine 起動
 
 **関連**: ADR-010 (Control Plane token + socket permission、上位方針)、Phase 2 spec §6.3 / Q4、`lib/carbuncle/resolver/engines/ractor/control_plane_ractor.rb` の `token_ok?`
 
+### ADR-028: FiberEngine の I/O = 素 socket + `Fiber.scheduler`
+
+**背景**: design doc §6.2/§6.3 の FiberEngine 擬似コードは旧 `async-io` gem の `Async::IO::Socket` / `Async::IO` を前提にしていたが、現行 `async` 2.x はこれを廃し、`Fiber.scheduler` 配下で **素の Ruby socket がそのまま協調的にノンブロッキング化**される方式に移行した。
+
+**決定**: FiberEngine は `async` gem を **reactor / scheduler の供給のみ**に使い、`UDPSocket` / `TCPServer` をそのまま使う。`recvfrom` / `IO#wait_readable` / `accept` 等が透過的に fiber を yield する。`Async::IO` 系は使わない。design doc §6.2/§6.3 の擬似コードは本 ADR で事実訂正されたものとして扱う (下記 §6 追補参照)。
+
+**根拠**: 依存を最小化 (async-io の追加依存を避ける) し、現行 async の標準作法に一致。Pi (aarch64) で `io-event` C 拡張の native build が通ることを Phase 3 着手時に確認。
+
+**関連**: Phase 3 spec §6.1、`lib/carbuncle/resolver/engines/fiber/*`
+
+### ADR-029: `async` gem 採用とバージョン固定
+
+**決定**: `async` を gemspec `add_dependency` で `~> 2.0` 悲観固定する (ractor-only 利用者にも入るが、FiberEngine が gem 同梱である以上正当)。async 2.x + `Fiber.scheduler` は十分枯れている前提で、design リスク表の「不可ならスケジューラ自作」フォールバックは発動しない (成熟度スパイクは Phase 3 完了基準に含めない)。
+
+**関連**: Phase 3 spec §4 / §6.1
+
+### ADR-030: FiberEngine の coalescing = `Async::Condition` ベース
+
+**決定**: FiberEngine の in-flight coalescing は単一スレッドの素 Hash + `Async::Condition` で実装する。`Cache#lookup` が `[:hit, entry]` / `[:wait, cond]` / `[:iterate]` を返し、leader が解決完了時に `cond.signal([:resolved, entry])`、失敗時に `[:failed]` を配る。RactorEngine の中央 CacheRactor の in-flight table と等価 (ADR-011)。conformance は「同一 key 同時 N 本で upstream iterate 1 本」で両 Engine + SyncDriver に課す。
+
+**根拠**: 単一スレッドなので `lookup` (get-miss → in-flight 登録) は await を挟まず race-free。Ractor の中央 Ractor 相当を fiber 内オブジェクトで再現できる。
+
+**関連**: ADR-011 (coalescing 上位方針)、Phase 3 spec §6.4、`test/engines/conformance/test_coalescing.rb`
+
+### ADR-031: telemetry / control plane / cache-write / token-bucket の Ractor/Fiber 共有コード抽出
+
+**決定**: Ractor/Fiber 双方が使うロジックを `Shared` へ抽出する:
+
+- `Shared::ControlPlane` — JSON-RPC handler / auth / token 照合 / dispatch / set_config / mask_secrets / control token 生成。副作用は **backend プロトコルオブジェクト** (`reload_policy` / `flush_cache` / `stats` / `engine_info` / `config_snapshot`) 越しに行い、Ractor 版 (`RactorBackend`、Ractor へ `<<`) と Fiber 版 (engine 直接呼び出し) を差し替える。
+- `Shared::CacheWrite` — NS RRset / 最終応答の cache-entry builder (SyncDriver / Iterator / FiberEngine 共通)。
+- `Shared::TokenBucket` — per-client rate limit (旧 `Engines::Ractor::TokenBucket` を移設、Ractor 側は定数エイリアス)。
+
+coalescing のメカニズムは Ractor (中央 Ractor) と Fiber (`Async::Condition`) で本質的に異なるため **抽出しない** (per-engine)。`ControlPlaneRactor` / `ractor/engine.rb` は Shared を呼ぶ薄いラッパ化し、既存挙動・テストを不変に保つ。
+
+**関連**: Phase 3 spec §6.7、`lib/carbuncle/resolver/shared/{control_plane,cache_write,token_bucket}.rb`
+
+### ADR-032: blocklist refresh = ローカルファイル再読込を両 Engine に配線
+
+**背景**: §8.3.1 を規定していたが、実装はどの Engine も実 refresh を配線しておらず、`PolicyGateRactor` の `:reload`/`:periodic_tick` は現 snapshot の再ブロードキャストのみ (no-op) だった。
+
+**決定**: refresh を **ローカル blocklist/allowlist ファイルの再読込 + `Pure::Policy.load` による snapshot 再構築 + アトミック差し替え**として両 Engine に実配線する (`Shared::PolicyRefresh.reload`、失敗時は直近 snapshot を保持する all-or-nothing)。`Config` に `policy_sources` / `policy_allowlist` / `policy_block_mode` を持たせて load 入力を replay する。RactorEngine は `PolicyGateRactor` の `:set_snapshot` 経路を実配線、FiberEngine は専用 Thread / 即時 `reload_policy` で `@policy_snapshot` を差し替える。
+
+**スコープ外 (Phase 4+ へ送る)**: URL からの取得 (`Pure::Policy::Fetcher` / `FetchCache` / ETag / If-None-Match) と Config の URL ソース対応。§8.3.1 の HTTP コンディショナル取得部分は Phase 4+ で満たす。
+
+**関連**: §8.3.1、Phase 3 spec §6.11、`lib/carbuncle/resolver/shared/policy_refresh.rb`、`test/shared/test_policy_refresh.rb`
+
 ---
 
 ## 14. 参考実装 / 仕様
@@ -1841,6 +1891,8 @@ Phase spec で大方針を覆す決定を入れたくなったら、それは本
 - [x] §9.5 Limits v0 (ADR-007)
 - [x] §13 ADR-007〜011 追加
 - [x] §16 Phase 別 spec の書き方規則
+- [x] §6 FiberEngine 実装 (Phase 3): 素 socket + `Fiber.scheduler` (ADR-028/029)、`Async::Condition` coalescing (ADR-030)、Ractor/Fiber 共有コード抽出 (ADR-031)、blocklist ローカル再読込の両 Engine 配線 (ADR-032)。conformance 3-way (sync/fiber/ractor) green
+- [x] §13 ADR-028〜032 追加
 
 ### 残課題 (Phase spec / 別検証で扱う)
 
@@ -1849,6 +1901,9 @@ Phase spec で大方針を覆す決定を入れたくなったら、それは本
 - [ ] Phase 0 完了後、Limits v0 の Ruby 定数化と effect closed set の RBS 化を Phase 1 spec へ持ち越す
 - [ ] Phase 2 spec で stats Hash / IPC method 引数・結果スキーマを確定し `control/openapi.yaml` を初版化
 - [ ] Telemetry の partition 管理実装場所 (resolver 内 vs systemd timer) を Phase 2 spec で決定
+- [ ] §8.3.1 の URL からの blocklist 取得 (`Fetcher` / `FetchCache` / ETag) と Config URL ソース対応 — Phase 4+ (ADR-032 でスコープ外と確定)
+- [ ] `/metrics` (Prometheus exporter) — Phase 4+ (Phase 3 spec で確定。両 Engine 共通機能として導入)
+- [ ] Phase 3 性能比較レポート (`docs/phase3-perf.md`) の Pi 実機実測 — 開発機計測で Phase 3 完了、Pi は申し送り
 
 ### 更新ルール (本書を変える人へ)
 

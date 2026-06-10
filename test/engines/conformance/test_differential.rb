@@ -4,23 +4,16 @@ require "test_helper"
 require "socket"
 require "securerandom"
 
-# Phase 1.5 spec §6.1 / Q9 / Q13 — Conformance differential test.
+# Phase 1.5 spec §6.1 / Phase 3 spec §7 — Conformance differential (policy
+# cases).
 #
-# Both drivers (Phase 0 SyncDriver and Phase 1 RactorEngine) must produce the
-# same rcode + AD bit for the spec's frozen CONFORMANCE_QUERIES.
-#
-# Scope note (carried into the spec as an implementation discovery): the
-# multi-step iterative resolution variants in CONFORMANCE_QUERIES (example.com
-# A, cname.example.com A, nonexistent.example.com A) require stub
-# authoritative port routing that differs between SyncDriver and RactorEngine
-# (SyncDriver has a port_for_ns subclass shim; RactorEngine's Iterator does
-# not yet accept the same routing override). Phase 1.5 covers the policy-
-# driven cases (blocked / allow / FORMERR) here, which do not depend on
-# upstream resolution. The upstream-resolution cases are exercised by
-# test/engines/ractor/test_engine_smoke.rb (RactorEngine) and rake e2e:dig
-# (SyncDriver) separately; full bytes-level equivalence between the two
-# drivers across the upstream-resolution variants is deferred to Phase 3
-# when the port routing override moves into Iterator proper.
+# All three drivers — Reference::SyncDriver, FiberEngine, and RactorEngine —
+# must produce the same rcode + AD bit for the policy-driven CONFORMANCE_QUERIES
+# (blocked / allow precedence / multi-question FORMERR). These cases do not
+# contact upstream, so no stub authoritative is needed here; the
+# upstream-resolution differential lives in test_upstream_differential.rb
+# (Phase 3 lifted the historical "deferred to Phase 3" scope note — the Iterator
+# already routes via AddrPort).
 class TestConformanceDifferential < Minitest::Test
   W = Carbuncle::Resolver::Pure::Wire
   P = Carbuncle::Resolver::Pure::Policy
@@ -28,11 +21,11 @@ class TestConformanceDifferential < Minitest::Test
   I = Carbuncle::Resolver::Pure::Iterative
   S = Carbuncle::Resolver::Shared
   R = Carbuncle::Resolver::Reference
-  E = Carbuncle::Resolver::Engines::Ractor
+  ER = Carbuncle::Resolver::Engines::Ractor
+  EF = Carbuncle::Resolver::Engines::Fiber
 
   ALLOW_IP = "198.51.100.7"
 
-  # Phase 1.5 spec §6.1 / Q13 — six conformance queries.
   POLICY_CASES = [
     {desc: "blocked -> NXDOMAIN", qname: "blocked.example.com.", qtype: W::TYPE[:A]},
     {desc: "allow precedence -> NOERROR", qname: "allow.example.com.", qtype: W::TYPE[:A]},
@@ -41,37 +34,41 @@ class TestConformanceDifferential < Minitest::Test
 
   def setup
     @sync_driver, @sync_port, @sync_thread = start_sync_driver
+    @fiber_engine, @fiber_port, @fiber_thread = start_fiber_engine
     @ractor_engine, @ractor_port, @ractor_thread = start_ractor_engine
   end
 
   def teardown
     @sync_driver&.stop
-    begin
-      @sync_thread&.join(3)
-    rescue
-      nil
-    end
+    join(@sync_thread)
+    @fiber_engine&.stop
+    join(@fiber_thread)
     @ractor_engine&.stop
-    begin
-      @ractor_thread&.join(3)
-    rescue
-      nil
-    end
+    join(@ractor_thread)
   end
 
   def test_policy_cases_match_across_drivers
     POLICY_CASES.each do |c|
-      sync_response = ask(@sync_port, c)
-      ractor_response = ask(@ractor_port, c)
+      sync = ask(@sync_port, c)
+      fiber = ask(@fiber_port, c)
+      ractor = ask(@ractor_port, c)
 
-      assert_equal sync_response.header.rcode, ractor_response.header.rcode,
-        "rcode mismatch for #{c[:desc]} — sync=#{sync_response.header.rcode}, ractor=#{ractor_response.header.rcode}"
-      assert_equal sync_response.header.ad, ractor_response.header.ad,
-        "AD bit mismatch for #{c[:desc]} — sync=#{sync_response.header.ad}, ractor=#{ractor_response.header.ad}"
+      [["fiber", fiber], ["ractor", ractor]].each do |label, resp|
+        assert_equal sync.header.rcode, resp.header.rcode,
+          "rcode mismatch for #{c[:desc]} — sync=#{sync.header.rcode}, #{label}=#{resp.header.rcode}"
+        assert_equal sync.header.ad, resp.header.ad,
+          "AD bit mismatch for #{c[:desc]} — sync=#{sync.header.ad}, #{label}=#{resp.header.ad}"
+      end
     end
   end
 
   private
+
+  def join(thread)
+    thread&.join(3)
+  rescue
+    nil
+  end
 
   def policy_snapshot
     P.build(
@@ -81,8 +78,6 @@ class TestConformanceDifferential < Minitest::Test
   end
 
   def root_hints
-    # Unused for policy-driven cases (no upstream contact happens), but
-    # both drivers require a non-empty list to construct State.
     [I::NSCandidate.new(
       name: "a.root-servers.test.",
       addr: IPAddr.new("127.0.0.1").freeze,
@@ -104,9 +99,26 @@ class TestConformanceDifferential < Minitest::Test
     [driver, driver.listen_port, thread]
   end
 
+  def start_fiber_engine
+    engine = EF::Engine.new(engine_config(port: pick_ephemeral_port, engine: "fiber", control_socket: nil))
+    port = engine.config.listen_specs.first[:port]
+    thread = Thread.new { engine.start }
+    wait_until { port_open_udp?(port) }
+    sleep 0.1
+    [engine, port, thread]
+  end
+
   def start_ractor_engine
     port = pick_ephemeral_port
-    config = Carbuncle::Resolver::Shared::Config.new(
+    engine = ER::Engine.new(engine_config(port: port, engine: "ractor", control_socket: "/tmp/carbuncle-conformance-#{port}.sock"))
+    thread = Thread.new { engine.start }
+    wait_until { port_open_udp?(port) }
+    sleep 0.1
+    [engine, port, thread]
+  end
+
+  def engine_config(port:, engine:, control_socket:)
+    S::Config.new(
       {},
       listen_specs: [{transport: :udp, host: "127.0.0.1", port: port}].freeze,
       limits: S::LIMITS_V0,
@@ -118,14 +130,9 @@ class TestConformanceDifferential < Minitest::Test
       cache_max_entries: 100,
       refresh_interval: 0,
       log_level: :error,
-      control_socket: "/tmp/carbuncle-conformance-#{port}.sock",
-      engine: "ractor"
+      control_socket: control_socket,
+      engine: engine
     )
-    engine = E::Engine.new(config)
-    thread = Thread.new { engine.start }
-    wait_until { port_open_udp?(port) }
-    sleep 0.1
-    [engine, port, thread]
   end
 
   def pick_ephemeral_port

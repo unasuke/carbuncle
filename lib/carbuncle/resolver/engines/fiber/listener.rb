@@ -1,0 +1,214 @@
+# frozen_string_literal: true
+
+require "socket"
+
+module Carbuncle
+  module Resolver
+    module Engines
+      module Fiber
+        # Phase 3 spec §6.9 — FiberEngine UDP/TCP listener.
+        #
+        # Owns one already-bound socket (built by the Engine so bind failures
+        # surface from #start). Runs under the fiber scheduler: IO#wait_readable
+        # yields cooperatively with a 0.5s poll so the loop can notice
+        # @engine.stopped? and exit when sockets are closed on shutdown. Each
+        # accepted query is serviced in its own fiber (task.async), so a slow
+        # upstream never blocks other clients.
+        #
+        # Feature parity with the RactorEngine Listener: per-client TokenBucket
+        # rate limit, query.received / query.resolved / query.blocked structured
+        # logs at the same levels with the same payload + query_log gate, and a
+        # telemetry row via Shared::TelemetryWriter.
+        class Listener
+          W = Carbuncle::Resolver::Pure::Wire
+          TW = Carbuncle::Resolver::Shared::TelemetryWriter
+
+          # Reply shape TelemetryWriter.build_query_row expects.
+          Reply = Data.define(:decision, :upstream, :cache, :dnssec_state, :rcode)
+
+          POLL_INTERVAL = 0.5
+
+          def initialize(engine:, id:, transport:, socket:, bucket_capacity: 10_000)
+            @engine = engine
+            @id = id
+            @transport = transport
+            @socket = socket
+            @bucket_capacity = bucket_capacity
+            @buckets = {} # client_addr String => Shared::TokenBucket
+          end
+
+          # @param task [Async::Task] parent task used to spawn per-query fibers
+          def run(task)
+            loop do
+              break if @engine.stopped?
+              begin
+                next unless @socket.wait_readable(POLL_INTERVAL)
+              rescue IOError, Errno::EBADF
+                break
+              end
+              if @transport == :udp
+                accept_udp(task)
+              else
+                accept_tcp(task)
+              end
+            rescue IOError, Errno::EBADF
+              break
+            end
+          ensure
+            begin
+              @socket.close
+            rescue
+              nil
+            end
+          end
+
+          private
+
+          def accept_udp(task)
+            packet, from = @socket.recvfrom_nonblock(65535)
+            recv_at = monotonic
+            client_addr = from[3]
+            return unless rate_ok?(client_addr, packet) { |refused| @socket.send(refused, 0, from[3], from[1]) }
+            task.async { respond_udp(packet, from, client_addr, recv_at) }
+          rescue IO::WaitReadable, IO::WaitWritable
+            nil
+          end
+
+          def accept_tcp(task)
+            conn = @socket.accept_nonblock(exception: false)
+            return if conn == :wait_readable || conn.nil?
+            recv_at = monotonic
+            task.async { respond_tcp(conn, recv_at) }
+          end
+
+          def respond_udp(packet, from, client_addr, recv_at)
+            query = decode(packet)
+            return if query.nil?
+            bytes, meta = @engine.iterator.handle(query)
+            @socket.send(bytes, 0, from[3], from[1])
+            after_send(query, meta, client_addr, recv_at, :udp)
+          rescue IOError, Errno::EBADF
+            nil
+          end
+
+          def respond_tcp(conn, recv_at)
+            client_addr = begin
+              conn.peeraddr[3]
+            rescue
+              nil
+            end
+            len_bytes = conn.read(2)
+            return if len_bytes.nil? || len_bytes.bytesize < 2
+            plen = len_bytes.unpack1("n")
+            return if plen > 65535
+            packet = conn.read(plen)
+            return if packet.nil? || packet.bytesize < plen
+            return unless rate_ok?(client_addr, packet) { |refused| write_tcp(conn, refused) }
+            query = decode(packet)
+            return if query.nil?
+            bytes, meta = @engine.iterator.handle(query)
+            write_tcp(conn, bytes)
+            after_send(query, meta, client_addr, recv_at, :tcp)
+          rescue IOError, Errno::EBADF
+            nil
+          ensure
+            begin
+              conn.close
+            rescue
+              nil
+            end
+          end
+
+          def write_tcp(conn, bytes)
+            conn.write([bytes.bytesize].pack("n") + bytes)
+          end
+
+          # Per-client TokenBucket rate limit. Returns true when allowed; on
+          # denial increments queries_rate_limited, emits query.rate_limited,
+          # and yields the REFUSED bytes to the caller-supplied sender.
+          def rate_ok?(client_addr, packet)
+            now = monotonic
+            bucket = @buckets.delete(client_addr) ||
+              Carbuncle::Resolver::Shared::TokenBucket.new(qps: @engine.limits.per_client_qps, burst: @engine.limits.per_client_burst, now: now)
+            allowed = bucket.consume(now)
+            @buckets[client_addr] = bucket
+            @buckets.shift while @buckets.size > @bucket_capacity
+            return true if allowed
+
+            @engine.incr(:queries_rate_limited)
+            @engine.log(:info, "query.rate_limited", client_addr: client_addr)
+            refused = build_refused(packet)
+            yield refused if refused
+            false
+          end
+
+          def build_refused(packet)
+            decoded = W.decode(packet)
+            response = Carbuncle::Resolver::Pure::Iterative.fail_response_for_query(decoded, :refused)
+            W.encode(response)
+          rescue
+            nil
+          end
+
+          def decode(packet)
+            W.decode(packet)
+          rescue W::DecodeError
+            nil
+          end
+
+          # query.received (debug) before dispatch + query.resolved/blocked
+          # (info) after send, then the telemetry row. Mirrors the RactorEngine
+          # Listener exactly (same names, levels, payload, query_log gate).
+          def after_send(query, meta, client_addr, recv_at, transport)
+            response_sent_at = monotonic
+            qq = query.questions.first
+            return unless qq
+
+            qlog = @engine.query_log
+            received_payload = {
+              listener_id: @id.to_s,
+              transport: transport,
+              client_addr: client_addr,
+              qtype: qq.qtype
+            }
+            received_payload[:qname] = qq.qname if qlog == :full
+            @engine.log(:debug, "query.received", **received_payload)
+
+            latency_ms = (response_sent_at - recv_at) * 1000.0
+            decision = meta[:decision]
+            if decision == "allow"
+              unless qlog == :blocked_only
+                @engine.log(:info, "query.resolved",
+                  qname: qq.qname, qtype: qq.qtype,
+                  decision: decision, cache: meta[:cache],
+                  rcode: meta[:rcode], latency_ms: latency_ms)
+              end
+            else
+              @engine.log(:info, "query.blocked",
+                qname: qq.qname, qtype: qq.qtype,
+                decision: decision, rcode: meta[:rcode])
+            end
+
+            reply = Reply.new(
+              decision: meta[:decision], upstream: meta[:upstream],
+              cache: meta[:cache], dnssec_state: meta[:dnssec_state], rcode: meta[:rcode]
+            )
+            row = TW.build_query_row(
+              qname: qq.qname, qtype: qq.qtype, client_addr: client_addr,
+              recv_at: recv_at, response_sent_at: response_sent_at, reply: reply
+            )
+            unless qlog == :blocked_only && TW.skip_for_blocked_only?(row)
+              @engine.incr(:queries_recorded)
+              @engine.incr(:"queries_decision_#{row[:decision]}") if row[:decision]
+              @engine.telemetry.record_query(row)
+            end
+          end
+
+          def monotonic
+            Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          end
+        end
+      end
+    end
+  end
+end

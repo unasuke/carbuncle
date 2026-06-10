@@ -1,0 +1,18 @@
+module Carbuncle
+  module Resolver
+    module Shared
+      class TokenBucket
+        attr_reader qps: Float
+        attr_reader burst: Float
+
+        @qps: Float
+        @burst: Float
+        @tokens: Float
+        @last_refill_at: Float
+
+        def initialize: (qps: Numeric, burst: Numeric, now: Float) -> void
+        def consume: (Float now) -> bool
+      end
+    end
+  end
+end

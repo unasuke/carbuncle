@@ -1,0 +1,62 @@
+module Carbuncle
+  module Resolver
+    module Engines
+      module Fiber
+        class Engine < Carbuncle::Resolver::Engines::Base
+          DEFAULT_CACHE_SIZE: Integer
+
+          attr_reader config: untyped
+          attr_reader policy_snapshot: Carbuncle::Resolver::Pure::Policy::Snapshot
+          attr_reader cache: Carbuncle::Resolver::Engines::Fiber::Cache?
+          attr_reader telemetry: Carbuncle::Resolver::Engines::Fiber::Telemetry?
+          attr_reader iterator: Carbuncle::Resolver::Engines::Fiber::Iterator?
+
+          @config: untyped
+          @counters: Hash[Symbol, Integer]
+          @stopped: bool
+          @started_at: Float?
+          @started_at_epoch_ms: Integer?
+          @policy_snapshot: Carbuncle::Resolver::Pure::Policy::Snapshot
+          @cache: Carbuncle::Resolver::Engines::Fiber::Cache?
+          @telemetry: Carbuncle::Resolver::Engines::Fiber::Telemetry?
+          @iterator: Carbuncle::Resolver::Engines::Fiber::Iterator?
+          @logger: Carbuncle::Resolver::Shared::JsonLogger?
+          @control: Carbuncle::Resolver::Engines::Fiber::ControlPlane?
+          @sockets: Array[untyped]
+
+          def initialize: (untyped config) -> void
+          def start: () -> void
+          def stop: () -> void
+          def stats: () -> Hash[Symbol, untyped]
+          def reload_policy: () -> void
+          def flush_cache: () -> void
+          def stopped?: () -> bool
+          def limits: () -> Carbuncle::Resolver::Shared::Limits
+          def root_hints: () -> Array[untyped]
+          def query_log: () -> Symbol
+          def incr: (Symbol key) -> Integer
+          def log: (Symbol level, String name, **untyped payload) -> void
+          def telemetry_event: (Symbol level, String name, Hash[Symbol, untyped] payload) -> void
+          def engine_info: () -> Hash[Symbol, untyped]
+          def config_snapshot: () -> Hash[untyped, untyped]
+
+          private
+          def build_listen_sockets: () -> void
+          def build_listen_socket: (Symbol transport, String host, Integer port) -> untyped
+          def should_refresh?: () -> bool
+          def refresh_loop: () -> void
+          def install_signal_traps: () -> void
+          def monotonic: () -> Float
+          def log_level: () -> Symbol
+          def cache_size: () -> Integer
+          def refresh_interval: () -> Integer
+          def listen_specs: () -> Array[Hash[Symbol, untyped]]
+          def telemetry_db_path: () -> String?
+          def telemetry_retention_days: () -> Integer
+          def control_socket: () -> String?
+          def control_token_file: () -> String?
+        end
+      end
+    end
+  end
+end

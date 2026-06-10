@@ -42,6 +42,10 @@ Gem::Specification.new do |spec|
   spec.add_dependency "logger", "~> 1.7"
   spec.add_dependency "json", "~> 2.7"
   spec.add_dependency "sqlite3", "~> 2.9"
+  # Phase 3 FiberEngine: async supplies the Fiber.scheduler / reactor. The
+  # engine uses plain Ruby sockets under the scheduler (no Async::IO). Pinned
+  # pessimistically; io-event (C ext) builds natively on aarch64 (Pi).
+  spec.add_dependency "async", "~> 2.0"
 
   # For more information and examples about making a new gem, check out our
   # guide at: https://bundler.io/guides/creating_gem.html

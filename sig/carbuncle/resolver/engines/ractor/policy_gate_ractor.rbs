@@ -5,7 +5,10 @@ module Carbuncle
         module PolicyGateRactor
           def self?.spawn: (
             initial_snapshot: Carbuncle::Resolver::Pure::Policy::Snapshot,
-            ?refresh_interval: Integer
+            ?refresh_interval: Integer,
+            ?reload_sources: Array[Hash[Symbol, untyped]]?,
+            ?reload_allowlist: Hash[Symbol, untyped]?,
+            ?reload_block_mode: Symbol?
           ) -> ::Ractor
         end
       end

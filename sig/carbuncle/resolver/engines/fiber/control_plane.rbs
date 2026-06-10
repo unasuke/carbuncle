@@ -1,0 +1,35 @@
+module Carbuncle
+  module Resolver
+    module Engines
+      module Fiber
+        class ControlPlane
+          POLL_INTERVAL: Float
+          GETS_TIMEOUT: Float
+
+          class Backend
+            @engine: untyped
+            def initialize: (untyped engine) -> void
+            def reload_policy: (untyped reason) -> void
+            def flush_cache: () -> void
+            def stats: () -> Hash[Symbol, untyped]
+            def engine_info: () -> Hash[Symbol, untyped]
+            def config_snapshot: () -> Hash[untyped, untyped]
+          end
+
+          @engine: untyped
+          @socket_path: String
+          @token: String?
+          @server: untyped
+
+          def initialize: (engine: untyped, socket_path: String, ?token: String?) -> void
+          def run: (untyped task) -> void
+          def stop: () -> void
+
+          private
+          def close: () -> void
+          def handle_conn: (untyped conn, untyped backend) -> void
+        end
+      end
+    end
+  end
+end

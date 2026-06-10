@@ -308,60 +308,15 @@ module Carbuncle
           end
 
           # Positive cache entry for a delegation NS RRset or NS address (A/AAAA)
-          # from a :cache_put effect. Positive-only.
+          # from a :cache_put effect. Delegates to Shared::CacheWrite (ADR-031).
           def self.build_ns_cache_entry(key, rrs, limits, now)
-            return nil if rrs.nil? || rrs.empty?
-            ttl = [rrs.map(&:ttl).min, limits.positive_max_ttl].min
-            Pure::Cache::Entry.new(
-              owner: key.name_lc,
-              type: key.qtype,
-              rdata: rrs,
-              ttl: ttl,
-              inserted_at: now,
-              dnssec_state: :indeterminate,
-              rrsig: nil,
-              negative: false,
-              negative_soa: nil
-            )
+            Carbuncle::Resolver::Shared::CacheWrite.ns_entry(key: key, rrs: rrs, limits: limits, now: now)
           end
 
           def self.build_cache_entry(query, response, limits, now)
-            return nil unless response.is_a?(Pure::Wire::Message)
-            q = query.questions.first
-            return nil unless q
-            rcode = response.header.rcode
-
-            if rcode == Pure::Wire::RCODE[:nxdomain] || (rcode == Pure::Wire::RCODE[:noerror] && response.answers.empty?)
-              soa = response.authority.find { |rr| rr.is_a?(Pure::Wire::RR::SOA) }
-              ttls = [limits.negative_max_ttl]
-              ttls << soa.minimum << soa.ttl if soa
-              Pure::Cache::Entry.new(
-                owner: q.qname,
-                type: q.qtype,
-                rdata: [].freeze,
-                ttl: ttls.min,
-                inserted_at: now,
-                dnssec_state: :indeterminate,
-                rrsig: nil,
-                # :nxdomain vs :nodata so a cached NODATA (NOERROR + no answer) is
-                # not reconstructed as NXDOMAIN on a later cache hit.
-                negative: (rcode == Pure::Wire::RCODE[:nxdomain]) ? :nxdomain : :nodata,
-                negative_soa: soa
-              )
-            elsif rcode == Pure::Wire::RCODE[:noerror] && !response.answers.empty?
-              ttl = [response.answers.map(&:ttl).min, limits.positive_max_ttl].min
-              Pure::Cache::Entry.new(
-                owner: q.qname,
-                type: q.qtype,
-                rdata: response.answers,
-                ttl: ttl,
-                inserted_at: now,
-                dnssec_state: :indeterminate,
-                rrsig: nil,
-                negative: false,
-                negative_soa: nil
-              )
-            end
+            Carbuncle::Resolver::Shared::CacheWrite.answer_entry(
+              question: query.questions.first, response: response, limits: limits, now: now
+            )
           end
         end
       end

@@ -1,0 +1,28 @@
+module Carbuncle
+  module Resolver
+    module Engines
+      module Fiber
+        class Telemetry
+          @db_path: String?
+          @retention_days: Integer
+          @db: untyped
+          @queue: untyped
+          @writer: Thread?
+          @rollup_timer: Thread?
+          @sweep_timer: Thread?
+
+          def initialize: (db_path: String?, retention_days: Integer) -> void
+          def enabled?: () -> bool
+          def start: () -> void
+          def record_query: (Hash[Symbol, untyped] row) -> void
+          def stop: () -> void
+
+          private
+          def writer_loop: () -> void
+          def rollup_loop: () -> void
+          def sweep_loop: () -> void
+        end
+      end
+    end
+  end
+end

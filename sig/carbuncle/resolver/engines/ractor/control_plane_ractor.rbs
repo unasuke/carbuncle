@@ -26,17 +26,6 @@ module Carbuncle
             Hash[Symbol, untyped],
             Hash[Symbol | String, untyped]
           ) -> Hash[Symbol, untyped]
-
-          def self?.process_set_config: (
-            Hash[String, untyped],
-            Hash[Symbol | String, untyped],
-            ::Ractor?,
-            untyped
-          ) -> Hash[Symbol, untyped]
-
-          def self?.deep_symbolize: (untyped) -> untyped
-          def self?.deep_diff_keys: (Hash[Symbol | String, untyped], Hash[Symbol | String, untyped]) -> Array[Symbol]
-          def self?.mask_secrets: (untyped) -> untyped
         end
       end
     end

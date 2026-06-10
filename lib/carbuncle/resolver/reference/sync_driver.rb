@@ -242,66 +242,19 @@ module Carbuncle
         end
 
         # Cache a delegation NS RRset or NS address (A/AAAA) from a :cache_put
-        # effect. Positive-only; TTL floored to the RRset minimum, capped at the
-        # positive ceiling.
+        # effect. Positive-only; entry built by Shared::CacheWrite (ADR-031).
         def cache_ns_rrset(key, rrs)
-          return if rrs.nil? || rrs.empty?
-          ttl = [rrs.map(&:ttl).min, @limits.positive_max_ttl].min
-          entry = Pure::Cache::Entry.new(
-            owner: key.name_lc,
-            type: key.qtype,
-            rdata: rrs,
-            ttl: ttl,
-            inserted_at: monotonic,
-            dnssec_state: :indeterminate,
-            rrsig: nil,
-            negative: false,
-            negative_soa: nil
-          )
-          @cache.put(key, entry)
+          entry = Shared::CacheWrite.ns_entry(key: key, rrs: rrs, limits: @limits, now: monotonic)
+          @cache.put(key, entry) if entry
         end
 
         def cache_put_from(state, response_message)
           q = state.client_query.questions.first
           key = Pure::Cache::Key.new(name_lc: state.qname, qtype: state.qtype, qclass: state.qclass)
-          rcode = response_message.header.rcode
-          now = monotonic
-
-          if rcode == Pure::Wire::RCODE[:nxdomain] || (rcode == Pure::Wire::RCODE[:noerror] && response_message.answers.empty?)
-            soa = response_message.authority.find { |rr| rr.is_a?(Pure::Wire::RR::SOA) }
-            ttl_candidates = [@limits.negative_max_ttl]
-            ttl_candidates << soa.minimum << soa.ttl if soa
-            ttl = ttl_candidates.min
-            entry = Pure::Cache::Entry.new(
-              owner: q.qname,
-              type: q.qtype,
-              rdata: [].freeze,
-              ttl: ttl,
-              inserted_at: now,
-              dnssec_state: :indeterminate,
-              rrsig: nil,
-              # :nxdomain vs :nodata so a cached NODATA (NOERROR + no answer) is
-              # not reconstructed as NXDOMAIN on a later cache hit.
-              negative: (rcode == Pure::Wire::RCODE[:nxdomain]) ? :nxdomain : :nodata,
-              negative_soa: soa
-            )
-            @cache.put(key, entry)
-          elsif rcode == Pure::Wire::RCODE[:noerror] && !response_message.answers.empty?
-            ttl = response_message.answers.map(&:ttl).min
-            ttl = [ttl, @limits.positive_max_ttl].min
-            entry = Pure::Cache::Entry.new(
-              owner: q.qname,
-              type: q.qtype,
-              rdata: response_message.answers,
-              ttl: ttl,
-              inserted_at: now,
-              dnssec_state: :indeterminate,
-              rrsig: nil,
-              negative: false,
-              negative_soa: nil
-            )
-            @cache.put(key, entry)
-          end
+          entry = Shared::CacheWrite.answer_entry(
+            question: q, response: response_message, limits: @limits, now: monotonic
+          )
+          @cache.put(key, entry) if entry
         end
       end
     end

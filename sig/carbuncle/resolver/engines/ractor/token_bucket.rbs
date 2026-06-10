@@ -2,18 +2,8 @@ module Carbuncle
   module Resolver
     module Engines
       module Ractor
-        class TokenBucket
-          attr_reader qps: Float
-          attr_reader burst: Float
-
-          @qps: Float
-          @burst: Float
-          @tokens: Float
-          @last_refill_at: Float
-
-          def initialize: (qps: Numeric, burst: Numeric, now: Float) -> void
-          def consume: (Float now) -> bool
-        end
+        # Phase 3 (ADR-031): alias to Shared::TokenBucket.
+        TokenBucket: singleton(Carbuncle::Resolver::Shared::TokenBucket)
       end
     end
   end

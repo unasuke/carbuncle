@@ -11,7 +11,7 @@ config_path = nil
 options = OptionParser.new do |o|
   o.banner = "usage: carbuncle-resolver [options]"
   o.on("--config PATH", "YAML config file") { |v| config_path = v }
-  o.on("--engine NAME", %w[ractor], "engine (ractor only in Phase 1)") { |v| overrides[:engine] = v }
+  o.on("--engine NAME", %w[ractor fiber], "engine (ractor | fiber)") { |v| overrides[:engine] = v }
   o.on("--listen HOST:PORT", "override listen") { |v| overrides[:listen] = v }
   o.on("--workers N", Integer, "workers per Listener") { |v| overrides[:workers] = v }
   o.on("--iterators N", Integer, "iterator count") { |v| overrides[:iterator_count] = v }
@@ -56,6 +56,8 @@ config = Carbuncle::Resolver::Shared::Config.build(raw, overrides: overrides.com
 engine = case config.engine
 when "ractor"
   Carbuncle::Resolver::Engines::Ractor::Engine.new(config)
+when "fiber"
+  Carbuncle::Resolver::Engines::Fiber::Engine.new(config)
 else
   abort "unsupported engine: #{config.engine.inspect}"
 end

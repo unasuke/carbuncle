@@ -1,0 +1,20 @@
+module Carbuncle
+  module Resolver
+    module Engines
+      module Fiber
+        class Iterator
+          @engine: untyped
+
+          def initialize: (engine: untyped) -> void
+          def handle: (untyped query) -> [ String, Hash[Symbol, untyped] ]
+
+          private
+          def run_state_machine: (untyped query) -> [ untyped, Hash[Symbol, untyped] ]
+          def unwrap_addr: (untyped addr) -> Array[untyped]
+          def udp_send_recv: (untyped addr, String packet, Integer timeout_ms) -> String?
+          def monotonic: () -> Float
+        end
+      end
+    end
+  end
+end

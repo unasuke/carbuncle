@@ -17,9 +17,18 @@ class StubAuthoritative
     @tcp_socks = {}
     @ports = {}
     @stop = false
+    @query_count = 0
+    @query_count_mutex = Mutex.new
   end
 
   attr_reader :ports
+
+  # Total number of queries the stub has answered across all zones. Used by the
+  # 3-way coalescing conformance test to confirm concurrent client queries
+  # collapse to a bounded number of upstream queries (Phase 3 spec §7).
+  def query_count
+    @query_count_mutex.synchronize { @query_count }
+  end
 
   def start
     @zones.each do |zone|
@@ -116,6 +125,7 @@ class StubAuthoritative
     query = W.decode(packet)
     q = query.questions.first
     qname_lc = q.qname.downcase
+    @query_count_mutex.synchronize { @query_count += 1 }
 
     answers = []
     authority = []

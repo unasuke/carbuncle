@@ -30,6 +30,9 @@ module Carbuncle
     module Engines
       module Ractor
       end
+
+      module Fiber
+      end
     end
   end
 end
@@ -40,6 +43,10 @@ require_relative "carbuncle/resolver/shared/contract"
 require_relative "carbuncle/resolver/shared/telemetry_db"
 require_relative "carbuncle/resolver/shared/telemetry_summary"
 require_relative "carbuncle/resolver/shared/telemetry_writer"
+require_relative "carbuncle/resolver/shared/token_bucket"
+require_relative "carbuncle/resolver/shared/cache_write"
+require_relative "carbuncle/resolver/shared/control_plane"
+require_relative "carbuncle/resolver/shared/policy_refresh"
 require_relative "carbuncle/resolver/pure/wire/message"
 require_relative "carbuncle/resolver/pure/wire/edns"
 require_relative "carbuncle/resolver/pure/wire/dnssec_rr"
@@ -69,4 +76,10 @@ require_relative "carbuncle/resolver/engines/ractor/listener"
 require_relative "carbuncle/resolver/engines/ractor/supervisor"
 require_relative "carbuncle/resolver/engines/ractor/control_plane_ractor"
 require_relative "carbuncle/resolver/engines/ractor/engine"
+require_relative "carbuncle/resolver/engines/fiber/cache"
+require_relative "carbuncle/resolver/engines/fiber/telemetry"
+require_relative "carbuncle/resolver/engines/fiber/iterator"
+require_relative "carbuncle/resolver/engines/fiber/listener"
+require_relative "carbuncle/resolver/engines/fiber/control_plane"
+require_relative "carbuncle/resolver/engines/fiber/engine"
 require_relative "carbuncle/resolver/shared/config"

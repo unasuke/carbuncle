@@ -1,0 +1,15 @@
+module Carbuncle
+  module Resolver
+    module Shared
+      module PolicyRefresh
+        def self?.reload: (
+          sources: Array[Hash[Symbol, untyped]]?,
+          allowlist: Hash[Symbol, untyped]?,
+          block_mode: Symbol,
+          prior: Carbuncle::Resolver::Pure::Policy::Snapshot,
+          ?logger: untyped
+        ) -> Carbuncle::Resolver::Pure::Policy::Snapshot
+      end
+    end
+  end
+end

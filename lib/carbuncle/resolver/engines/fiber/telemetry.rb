@@ -1,0 +1,105 @@
+# frozen_string_literal: true
+
+module Carbuncle
+  module Resolver
+    module Engines
+      module Fiber
+        # Phase 3 spec §6.6 — telemetry SQLite writer for FiberEngine.
+        #
+        # The sqlite3 C extension does synchronous I/O that the fiber scheduler
+        # cannot yield, so a write would block the whole event loop. Following
+        # the RactorEngine ADR-026 shape, the TelemetryDB is owned by a
+        # dedicated writer Thread; fibers push rows onto a Thread::Queue and
+        # return immediately. Two timer Threads issue the periodic rollup
+        # (60s, ADR-024) and retention sweep (3600s, ADR-023).
+        #
+        # When db_path is nil the whole thing is inert (record_query is a no-op),
+        # exactly like the RactorEngine with telemetry disabled.
+        class Telemetry
+          def initialize(db_path:, retention_days:)
+            @db_path = db_path
+            @retention_days = retention_days
+            @db = nil
+            @queue = nil
+            @writer = nil
+            @rollup_timer = nil
+            @sweep_timer = nil
+          end
+
+          def enabled?
+            !@db_path.nil?
+          end
+
+          def start
+            return unless enabled?
+            @db = Carbuncle::Resolver::Shared::TelemetryDB.new(path: @db_path, retention_days: @retention_days)
+            @queue = Thread::Queue.new
+            @writer = Thread.new { writer_loop }
+            @rollup_timer = Thread.new { rollup_loop }
+            @sweep_timer = Thread.new { sweep_loop }
+          end
+
+          # Fiber-side enqueue: O(1), never blocks the event loop on SQLite.
+          def record_query(row)
+            @queue&.push([:db_write, row])
+          end
+
+          def stop
+            [@rollup_timer, @sweep_timer].each do |t|
+              t&.kill
+            rescue
+              nil
+            end
+            if @writer && @queue
+              @queue.push(:__stop__)
+              begin
+                @writer.join(2)
+              rescue
+                nil
+              end
+            end
+            @db&.close
+          end
+
+          private
+
+          def writer_loop
+            loop do
+              msg = @queue.pop
+              break if msg == :__stop__
+              begin
+                case msg.first
+                when :db_write then @db.insert_query(msg[1])
+                when :rollup then @db.rollup_hour(msg[1], provisional: msg[2])
+                when :sweep then @db.drop_old_partitions(Time.now)
+                end
+              rescue => e
+                warn "[fiber telemetry writer] #{e.class}: #{e.message}"
+              end
+            end
+          end
+
+          def rollup_loop
+            loop do
+              sleep 60
+              now_ms = (Time.now.to_f * 1000).to_i
+              hour_ms = now_ms - (now_ms % 3_600_000)
+              @queue.push([:rollup, hour_ms, true])
+            rescue
+              break
+            end
+          end
+
+          def sweep_loop
+            loop do
+              sleep 3600
+              @queue.push([:sweep])
+            rescue
+              break
+            end
+          end
+        end
+      end
+    end
+  end
+end

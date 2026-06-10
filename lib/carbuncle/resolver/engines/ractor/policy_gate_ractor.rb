@@ -33,8 +33,15 @@ module Carbuncle
           #   interprets internally (see Engine wiring). Phase 1 keeps this
           #   minimal: no periodic fetch when fetch_strategy is nil.
           # @return [::Ractor]
-          def self.spawn(initial_snapshot:, refresh_interval: 86400)
-            ::Ractor.new(initial_snapshot, refresh_interval, name: "policy_gate") do |snap, interval|
+          # @param reload_sources [Array<Hash>, nil] Pure::Policy.load sources to
+          #   replay on :reload / :periodic_tick (ADR-032). nil keeps the
+          #   pre-Phase-3 behavior (re-broadcast the current snapshot, no reload).
+          # @param reload_allowlist [Hash, nil]
+          # @param reload_block_mode [Symbol, nil]
+          def self.spawn(initial_snapshot:, refresh_interval: 86400, reload_sources: nil, reload_allowlist: nil, reload_block_mode: nil)
+            reload_sources = ::Ractor.make_shareable(reload_sources) if reload_sources
+            reload_allowlist = ::Ractor.make_shareable(reload_allowlist) if reload_allowlist
+            ::Ractor.new(initial_snapshot, refresh_interval, reload_sources, reload_allowlist, reload_block_mode, name: "policy_gate") do |snap, interval, rsources, rallowlist, rblock_mode|
               current = snap
               iterators = []
               ticker_thread = nil
@@ -69,8 +76,15 @@ module Carbuncle
                   requester = msg[1]
                   requester << current
                 when :reload, :periodic_tick
-                  # Phase 1 minimum: emit reload event; actual HTTP-fetch wiring
-                  # is done by Engine handing a fetched Snapshot via `:set_snapshot`.
+                  # Phase 3 (ADR-032): re-read the local blocklist/allowlist
+                  # files and rebuild the snapshot. When no reload sources were
+                  # configured, fall back to the pre-Phase-3 behavior of simply
+                  # re-broadcasting the current snapshot.
+                  if rsources
+                    current = Carbuncle::Resolver::Shared::PolicyRefresh.reload(
+                      sources: rsources, allowlist: rallowlist, block_mode: rblock_mode, prior: current
+                    )
+                  end
                   iterators.each { |r| r << [:snapshot, current] }
                 when :set_snapshot
                   current = msg[1]

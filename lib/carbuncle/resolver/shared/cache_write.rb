@@ -1,0 +1,95 @@
+# frozen_string_literal: true
+
+module Carbuncle
+  module Resolver
+    module Shared
+      # Phase 3 (ADR-031) — canonical cache-entry builders shared by the
+      # Reference SyncDriver, the RactorEngine Iterator, and the FiberEngine
+      # iterator. Each driver previously carried an identical copy of this
+      # logic (cache_ns_rrset / cache_put_from in SyncDriver,
+      # build_ns_cache_entry / build_cache_entry in Iterator). The builders
+      # return a Pure::Cache::Entry (or nil when nothing should be cached); the
+      # caller owns Key construction and the actual put, because the Key's
+      # name_lc differs between callers (final qname) from the Entry owner
+      # (original client qname) on CNAME chains — a pre-existing quirk preserved
+      # here.
+      module CacheWrite
+        module_function
+
+        # Positive cache entry for a delegation NS RRset or NS address (A/AAAA)
+        # from a :cache_put effect. Positive-only; TTL floored to the RRset
+        # minimum, capped at the positive ceiling.
+        #
+        # @param key [Pure::Cache::Key] owner/type for the entry
+        # @param rrs [Array<Pure::Wire::RR>] the RRset to cache
+        # @param limits [Shared::Limits]
+        # @param now [Float] monotonic seconds
+        # @return [Pure::Cache::Entry, nil] nil when rrs is empty
+        def ns_entry(key:, rrs:, limits:, now:)
+          return nil if rrs.nil? || rrs.empty?
+          ttl = [rrs.map(&:ttl).min, limits.positive_max_ttl].min
+          Pure::Cache::Entry.new(
+            owner: key.name_lc,
+            type: key.qtype,
+            rdata: rrs,
+            ttl: ttl,
+            inserted_at: now,
+            dnssec_state: :indeterminate,
+            rrsig: nil,
+            negative: false,
+            negative_soa: nil
+          )
+        end
+
+        # Cache entry for a final response Message (positive or negative).
+        # Negative (NXDOMAIN / NODATA) entries floor the TTL to the SOA MINIMUM
+        # / SOA TTL / negative ceiling; positive entries floor to the answer
+        # RRset minimum capped at the positive ceiling. The :nxdomain vs :nodata
+        # distinction is preserved so a cached NODATA (NOERROR + no answer) is
+        # not reconstructed as NXDOMAIN on a later cache hit.
+        #
+        # @param question [Pure::Wire::Question] the client query's first
+        #   question (supplies the entry owner name/type)
+        # @param response [Object] the response Message (or non-Message → nil)
+        # @param limits [Shared::Limits]
+        # @param now [Float] monotonic seconds
+        # @return [Pure::Cache::Entry, nil] nil when the response is not cacheable
+        def answer_entry(question:, response:, limits:, now:)
+          return nil unless response.is_a?(Pure::Wire::Message)
+          return nil if question.nil?
+          rcode = response.header.rcode
+
+          if rcode == Pure::Wire::RCODE[:nxdomain] || (rcode == Pure::Wire::RCODE[:noerror] && response.answers.empty?)
+            soa = response.authority.find { |rr| rr.is_a?(Pure::Wire::RR::SOA) }
+            ttls = [limits.negative_max_ttl]
+            ttls << soa.minimum << soa.ttl if soa
+            Pure::Cache::Entry.new(
+              owner: question.qname,
+              type: question.qtype,
+              rdata: [].freeze,
+              ttl: ttls.min,
+              inserted_at: now,
+              dnssec_state: :indeterminate,
+              rrsig: nil,
+              negative: (rcode == Pure::Wire::RCODE[:nxdomain]) ? :nxdomain : :nodata,
+              negative_soa: soa
+            )
+          elsif rcode == Pure::Wire::RCODE[:noerror] && !response.answers.empty?
+            ttl = [response.answers.map(&:ttl).min, limits.positive_max_ttl].min
+            Pure::Cache::Entry.new(
+              owner: question.qname,
+              type: question.qtype,
+              rdata: response.answers,
+              ttl: ttl,
+              inserted_at: now,
+              dnssec_state: :indeterminate,
+              rrsig: nil,
+              negative: false,
+              negative_soa: nil
+            )
+          end
+        end
+      end
+    end
+  end
+end

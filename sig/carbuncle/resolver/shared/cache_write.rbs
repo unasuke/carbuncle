@@ -1,0 +1,10 @@
+module Carbuncle
+  module Resolver
+    module Shared
+      module CacheWrite
+        def self.ns_entry: (key: untyped, rrs: untyped, limits: untyped, now: Float) -> untyped
+        def self.answer_entry: (question: untyped, response: untyped, limits: untyped, now: Float) -> untyped
+      end
+    end
+  end
+end

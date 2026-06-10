@@ -25,6 +25,9 @@ module Carbuncle
         attr_reader telemetry_retention_days: Integer
         attr_reader query_log: Symbol
         attr_reader control_token_file: String?
+        attr_reader policy_sources: Array[Hash[Symbol, untyped]]?
+        attr_reader policy_allowlist: Hash[Symbol, untyped]?
+        attr_reader policy_block_mode: Symbol?
 
         def initialize: (
           Hash[Symbol, untyped],
@@ -43,7 +46,10 @@ module Carbuncle
           ?telemetry_db_path: String?,
           ?telemetry_retention_days: Integer,
           ?query_log: Symbol,
-          ?control_token_file: String?
+          ?control_token_file: String?,
+          ?policy_sources: Array[Hash[Symbol, untyped]]?,
+          ?policy_allowlist: Hash[Symbol, untyped]?,
+          ?policy_block_mode: Symbol?
         ) -> void
 
         class ValidationError < StandardError
@@ -57,7 +63,7 @@ module Carbuncle
         def self.build_listen_specs: (Hash[Symbol, untyped], Hash[Symbol, untyped]) -> Array[Hash[Symbol, untyped]]
         def self.parse_listen_entry: (Symbol, String) -> Array[Hash[Symbol, untyped]]
         def self.build_limits: (Hash[Symbol, untyped], Hash[Symbol, untyped]) -> Carbuncle::Resolver::Shared::Limits
-        def self.build_initial_snapshot: (Hash[Symbol, untyped], Hash[Symbol, untyped]) -> Carbuncle::Resolver::Pure::Policy::Snapshot
+        def self.policy_load_inputs: (Hash[Symbol, untyped], Hash[Symbol, untyped]) -> Hash[Symbol, untyped]
         def self.normalize_blocklist_sources: (untyped entries) -> Array[Hash[Symbol, untyped]]
         def self.build_root_hints: (Hash[Symbol, untyped], Hash[Symbol, untyped]) -> Array[Carbuncle::Resolver::Pure::Iterative::NSCandidate]
         def self.stringify_keys: (untyped) -> untyped

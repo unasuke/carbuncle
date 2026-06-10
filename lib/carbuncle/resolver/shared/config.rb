@@ -25,13 +25,14 @@ module Carbuncle
           :iterator_count, :workers_per_listener, :worker_local_size,
           :cache_max_entries, :refresh_interval, :log_level, :control_socket,
           :engine, :telemetry_db_path, :telemetry_retention_days, :query_log,
-          :control_token_file
+          :control_token_file, :policy_sources, :policy_allowlist, :policy_block_mode
 
         def initialize(raw, listen_specs:, limits:, initial_snapshot:, root_hints:,
           iterator_count:, workers_per_listener:, worker_local_size:,
           cache_max_entries:, refresh_interval:, log_level:, control_socket:, engine:,
           telemetry_db_path: nil, telemetry_retention_days: 30, query_log: :blocked_only,
-          control_token_file: nil)
+          control_token_file: nil, policy_sources: nil, policy_allowlist: nil,
+          policy_block_mode: nil)
           @raw = raw
           @listen_specs = listen_specs.freeze
           @limits = limits
@@ -49,6 +50,12 @@ module Carbuncle
           @telemetry_retention_days = telemetry_retention_days
           @query_log = query_log.to_sym
           @control_token_file = control_token_file
+          # Phase 3 (ADR-032): the inputs to Pure::Policy.load, carried so a
+          # blocklist refresh can replay the local-file load. nil when the
+          # Config was built directly with an in-memory initial_snapshot.
+          @policy_sources = policy_sources
+          @policy_allowlist = policy_allowlist
+          @policy_block_mode = policy_block_mode
         end
 
         class ValidationError < StandardError
@@ -61,7 +68,7 @@ module Carbuncle
         end
 
         SCHEMA = Ractor.make_shareable({
-          engine: {required: false, type: String, in: %w[ractor]},
+          engine: {required: false, type: String, in: %w[ractor fiber]},
           listen: {required: false, type: Hash},
           cache: {required: false, type: Hash},
           policy: {required: false, type: Hash},
@@ -117,7 +124,8 @@ module Carbuncle
           control_block = hash[:control] || {}
 
           limits = build_limits(limits_block, overrides)
-          initial_snapshot = build_initial_snapshot(policy_block, overrides)
+          policy_inputs = policy_load_inputs(policy_block, overrides)
+          initial_snapshot = Carbuncle::Resolver::Pure::Policy.load(**policy_inputs)
           root_hints = build_root_hints(hash[:upstream] || {}, overrides)
 
           telemetry_block = hash[:telemetry] || {}
@@ -139,7 +147,10 @@ module Carbuncle
             telemetry_db_path: overrides[:telemetry_db_path] || telemetry_block[:db_path],
             telemetry_retention_days: telemetry_block[:retention_days] || 30,
             query_log: (overrides[:query_log] || logging_block[:query_log] || "blocked_only").to_sym,
-            control_token_file: overrides[:control_token_file] || control_block[:token_file]
+            control_token_file: overrides[:control_token_file] || control_block[:token_file],
+            policy_sources: policy_inputs[:sources],
+            policy_allowlist: policy_inputs[:allowlist],
+            policy_block_mode: policy_inputs[:block_mode]
           )
         end
 
@@ -166,7 +177,10 @@ module Carbuncle
           Carbuncle::Resolver::Shared::Limits.new(**base.to_h.merge(limits_block))
         end
 
-        def self.build_initial_snapshot(policy_block, overrides)
+        # Phase 3 (ADR-032): compute the inputs to Pure::Policy.load once so they
+        # can both build the initial snapshot and be carried on the Config for
+        # later refreshes. Returns {sources:, allowlist:, block_mode:}.
+        def self.policy_load_inputs(policy_block, overrides)
           sources =
             if overrides[:blocklists]
               normalize_blocklist_sources(overrides[:blocklists])
@@ -182,7 +196,7 @@ module Carbuncle
             allowlist = {path: policy_block[:allowlist_file]}
           end
           block_mode = (overrides[:block_mode] || policy_block[:block_mode] || "nxdomain").to_sym
-          Carbuncle::Resolver::Pure::Policy.load(sources: sources, allowlist: allowlist, block_mode: block_mode)
+          {sources: sources, allowlist: allowlist, block_mode: block_mode}
         end
 
         # Normalize blocklist entries (from YAML `policy.blocklists` or the CLI

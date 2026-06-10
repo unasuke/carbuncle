@@ -73,7 +73,10 @@ module Carbuncle
 
             policy_gate = Carbuncle::Resolver::Engines::Ractor::PolicyGateRactor.spawn(
               initial_snapshot: initial_snapshot,
-              refresh_interval: refresh_interval
+              refresh_interval: refresh_interval,
+              reload_sources: policy_reload_sources,
+              reload_allowlist: policy_reload_allowlist,
+              reload_block_mode: policy_reload_block_mode
             )
             @ractors[:policy_gate] = policy_gate
 
@@ -354,6 +357,21 @@ module Carbuncle
             @config.initial_snapshot
           end
 
+          # Phase 3 (ADR-032): blocklist refresh inputs. nil when the Config was
+          # built directly with an in-memory snapshot (most tests) — then
+          # PolicyGateRactor keeps its pre-Phase-3 re-broadcast behavior.
+          def policy_reload_sources
+            @config.respond_to?(:policy_sources) ? @config.policy_sources : nil
+          end
+
+          def policy_reload_allowlist
+            @config.respond_to?(:policy_allowlist) ? @config.policy_allowlist : nil
+          end
+
+          def policy_reload_block_mode
+            @config.respond_to?(:policy_block_mode) ? @config.policy_block_mode : nil
+          end
+
           def root_hints
             @config.root_hints
           end
@@ -382,29 +400,14 @@ module Carbuncle
             @config.respond_to?(:control_socket) ? @config.control_socket : nil
           end
 
-          # Phase 2 spec §6.3 / ADR-025 — generate a 64-char hex token at
-          # startup and persist to control.token_file with mode 0640 so the
-          # operator (and carbuncle-web running as a group member) can read it.
-          # If config.control_token_file is nil, token is generated but not
-          # persisted (useful in tests where /run/carbuncle is not writable).
+          # Phase 2 spec §6.3 / ADR-025 — generate + persist the control token.
+          # Phase 3 (ADR-031): the implementation moved to
+          # Shared::ControlPlane.generate_and_write_token so both engines share
+          # it. A nil control_token_file generates without persisting.
           # @return [String]
           def generate_and_write_control_token
-            token = SecureRandom.hex(32)
             path = @config.respond_to?(:control_token_file) ? @config.control_token_file : nil
-            if path
-              begin
-                FileUtils.mkdir_p(File.dirname(path))
-                File.binwrite(path, token + "\n")
-                begin
-                  File.chmod(0o640, path)
-                rescue
-                  nil
-                end
-              rescue => e
-                warn "[engine] failed to write control token to #{path}: #{e.class}: #{e.message}"
-              end
-            end
-            token
+            Carbuncle::Resolver::Shared::ControlPlane.generate_and_write_token(path)
           end
         end
       end

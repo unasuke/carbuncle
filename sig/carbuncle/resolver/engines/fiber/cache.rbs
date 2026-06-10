@@ -1,0 +1,23 @@
+module Carbuncle
+  module Resolver
+    module Engines
+      module Fiber
+        class Cache
+          @capacity: Integer
+          @lru: Carbuncle::Resolver::Pure::Cache::LRU
+          @in_flight: Hash[untyped, untyped]
+
+          def initialize: (capacity: Integer) -> void
+          def get: (untyped key, now: Float) -> untyped
+          def store: (untyped key, untyped entry) -> untyped
+          def closest_delegation: (qname: String, qclass: Integer, now: Float) -> untyped
+          def size: () -> Integer
+          def flush!: () -> void
+          def lookup: (untyped key, now: Float) -> Array[untyped]
+          def resolve: (untyped key, untyped entry) -> void
+          def fail: (untyped key) -> void
+        end
+      end
+    end
+  end
+end
