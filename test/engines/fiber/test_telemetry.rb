@@ -40,6 +40,7 @@ class TestFiberTelemetry < Minitest::Test
     refute_empty host_rows, "expected a row for host.example.com."
     assert_equal "allow", host_rows.first["decision"]
     assert_equal Carbuncle::Resolver::Pure::Wire::TYPE[:A], host_rows.first["qtype"]
+    assert_equal "fiber", host_rows.first["engine"], "FiberEngine must stamp engine='fiber'"
   end
 
   private

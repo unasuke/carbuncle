@@ -3,6 +3,7 @@ module Carbuncle
     module Engines
       module Ractor
         class Engine < Carbuncle::Resolver::Engines::Base
+          NAME: String
           DEFAULT_ITERATOR_FACTOR: Integer
           DEFAULT_LISTENER_WORKERS_PER_LISTENER: untyped
           DEFAULT_WL_CACHE_SIZE: Integer

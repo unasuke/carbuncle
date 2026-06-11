@@ -195,7 +195,8 @@ module Carbuncle
             )
             row = TW.build_query_row(
               qname: qq.qname, qtype: qq.qtype, client_addr: client_addr,
-              recv_at: recv_at, response_sent_at: response_sent_at, reply: reply
+              recv_at: recv_at, response_sent_at: response_sent_at, reply: reply,
+              engine: @engine.class::NAME
             )
             unless qlog == :blocked_only && TW.skip_for_blocked_only?(row)
               @engine.incr(:queries_recorded)

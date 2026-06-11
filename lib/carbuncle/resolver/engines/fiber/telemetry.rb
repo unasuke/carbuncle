@@ -16,9 +16,10 @@ module Carbuncle
         # When db_path is nil the whole thing is inert (record_query is a no-op),
         # exactly like the RactorEngine with telemetry disabled.
         class Telemetry
-          def initialize(db_path:, retention_days:)
+          def initialize(db_path:, retention_days:, engine_name:)
             @db_path = db_path
             @retention_days = retention_days
+            @engine_name = engine_name
             @db = nil
             @queue = nil
             @writer = nil
@@ -70,7 +71,7 @@ module Carbuncle
               begin
                 case msg.first
                 when :db_write then @db.insert_query(msg[1])
-                when :rollup then @db.rollup_hour(msg[1], provisional: msg[2])
+                when :rollup then @db.rollup_hour(msg[1], provisional: msg[2], engine: @engine_name)
                 when :sweep then @db.drop_old_partitions(Time.now)
                 end
               rescue => e

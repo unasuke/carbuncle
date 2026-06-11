@@ -64,7 +64,7 @@ class TestTelemetryDB < Minitest::Test
     @db.insert_query(sample_row(ts: hour + 180, decision: "block_nxdomain", cache: "miss", latency_ms: 0.4))
     @db.insert_query(sample_row(ts: hour + 240, decision: "allow", cache: "hit", latency_ms: 0.1))
 
-    @db.rollup_hour(hour_ms, provisional: false)
+    @db.rollup_hour(hour_ms, provisional: false, engine: "ractor")
 
     row = raw_stats_hourly(hour_ms)
     assert_equal hour_ms, row["hour"]
@@ -84,7 +84,7 @@ class TestTelemetryDB < Minitest::Test
     @db.insert_query(sample_row(ts: hour + 60, decision: "block_nxdomain", cache: "miss", latency_ms: 0.5))
     @db.insert_query(sample_row(ts: hour + 120, decision: "block_refused", cache: "miss", latency_ms: 0.4))
 
-    @db.rollup_hour(hour_ms, provisional: false, extra_total: 998)
+    @db.rollup_hour(hour_ms, provisional: false, extra_total: 998, engine: "ractor")
 
     row = raw_stats_hourly(hour_ms)
     assert_equal 1000, row["total"], "extra_total + partition count"
@@ -97,13 +97,13 @@ class TestTelemetryDB < Minitest::Test
     hour_ms = (hour.to_f * 1000).to_i
 
     @db.insert_query(sample_row(ts: hour + 60, decision: "allow", cache: "miss", latency_ms: 1.0))
-    @db.rollup_hour(hour_ms, provisional: true)
+    @db.rollup_hour(hour_ms, provisional: true, engine: "ractor")
     row1 = raw_stats_hourly(hour_ms)
     assert_equal 1, row1["total"]
     assert_equal 1, row1["provisional"]
 
     @db.insert_query(sample_row(ts: hour + 120, decision: "allow", cache: "miss", latency_ms: 2.0))
-    @db.rollup_hour(hour_ms, provisional: false)
+    @db.rollup_hour(hour_ms, provisional: false, engine: "ractor")
     row2 = raw_stats_hourly(hour_ms)
     assert_equal 2, row2["total"]
     assert_equal 0, row2["provisional"]
@@ -114,7 +114,7 @@ class TestTelemetryDB < Minitest::Test
     hour = Time.utc(2026, 5, 23, 12, 0, 0)
     hour_ms = (hour.to_f * 1000).to_i
 
-    @db.rollup_hour(hour_ms, provisional: false)
+    @db.rollup_hour(hour_ms, provisional: false, engine: "ractor")
     row = raw_stats_hourly(hour_ms)
     assert_equal hour_ms, row["hour"]
     assert_equal 0, row["total"]
@@ -161,6 +161,67 @@ class TestTelemetryDB < Minitest::Test
     end
   end
 
+  # Phase 3 — engine column.
+
+  def test_insert_query_records_engine
+    @db.insert_query(sample_row(ts: Time.utc(2026, 5, 23, 12, 0, 0), engine: "fiber"))
+    rows = raw_query_rows("queries_20260523")
+    assert_equal ["fiber"], rows.map { |r| r["engine"] }
+  end
+
+  def test_migrates_pre_engine_partition_backfilling_ractor
+    # Simulate a partition created before the engine column existed.
+    raw = SQLite3::Database.new(@path)
+    raw.execute(<<~SQL)
+      CREATE TABLE queries_20260523 (
+        ts INTEGER NOT NULL, client TEXT NOT NULL, qname TEXT NOT NULL, qtype INTEGER NOT NULL,
+        decision TEXT NOT NULL, upstream TEXT, cache TEXT NOT NULL, latency_ms REAL NOT NULL,
+        dnssec_state TEXT, rcode INTEGER NOT NULL )
+    SQL
+    raw.execute(
+      "INSERT INTO queries_20260523 (ts,client,qname,qtype,decision,upstream,cache,latency_ms,dnssec_state,rcode) " \
+        "VALUES (?,?,?,?,?,?,?,?,?,?)",
+      [(Time.utc(2026, 5, 23, 12).to_f * 1000).to_i, "10.0.0.1", "old.", 1, "allow", nil, "miss", 2.0, nil, 0]
+    )
+    raw.close
+
+    # A new insert triggers the migration (ALTER ADD ... NOT NULL DEFAULT 'ractor').
+    @db.insert_query(sample_row(ts: Time.utc(2026, 5, 23, 13), qname: "new.", engine: "fiber"))
+
+    rows = raw_query_rows("queries_20260523").sort_by { |r| r["qname"] }
+    assert_equal({"new." => "fiber", "old." => "ractor"}, rows.to_h { |r| [r["qname"], r["engine"]] },
+      "pre-engine rows backfill to ractor; new rows keep their engine")
+
+    col = raw_table_info("queries_20260523").find { |c| c["name"] == "engine" }
+    assert_equal 1, col["notnull"], "engine column must be NOT NULL after migration"
+  end
+
+  def test_rollup_hour_breaks_down_by_engine
+    hour = Time.utc(2026, 5, 23, 12, 0, 0)
+    hour_ms = (hour.to_f * 1000).to_i
+
+    @db.insert_query(sample_row(ts: hour + 60, engine: "ractor", decision: "allow", cache: "hit"))
+    @db.insert_query(sample_row(ts: hour + 120, engine: "ractor", decision: "block_nxdomain"))
+    @db.insert_query(sample_row(ts: hour + 180, engine: "fiber", decision: "allow", cache: "miss"))
+
+    # Current engine = fiber; extra_total (blocked_only allows) attributed to it.
+    @db.rollup_hour(hour_ms, provisional: false, extra_total: 4, engine: "fiber")
+
+    by_engine = raw_by_engine(hour_ms).to_h { |r| [r["engine"], r] }
+    assert_equal %w[fiber ractor], by_engine.keys.sort
+
+    assert_equal 5, by_engine["fiber"]["total"], "1 partition row + 4 extra_total"
+    assert_equal 0, by_engine["fiber"]["blocked"]
+    assert_equal 0, by_engine["fiber"]["cached"]
+
+    assert_equal 2, by_engine["ractor"]["total"]
+    assert_equal 1, by_engine["ractor"]["blocked"]
+    assert_equal 1, by_engine["ractor"]["cached"]
+
+    # stats_hourly keeps the combined total (3 partition + 4 extra).
+    assert_equal 7, raw_stats_hourly(hour_ms)["total"]
+  end
+
   private
 
   def sample_row(overrides = {})
@@ -174,15 +235,32 @@ class TestTelemetryDB < Minitest::Test
       cache: overrides.fetch(:cache, "miss"),
       latency_ms: overrides.fetch(:latency_ms, 1.23),
       dnssec_state: overrides.fetch(:dnssec_state, nil),
-      rcode: overrides.fetch(:rcode, 0)
+      rcode: overrides.fetch(:rcode, 0),
+      engine: overrides.fetch(:engine, "ractor")
     }
   end
 
   def raw_stats_hourly(hour_ms)
+    with_raw_db { |db| db.execute("SELECT * FROM stats_hourly WHERE hour = ?", [hour_ms]).first }
+  end
+
+  def raw_by_engine(hour_ms)
+    with_raw_db { |db| db.execute("SELECT * FROM stats_hourly_by_engine WHERE hour = ?", [hour_ms]) }
+  end
+
+  def raw_query_rows(table)
+    with_raw_db { |db| db.execute("SELECT * FROM #{table}") }
+  end
+
+  def raw_table_info(table)
+    with_raw_db { |db| db.execute("PRAGMA table_info(#{table})") }
+  end
+
+  def with_raw_db
     db = SQLite3::Database.new(@path)
     db.results_as_hash = true
     begin
-      db.execute("SELECT * FROM stats_hourly WHERE hour = ?", [hour_ms]).first
+      yield db
     ensure
       db.close
     end

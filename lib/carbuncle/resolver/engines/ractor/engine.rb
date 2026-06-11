@@ -15,6 +15,9 @@ module Carbuncle
         # and exposes the Engines::Base contract (start/stop/stats/
         # reload_policy/flush_cache).
         class Engine < Engines::Base
+          # Canonical engine name (telemetry `engine` column, stats, engine_info).
+          NAME = "ractor"
+
           DEFAULT_ITERATOR_FACTOR = 2
           DEFAULT_LISTENER_WORKERS_PER_LISTENER = -> { Etc.nprocessors * 4 }
           DEFAULT_WL_CACHE_SIZE = 1000
@@ -137,7 +140,7 @@ module Carbuncle
                 telemetry: telemetry,
                 token: token,
                 engine_info: {
-                  engine: "ractor",
+                  engine: NAME,
                   version: Carbuncle::VERSION,
                   contract_version: Carbuncle::Resolver::Shared::Contract::VERSION,
                   started_at_epoch_ms: (Time.now.to_f * 1000).to_i
@@ -148,7 +151,7 @@ module Carbuncle
             end
 
             telemetry << [:event, :info, "driver.started", {
-              engine: "ractor",
+              engine: NAME,
               iterator_count: iterators.size,
               listener_count: listeners_by_id.size
             }]
@@ -175,7 +178,7 @@ module Carbuncle
               # No router Thread (db disabled) — direct receive on main inbox.
               ::Ractor.receive
             end
-            snap[:engine] = "ractor"
+            snap[:engine] = NAME
             snap[:uptime_sec] = snap.delete(:_uptime_sec)
             snap
           end
@@ -230,7 +233,7 @@ module Carbuncle
                 begin
                   case msg.first
                   when :db_write then database.insert_query(msg[1])
-                  when :rollup then database.rollup_hour(msg[1], provisional: msg[2])
+                  when :rollup then database.rollup_hour(msg[1], provisional: msg[2], engine: NAME)
                   when :sweep then database.drop_old_partitions(Time.now)
                   end
                 rescue => e

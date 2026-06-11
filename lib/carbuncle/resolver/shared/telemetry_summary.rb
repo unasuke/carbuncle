@@ -60,6 +60,7 @@ module Carbuncle
             },
             period: period_stats(rows, from_ms, to_ms),
             hourly: hourly_rows(by_hour, from_ms, to_ms),
+            by_engine: by_engine_rows(from_ms, to_ms),
             top_blocked: top_blocked(from_ms, to_ms, top),
             db_size: db_size
           }
@@ -126,6 +127,32 @@ module Carbuncle
             hour += HOUR_MS
           end
           buckets
+        end
+
+        # ---------- per-engine breakdown (stats_hourly_by_engine) ----------
+
+        # Period-level totals per engine, summed over the window. Tolerates a
+        # pre-feature DB (table absent) by returning []. Sorted by engine name.
+        def by_engine_rows(from_ms, to_ms)
+          return [] unless table_exists?("stats_hourly_by_engine")
+          @db.execute(<<~SQL, [from_ms, to_ms]).map do |engine, total, blocked, cached|
+            SELECT engine, SUM(total) AS total, SUM(blocked) AS blocked, SUM(cached) AS cached
+            FROM stats_hourly_by_engine
+            WHERE hour >= ? AND hour < ?
+            GROUP BY engine
+            ORDER BY engine ASC
+          SQL
+            total ||= 0
+            blocked ||= 0
+            cached ||= 0
+            {
+              engine: engine,
+              total: total,
+              blocked: blocked,
+              cached: cached,
+              block_pct: total.zero? ? nil : blocked * 100.0 / total
+            }
+          end
         end
 
         # ---------- top blocked (queries_* partitions) ----------
@@ -282,6 +309,7 @@ module Carbuncle
                   provisional: h[:provisional]
                 }
               end,
+              by_engine: data[:by_engine],
               top_blocked: data[:top_blocked],
               db_size: data[:db_size]
             })
@@ -306,6 +334,19 @@ module Carbuncle
                 human_local(h[:hour_ms]), h[:total], h[:blocked], h[:cached],
                 latency(h[:avg_latency_ms]), flag
               )
+            end
+            lines << ""
+            lines << "By engine:"
+            if data[:by_engine].empty?
+              lines << "  (none)"
+            else
+              lines << "  engine    total  blocked  cached  block%"
+              data[:by_engine].each do |e|
+                lines << format(
+                  "  %-8s  %5d  %7d  %6d  %7s",
+                  e[:engine], e[:total], e[:blocked], e[:cached], pct(e[:block_pct])
+                )
+              end
             end
             lines << ""
             lines << "Top blocked:"

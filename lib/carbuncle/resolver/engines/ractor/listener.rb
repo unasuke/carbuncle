@@ -19,12 +19,12 @@ module Carbuncle
         # 100ms, then on socket-close the recv path raises IOError which the
         # outer `begin/rescue` converts into a clean exit.
         module Listener
-          def self.spawn(id:, transport:, host:, port:, iterators:, telemetry:, rate_limit_qps:, rate_limit_burst:, bucket_capacity: 10_000, query_log: :blocked_only)
+          def self.spawn(id:, transport:, host:, port:, iterators:, telemetry:, rate_limit_qps:, rate_limit_burst:, bucket_capacity: 10_000, query_log: :blocked_only, engine_name: Carbuncle::Resolver::Engines::Ractor::Engine::NAME)
             ::Ractor.new(
               id, transport, host, port, iterators, telemetry,
-              rate_limit_qps, rate_limit_burst, bucket_capacity, query_log.to_sym,
+              rate_limit_qps, rate_limit_burst, bucket_capacity, query_log.to_sym, engine_name,
               name: "listener-#{transport}-#{id}"
-            ) do |my_id, t, addr, p, iters, tel, qps, burst, bucket_cap, qlog|
+            ) do |my_id, t, addr, p, iters, tel, qps, burst, bucket_cap, qlog, eng_name|
               begin
                 sock = Carbuncle::Resolver::Engines::Ractor::Listener.build_socket(t, addr, p)
               rescue => e
@@ -168,7 +168,8 @@ module Carbuncle
                         client_addr: client_addr,
                         recv_at: recv_at,
                         response_sent_at: response_sent_at,
-                        reply: reply
+                        reply: reply,
+                        engine: eng_name
                       )
                       unless qlog == :blocked_only && Carbuncle::Resolver::Shared::TelemetryWriter.skip_for_blocked_only?(row)
                         tel << [:record_query, row]

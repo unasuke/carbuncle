@@ -56,16 +56,22 @@ WAL モードで動くため `-wal` / `-shm` の 2 ファイルが同じディ�
 リーダー (carbuncle-web 等) は **3 ファイルすべてに read 権限** が必要。書き込むのは
 resolver の UID だけ。
 
-テーブルは 3 つ。詳細は `control/schema/README.md` §2 を参照:
+テーブルは 4 つ。詳細は `control/schema/README.md` §2 を参照:
 
 | table | 概要 |
 |-------|------|
 | `meta` | key/value。`contract_version` などを保持 |
 | `queries_YYYYMMDD` | UTC 日付ごとの partition。1 クエリ 1 行 (blocked_only では非 allow のみ) |
 | `stats_hourly` | UTC 1 時間ごとの集計。`provisional = 1` は進行中の時間 |
+| `stats_hourly_by_engine` | 上記の **engine 別** 内訳 (`PRIMARY KEY (hour, engine)`) |
 
 partition 名は **UTC 日付** で決まる (JST 変換は書き込み時に行わない)。詳細は
 README §3。
+
+各 `queries_*` 行には Phase 3 で追加された `engine` 列 (`ractor` | `fiber`、どちらの
+engine が記録したか) がある。resolver は一度に片方の engine だけで動くため、同一
+DB を複数実行 / engine 切替で共有したときにレコードを区別できる。`engine` 列導入前の
+既存行はすべて `ractor` として backfill される (README §4.6 / §6.6)。
 
 ---
 
@@ -141,7 +147,22 @@ SELECT hour, ROUND(avg_latency_ms, 1) AS avg_ms, total
 FROM   stats_hourly
 ORDER  BY hour DESC
 LIMIT  24;
+
+-- どちらの engine が今日のレコードを記録したか (ractor / fiber)
+SELECT engine, COUNT(*) AS hits
+FROM   queries_20260601
+GROUP  BY engine
+ORDER  BY hits DESC;
+
+-- engine 別の時間帯別集計 (直近 24h)
+SELECT hour, engine, total, blocked, cached
+FROM   stats_hourly_by_engine
+WHERE  hour >= (strftime('%s','now') - 86400) * 1000
+ORDER  BY hour DESC, engine ASC;
 ```
+
+> `carbuncle-telemetry` の出力にも period 単位の "By engine" 内訳 (text 表 +
+> JSON `by_engine`) が出る。
 
 > `p99_latency_ms` は Phase 2 では常に NULL (Phase 3 で埋める)。`provisional = 1` の
 > 行は進行中の時間で、値はまだ変わりうる。UI ではストライプ表示等で区別すること

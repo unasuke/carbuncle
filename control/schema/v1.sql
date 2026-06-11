@@ -45,7 +45,12 @@ CREATE TABLE IF NOT EXISTS queries_YYYYMMDD (
   cache        TEXT    NOT NULL,    -- enum: hit | miss | coalesced | stale
   latency_ms   REAL    NOT NULL,    -- monotonic delta, recv -> send
   dnssec_state TEXT,                -- enum: secure | insecure | bogus | indeterminate | NULL
-  rcode        INTEGER NOT NULL     -- DNS RCODE (0=NOERROR, 2=SERVFAIL, 3=NXDOMAIN, 5=REFUSED, ...)
+  rcode        INTEGER NOT NULL,    -- DNS RCODE (0=NOERROR, 2=SERVFAIL, 3=NXDOMAIN, 5=REFUSED, ...)
+  -- Additive in Phase 3 (still contract v1). Which engine recorded the row.
+  -- Open enum: 'ractor' | 'fiber' today. On existing pre-engine DBs the column
+  -- is added via `ALTER TABLE ... ADD COLUMN engine TEXT NOT NULL DEFAULT
+  -- 'ractor'`, backfilling old rows to 'ractor' (they all predate FiberEngine).
+  engine       TEXT    NOT NULL     -- enum: ractor | fiber (open)
 );
 
 CREATE INDEX IF NOT EXISTS idx_queries_YYYYMMDD_ts       ON queries_YYYYMMDD(ts DESC);
@@ -66,4 +71,24 @@ CREATE TABLE IF NOT EXISTS stats_hourly (
   avg_latency_ms  REAL,
   p99_latency_ms  REAL,                  -- nullable; Phase 3 fills this in
   provisional     INTEGER NOT NULL DEFAULT 0  -- 0 = finalized, 1 = in-progress hour
+);
+
+-- ---------------------------------------------------------------------------
+-- stats_hourly_by_engine: per-engine breakdown of the same hour bucket.
+-- Additive in Phase 3 (still contract v1). One row per (UTC hour, engine),
+-- UPSERT'd by TelemetryDB#rollup_hour alongside stats_hourly. Never deleted
+-- (hour×engine stays small). Under query_log=blocked_only, the allow count not
+-- present in queries_* (rollup's extra_total) is attributed to the engine that
+-- performed the rollup.
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS stats_hourly_by_engine (
+  hour            INTEGER NOT NULL,           -- start of hour, epoch ms (UTC)
+  engine          TEXT    NOT NULL,           -- enum: ractor | fiber (open)
+  total           INTEGER NOT NULL DEFAULT 0,
+  blocked         INTEGER NOT NULL DEFAULT 0,
+  cached          INTEGER NOT NULL DEFAULT 0,
+  avg_latency_ms  REAL,
+  p99_latency_ms  REAL,                        -- nullable; not yet filled
+  provisional     INTEGER NOT NULL DEFAULT 0,  -- 0 = finalized, 1 = in-progress hour
+  PRIMARY KEY (hour, engine)
 );

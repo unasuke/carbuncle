@@ -46,6 +46,7 @@ module Carbuncle
           @created_partitions = Set.new
           ensure_meta!
           ensure_stats_hourly!
+          ensure_stats_hourly_by_engine!
         end
 
         def close
@@ -63,15 +64,15 @@ module Carbuncle
         # Creates the partition (with all three indexes) on first encounter.
         #
         # @param row [Hash] keys: ts, client, qname, qtype, decision, upstream,
-        #                   cache, latency_ms, dnssec_state, rcode
+        #                   cache, latency_ms, dnssec_state, rcode, engine
         def insert_query(row)
           table = partition_name(row[:ts])
           ensure_partition!(table)
           @db.execute(
             "INSERT INTO #{table} (ts, client, qname, qtype, decision, upstream, " \
-              "cache, latency_ms, dnssec_state, rcode) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+              "cache, latency_ms, dnssec_state, rcode, engine) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [row[:ts], row[:client], row[:qname], row[:qtype], row[:decision],
-              row[:upstream], row[:cache], row[:latency_ms], row[:dnssec_state], row[:rcode]]
+              row[:upstream], row[:cache], row[:latency_ms], row[:dnssec_state], row[:rcode], row[:engine]]
           )
         end
 
@@ -85,7 +86,10 @@ module Carbuncle
         #   were *not* inserted into queries_* under `query_log=blocked_only`.
         #   Added to the COUNT(*) of the partition so stats_hourly.total stays
         #   accurate regardless of policy. Pass 0 under `query_log=full`.
-        def rollup_hour(hour_ms, provisional: false, extra_total: 0)
+        # @param engine [String] the current engine name ("ractor" / "fiber").
+        #   Required. Used to attribute `extra_total` to the right engine in the
+        #   per-engine breakdown (stats_hourly_by_engine).
+        def rollup_hour(hour_ms, engine:, provisional: false, extra_total: 0)
           table = partition_name(hour_ms)
           ensure_partition!(table)
           binds = BLOCKED_DECISIONS + CACHED_VALUES + [hour_ms, hour_ms + 3_600_000]
@@ -115,6 +119,49 @@ module Carbuncle
               p99_latency_ms = excluded.p99_latency_ms,
               provisional    = excluded.provisional
           SQL
+
+          rollup_hour_by_engine(table, hour_ms, provisional, extra_total, engine)
+        end
+
+        # Per-engine breakdown of the same hour window into stats_hourly_by_engine.
+        # Groups the partition by `engine`, then attributes `extra_total` (the
+        # blocked_only allow count, which is not in queries_*) to the *current*
+        # engine's row — exact for a single-engine run, an approximation only if
+        # engines were switched within this wall-clock hour.
+        def rollup_hour_by_engine(table, hour_ms, provisional, extra_total, current_engine)
+          binds = BLOCKED_DECISIONS + CACHED_VALUES + [hour_ms, hour_ms + 3_600_000]
+          agg = {}
+          @db.execute(<<~SQL, binds).each do |eng, c, blocked, cached, avg_latency_ms|
+            SELECT engine,
+                   COUNT(*) AS c,
+                   SUM(CASE WHEN decision IN (#{BLOCKED_DECISIONS.map { "?" }.join(",")}) THEN 1 ELSE 0 END) AS blocked,
+                   SUM(CASE WHEN cache    IN (#{CACHED_VALUES.map { "?" }.join(",")}) THEN 1 ELSE 0 END) AS cached,
+                   AVG(latency_ms) AS avg_latency_ms
+            FROM #{table}
+            WHERE ts >= ? AND ts < ?
+            GROUP BY engine
+          SQL
+            agg[eng] = {total: c || 0, blocked: blocked || 0, cached: cached || 0, avg: avg_latency_ms}
+          end
+
+          # extra_total belongs to the current engine, even if it has no rows
+          # in queries_* this hour (blocked_only: it served only allows).
+          cur = (agg[current_engine] ||= {total: 0, blocked: 0, cached: 0, avg: nil})
+          cur[:total] += extra_total
+
+          agg.each do |eng, a|
+            @db.execute(<<~SQL, [hour_ms, eng, a[:total], a[:blocked], a[:cached], a[:avg], nil, provisional ? 1 : 0])
+              INSERT INTO stats_hourly_by_engine (hour, engine, total, blocked, cached, avg_latency_ms, p99_latency_ms, provisional)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+              ON CONFLICT(hour, engine) DO UPDATE SET
+                total          = excluded.total,
+                blocked        = excluded.blocked,
+                cached         = excluded.cached,
+                avg_latency_ms = excluded.avg_latency_ms,
+                p99_latency_ms = excluded.p99_latency_ms,
+                provisional    = excluded.provisional
+            SQL
+          end
         end
 
         # DROP TABLE for any queries_* partition whose date is older than
@@ -180,6 +227,24 @@ module Carbuncle
           SQL
         end
 
+        # Phase 3 — per-engine hourly rollup (additive, contract v1). Never
+        # deleted (like stats_hourly; hour×engine stays small).
+        def ensure_stats_hourly_by_engine!
+          @db.execute(<<~SQL)
+            CREATE TABLE IF NOT EXISTS stats_hourly_by_engine (
+              hour            INTEGER NOT NULL,
+              engine          TEXT    NOT NULL,
+              total           INTEGER NOT NULL DEFAULT 0,
+              blocked         INTEGER NOT NULL DEFAULT 0,
+              cached          INTEGER NOT NULL DEFAULT 0,
+              avg_latency_ms  REAL,
+              p99_latency_ms  REAL,
+              provisional     INTEGER NOT NULL DEFAULT 0,
+              PRIMARY KEY (hour, engine)
+            )
+          SQL
+        end
+
         def ensure_partition!(table)
           return if @created_partitions.include?(table)
           @db.execute(<<~SQL)
@@ -193,13 +258,33 @@ module Carbuncle
               cache        TEXT NOT NULL,
               latency_ms   REAL NOT NULL,
               dnssec_state TEXT,
-              rcode        INTEGER NOT NULL
+              rcode        INTEGER NOT NULL,
+              engine       TEXT NOT NULL
             )
           SQL
+          migrate_engine_column!(table)
           @db.execute("CREATE INDEX IF NOT EXISTS idx_#{table}_ts ON #{table}(ts DESC)")
           @db.execute("CREATE INDEX IF NOT EXISTS idx_#{table}_decision ON #{table}(decision, ts DESC)")
           @db.execute("CREATE INDEX IF NOT EXISTS idx_#{table}_qname ON #{table}(qname)")
           @created_partitions << table
+        end
+
+        # Phase 3 — migrate a pre-engine partition. Before the `engine` column
+        # existed, every recorded query came from the RactorEngine (FiberEngine
+        # did not yet exist), so existing rows are backfilled to 'ractor'.
+        # `ADD COLUMN ... NOT NULL DEFAULT 'ractor'` does the column add +
+        # backfill + NOT NULL guarantee in one statement (SQLite cannot add a
+        # NOT NULL constraint to an existing column without a table rebuild).
+        # Runs once per process per partition (gated by ensure_partition!'s
+        # @created_partitions cache).
+        def migrate_engine_column!(table)
+          has_engine = @db.execute("PRAGMA table_info(#{table})").any? { |col| col[1] == "engine" }
+          if has_engine
+            # Defensive: an earlier build may have left a nullable engine column.
+            @db.execute("UPDATE #{table} SET engine = 'ractor' WHERE engine IS NULL")
+          else
+            @db.execute("ALTER TABLE #{table} ADD COLUMN engine TEXT NOT NULL DEFAULT 'ractor'")
+          end
         end
       end
     end

@@ -14,12 +14,20 @@ module Carbuncle
         def close: () -> void
         def partition_name: (Integer) -> String
         def insert_query: (Hash[Symbol, untyped]) -> void
-        def rollup_hour: (Integer, ?provisional: bool, ?extra_total: Integer) -> void
+        def rollup_hour: (Integer, engine: String, ?provisional: bool, ?extra_total: Integer) -> void
+        def rollup_hour_by_engine: (String, Integer, bool, Integer, String) -> void
         def drop_old_partitions: (Time) -> Array[String]
         def update_retention: (Integer) -> Integer
         def meta_get: (String) -> String?
         def meta_set: (String, String) -> void
         def partition_tables: () -> Array[String]
+
+        private
+        def ensure_meta!: () -> void
+        def ensure_stats_hourly!: () -> void
+        def ensure_stats_hourly_by_engine!: () -> void
+        def ensure_partition!: (String) -> void
+        def migrate_engine_column!: (String) -> void
       end
     end
   end

@@ -54,7 +54,7 @@ module Carbuncle
           #   get_config / set_config. May be nil in Phase 1 callers.
           # @return [::Ractor]
           def self.spawn(socket_path:, policy_gate:, cache:, telemetry:, token: nil, engine_info: nil, config_snapshot: nil)
-            engine_info ||= {engine: "ractor", version: Carbuncle::VERSION, contract_version: Carbuncle::Resolver::Shared::Contract::VERSION, started_at_epoch_ms: (Time.now.to_f * 1000).to_i}
+            engine_info ||= {engine: Carbuncle::Resolver::Engines::Ractor::Engine::NAME, version: Carbuncle::VERSION, contract_version: Carbuncle::Resolver::Shared::Contract::VERSION, started_at_epoch_ms: (Time.now.to_f * 1000).to_i}
             engine_info = engine_info.transform_keys(&:to_sym).freeze
             config_snapshot = (config_snapshot || {}).freeze
 

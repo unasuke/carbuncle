@@ -25,7 +25,7 @@ class TestTelemetrySummary < Minitest::Test
         decision: "block_nxdomain", cache: "miss", latency_ms: 7.0, rcode: 3))
       db.insert_query(row(ts: @hour_ms + 3000, qname: "good.example.com.", qtype: 1,
         decision: "allow", upstream: "9.9.9.9", cache: "hit", latency_ms: 12.0, rcode: 0))
-      db.rollup_hour(@hour_ms, provisional: true)
+      db.rollup_hour(@hour_ms, provisional: true, engine: "ractor")
     end
 
     summary = S::TelemetrySummary.new(path: @path)
@@ -83,7 +83,7 @@ class TestTelemetrySummary < Minitest::Test
     seed do |db|
       db.insert_query(row(ts: @hour_ms + 1000, qname: "ads.example.com.", qtype: 1,
         decision: "block_nxdomain", cache: "miss", latency_ms: 5.0, rcode: 3))
-      db.rollup_hour(@hour_ms, provisional: false)
+      db.rollup_hour(@hour_ms, provisional: false, engine: "ractor")
     end
 
     out = StringIO.new
@@ -104,6 +104,55 @@ class TestTelemetrySummary < Minitest::Test
     assert_raises(OptionParser::ParseError) { S::TelemetrySummary.parse(["--top", "0"], err: StringIO.new) }
   end
 
+  def test_by_engine_breakdown_in_summary_and_outputs
+    seed do |db|
+      db.insert_query(row(ts: @hour_ms + 1000, qname: "a.example.com.", qtype: 1,
+        decision: "allow", cache: "hit", latency_ms: 1.0, rcode: 0, engine: "ractor"))
+      db.insert_query(row(ts: @hour_ms + 2000, qname: "ads.example.com.", qtype: 1,
+        decision: "block_nxdomain", cache: "miss", latency_ms: 2.0, rcode: 3, engine: "fiber"))
+      db.insert_query(row(ts: @hour_ms + 3000, qname: "b.example.com.", qtype: 1,
+        decision: "allow", cache: "miss", latency_ms: 3.0, rcode: 0, engine: "fiber"))
+      db.rollup_hour(@hour_ms, provisional: false, engine: "fiber")
+    end
+
+    summary = S::TelemetrySummary.new(path: @path)
+    data = summary.summary(hours: 2, top: 5)
+    summary.close
+
+    by_engine = data[:by_engine].to_h { |e| [e[:engine], e] }
+    assert_equal %w[fiber ractor], by_engine.keys.sort
+    assert_equal 2, by_engine["fiber"][:total]
+    assert_equal 1, by_engine["fiber"][:blocked]
+    assert_in_delta 50.0, by_engine["fiber"][:block_pct], 0.01
+    assert_equal 1, by_engine["ractor"][:total]
+    assert_equal 0, by_engine["ractor"][:blocked]
+    assert_in_delta 0.0, by_engine["ractor"][:block_pct], 0.01
+
+    out_text = StringIO.new
+    S::TelemetrySummary.run(["--db", @path, "--hours", "2"], out: out_text, err: StringIO.new)
+    assert_match(/By engine:/, out_text.string)
+    assert_match(/fiber/, out_text.string)
+    assert_match(/ractor/, out_text.string)
+
+    out_json = StringIO.new
+    S::TelemetrySummary.run(["--db", @path, "--hours", "2", "--json"], out: out_json, err: StringIO.new)
+    parsed = JSON.parse(out_json.string)
+    engines = parsed["by_engine"].map { |e| e["engine"] }.sort
+    assert_equal %w[fiber ractor], engines
+  end
+
+  def test_by_engine_empty_when_no_rows
+    seed { |_db| }
+    summary = S::TelemetrySummary.new(path: @path)
+    data = summary.summary(hours: 3, top: 5)
+    summary.close
+    assert_empty data[:by_engine]
+
+    out_text = StringIO.new
+    S::TelemetrySummary.run(["--db", @path, "--hours", "3"], out: out_text, err: StringIO.new)
+    assert_match(/By engine:\n  \(none\)/, out_text.string)
+  end
+
   private
 
   def seed
@@ -112,10 +161,11 @@ class TestTelemetrySummary < Minitest::Test
     db.close
   end
 
-  def row(ts:, qname:, qtype:, decision:, cache:, latency_ms:, rcode:, upstream: nil)
+  def row(ts:, qname:, qtype:, decision:, cache:, latency_ms:, rcode:, upstream: nil, engine: "ractor")
     {
       ts: ts, client: "127.0.0.1", qname: qname, qtype: qtype, decision: decision,
-      upstream: upstream, cache: cache, latency_ms: latency_ms, dnssec_state: nil, rcode: rcode
+      upstream: upstream, cache: cache, latency_ms: latency_ms, dnssec_state: nil, rcode: rcode,
+      engine: engine
     }
   end
 end

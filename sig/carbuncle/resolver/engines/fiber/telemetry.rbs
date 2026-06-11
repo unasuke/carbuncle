@@ -5,13 +5,14 @@ module Carbuncle
         class Telemetry
           @db_path: String?
           @retention_days: Integer
+          @engine_name: String
           @db: untyped
           @queue: untyped
           @writer: Thread?
           @rollup_timer: Thread?
           @sweep_timer: Thread?
 
-          def initialize: (db_path: String?, retention_days: Integer) -> void
+          def initialize: (db_path: String?, retention_days: Integer, engine_name: String) -> void
           def enabled?: () -> bool
           def start: () -> void
           def record_query: (Hash[Symbol, untyped] row) -> void

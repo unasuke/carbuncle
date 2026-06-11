@@ -12,7 +12,9 @@ module Carbuncle
             telemetry: ::Ractor?,
             rate_limit_qps: Integer,
             rate_limit_burst: Integer,
-            ?bucket_capacity: Integer
+            ?bucket_capacity: Integer,
+            ?query_log: Symbol,
+            ?engine_name: String
           ) -> ::Ractor
 
           def self?.build_socket: (Symbol, String, Integer) -> untyped

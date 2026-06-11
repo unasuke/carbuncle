@@ -25,6 +25,9 @@ Phase 2 freezes contract v1. A future migration that breaks any of the rules in 
 | `meta`             | per-file      | a handful of rows            | never deleted                          |
 | `queries_YYYYMMDD` | one per UTC day | one row per non-`allow` query (or per query if `query_log=full`) | dropped after `telemetry.retention_days` days (default 30) |
 | `stats_hourly`     | per-file      | one row per UTC hour         | never deleted (small enough)           |
+| `stats_hourly_by_engine` | per-file | one row per UTC hour × engine | never deleted (small enough)         |
+
+`stats_hourly_by_engine` (added in Phase 3, additive — still contract v1) is the per-engine breakdown of `stats_hourly`: `PRIMARY KEY (hour, engine)`, same value columns. UPSERT'd by `TelemetryDB#rollup_hour` alongside `stats_hourly`. Under `query_log=blocked_only`, the allow count not stored in `queries_*` (`rollup_hour`'s `extra_total`) is attributed to the engine that performed the rollup.
 
 `queries_*` partitions are created lazily by `TelemetryDB#insert_query` the first time a row with a date in that partition arrives. Indexes are created at the same moment.
 
@@ -80,6 +83,19 @@ Phase 2 always writes `indeterminate` or `NULL` (DNSSEC validation lands in Phas
 
 Plain DNS RCODE integers (IANA registry). Most common: 0 (NOERROR), 2 (SERVFAIL), 3 (NXDOMAIN), 5 (REFUSED).
 
+### 4.6 `engine`
+
+Which engine recorded the row (also the `engine` column of `stats_hourly_by_engine`). Added in Phase 3.
+
+| value    | meaning                                    |
+|----------|--------------------------------------------|
+| `ractor` | recorded by the RactorEngine               |
+| `fiber`  | recorded by the FiberEngine                |
+
+**Open enum.** A resolver process runs exactly one engine at a time, so within a single run `engine` is constant; it distinguishes records across runs / engine switches that share a telemetry DB. Future versions may add engine values — consumers MUST treat an unknown `engine` value as an opaque label and still count it toward totals (do not drop it), exactly as for `decision` (§4.1).
+
+Rows recorded **before** the `engine` column existed are all `ractor` (FiberEngine did not yet exist); see §6 rule 6 for the migration.
+
 ### 4.5 `stats_hourly.provisional`
 
 | value | meaning                                                          |
@@ -114,6 +130,7 @@ A reader pinned to `contract_version = 1` MUST handle these without erroring:
 3. **Additional enumeration values**: see §4. Treat unknown `decision` / `cache` / `dnssec_state` values as the conservative interpretation (e.g. count as `allow` for totals, do not count as blocked).
 4. **Partition gaps**: if `telemetry.retention_days` shrinks, old partitions vanish silently. Readers MUST tolerate `queries_20260101` not existing while `queries_20260201` does.
 5. **stats_hourly NULL columns**: `avg_latency_ms` and `p99_latency_ms` may be NULL for hours with zero queries or when the implementation hasn't filled them in (Phase 2 always leaves `p99_latency_ms` NULL — Phase 3 fills it).
+6. **`engine` column / `stats_hourly_by_engine` (Phase 3, additive)**: the `engine` column on `queries_*` and the `stats_hourly_by_engine` table are additive — still contract v1. On a pre-engine DB the column is added via `ALTER TABLE ... ADD COLUMN engine TEXT NOT NULL DEFAULT 'ractor'`, backfilling every existing row to `ractor` (they all predate FiberEngine). Readers that don't care about the engine may ignore the column and the new table.
 
 Breaking any of the above requires bumping `contract_version` and is OUT OF SCOPE for v1.
 

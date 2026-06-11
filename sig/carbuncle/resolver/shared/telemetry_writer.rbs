@@ -8,7 +8,8 @@ module Carbuncle
           client_addr: untyped,
           recv_at: Float,
           response_sent_at: Float,
-          reply: untyped
+          reply: untyped,
+          engine: String
         ) -> Hash[Symbol, untyped]
 
         def self.skip_for_blocked_only?: (Hash[Symbol, untyped]) -> bool

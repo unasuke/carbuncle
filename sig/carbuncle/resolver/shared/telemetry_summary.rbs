@@ -15,6 +15,7 @@ module Carbuncle
         def stats_hourly_rows: (Integer, Integer) -> Array[Hash[Symbol, untyped]]
         def period_stats: (Array[Hash[Symbol, untyped]], Integer, Integer) -> Hash[Symbol, untyped]
         def hourly_rows: (Hash[Integer, untyped], Integer, Integer) -> Array[Hash[Symbol, untyped]]
+        def by_engine_rows: (Integer, Integer) -> Array[Hash[Symbol, untyped]]
         def top_blocked: (Integer, Integer, Integer) -> Array[Hash[Symbol, untyped]]
         def partition_tables_in_range: (Integer, Integer) -> Array[String]
         def contract_version: () -> (Integer | String)?

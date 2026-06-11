@@ -3,6 +3,7 @@ module Carbuncle
     module Engines
       module Fiber
         class Engine < Carbuncle::Resolver::Engines::Base
+          NAME: String
           DEFAULT_CACHE_SIZE: Integer
 
           attr_reader config: untyped

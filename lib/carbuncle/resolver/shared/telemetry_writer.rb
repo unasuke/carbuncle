@@ -32,8 +32,10 @@ module Carbuncle
         # @param reply [Carbuncle::Resolver::Engines::Ractor::Messages::ResolveReply]
         #   Must carry the Phase 2 extension fields (decision, cache,
         #   dnssec_state, upstream, rcode).
+        # @param engine [String] which engine recorded this row ("ractor" /
+        #   "fiber"). Required; each engine passes its `Engine::NAME`.
         # @return [Hash] keyed exactly as TelemetryDB#insert_query expects
-        def build_query_row(qname:, qtype:, client_addr:, recv_at:, response_sent_at:, reply:)
+        def build_query_row(qname:, qtype:, client_addr:, recv_at:, response_sent_at:, reply:, engine:)
           {
             ts: (Time.now.to_f * 1000).to_i,
             client: extract_client(client_addr),
@@ -44,7 +46,8 @@ module Carbuncle
             cache: reply.cache,
             latency_ms: (response_sent_at - recv_at) * 1000.0,
             dnssec_state: reply.dnssec_state,
-            rcode: reply.rcode
+            rcode: reply.rcode,
+            engine: engine
           }
         end
 

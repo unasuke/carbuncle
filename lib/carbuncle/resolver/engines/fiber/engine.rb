@@ -20,6 +20,9 @@ module Carbuncle
         # `::Fiber`. The `async` gem manages the scheduler for us, so we never
         # reference the built-in directly here; if you do, write `::Fiber`.
         class Engine < Engines::Base
+          # Canonical engine name (telemetry `engine` column, stats, engine_info).
+          NAME = "fiber"
+
           DEFAULT_CACHE_SIZE = 100_000
 
           attr_reader :config, :policy_snapshot, :cache, :telemetry
@@ -48,7 +51,7 @@ module Carbuncle
             @logger = Carbuncle::Resolver::Shared::JsonLogger.new(level: log_level, component: "fiber")
             @cache = Cache.new(capacity: cache_size)
             @iterator = Iterator.new(engine: self)
-            @telemetry = Telemetry.new(db_path: telemetry_db_path, retention_days: telemetry_retention_days)
+            @telemetry = Telemetry.new(db_path: telemetry_db_path, retention_days: telemetry_retention_days, engine_name: NAME)
             @telemetry.start
 
             build_listen_sockets
@@ -65,7 +68,7 @@ module Carbuncle
               end
               task.async { @control.run(task) } if @control
               task.async { refresh_loop } if should_refresh?
-              log(:info, "driver.started", engine: "fiber", listener_count: @sockets.size)
+              log(:info, "driver.started", engine: NAME, listener_count: @sockets.size)
             end
 
             log(:info, "driver.stopped", uptime_sec: monotonic - @started_at)
@@ -86,7 +89,7 @@ module Carbuncle
           def stats
             snap = @counters.dup
             snap[:cache_size_estimated] = @cache ? @cache.size : 0
-            snap[:engine] = "fiber"
+            snap[:engine] = NAME
             snap[:uptime_sec] = @started_at ? (monotonic - @started_at) : 0.0
             snap
           end
@@ -144,7 +147,7 @@ module Carbuncle
           def engine_info
             uptime_sec = @started_at_epoch_ms ? (Time.now.to_f * 1000 - @started_at_epoch_ms) / 1000.0 : 0.0
             {
-              engine: "fiber",
+              engine: NAME,
               version: Carbuncle::VERSION,
               contract_version: Carbuncle::Resolver::Shared::Contract::VERSION,
               started_at_epoch_ms: @started_at_epoch_ms,

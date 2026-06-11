@@ -81,6 +81,7 @@ class TestTelemetryQueryEvents < Minitest::Test
     assert_nil row["upstream"]
     assert row["latency_ms"] >= 0
     assert_equal "127.0.0.1", row["client"]
+    assert_equal "ractor", row["engine"], "RactorEngine must stamp engine='ractor'"
   end
 
   def test_blocked_only_mode_drops_allow_rows
