@@ -14,7 +14,7 @@ module Carbuncle
 
           def initialize: (db_path: String?, retention_days: Integer, engine_name: String) -> void
           def enabled?: () -> bool
-          def start: () -> void
+          def start: () -> Integer
           def record_query: (Hash[Symbol, untyped] row) -> void
           def stop: () -> void
 

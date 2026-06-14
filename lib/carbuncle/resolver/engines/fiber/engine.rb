@@ -52,7 +52,8 @@ module Carbuncle
             @cache = Cache.new(capacity: cache_size)
             @iterator = Iterator.new(engine: self)
             @telemetry = Telemetry.new(db_path: telemetry_db_path, retention_days: telemetry_retention_days, engine_name: NAME)
-            @telemetry.start
+            swept = @telemetry.start
+            log(:info, "telemetry.finalize_swept", count: swept) if swept.positive?
 
             build_listen_sockets
 

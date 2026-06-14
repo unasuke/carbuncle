@@ -60,6 +60,13 @@ module Carbuncle
               main_ractor: @telemetry_db.nil? ? nil : ::Ractor.current
             )
             @ractors[:telemetry] = telemetry
+            # Finalize the backlog of closed-but-provisional hours synchronously
+            # on the main thread, before start_telemetry_threads spawns the
+            # writer Thread that will own @telemetry_db.
+            if @telemetry_db
+              swept = @telemetry_db.finalize_stale_provisional(Time.now)
+              telemetry << [:event, :info, "telemetry.finalize_swept", {count: swept}] if swept > 0
+            end
             start_telemetry_threads if @telemetry_db
 
             fetch_limiter = Carbuncle::Resolver::Engines::Ractor::FetchLimiter.spawn(
@@ -215,7 +222,7 @@ module Carbuncle
               loop do
                 msg = ::Ractor.receive
                 break if msg == :__router_stop__
-                if msg.is_a?(Array) && [:db_write, :rollup, :sweep].include?(msg.first)
+                if msg.is_a?(Array) && [:db_write, :rollup, :sweep, :finalize_sweep].include?(msg.first)
                   wq << msg
                 elsif msg.is_a?(Hash) && msg.key?(:_uptime_sec)
                   sq << msg
@@ -234,6 +241,7 @@ module Carbuncle
                   case msg.first
                   when :db_write then database.insert_query(msg[1])
                   when :rollup then database.rollup_hour(msg[1], provisional: msg[2], engine: NAME)
+                  when :finalize_sweep then database.finalize_stale_provisional(Time.now)
                   when :sweep then database.drop_old_partitions(Time.now)
                   end
                 rescue => e

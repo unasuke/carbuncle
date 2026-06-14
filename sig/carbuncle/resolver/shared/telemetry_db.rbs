@@ -16,6 +16,8 @@ module Carbuncle
         def insert_query: (Hash[Symbol, untyped]) -> void
         def rollup_hour: (Integer, engine: String, ?provisional: bool, ?extra_total: Integer) -> void
         def rollup_hour_by_engine: (String, Integer, bool, Integer, String) -> void
+        def finalize_stale_provisional: (Time) -> Integer
+        def self.tick_rollups: (Integer?, Integer) -> Array[Array[untyped]]
         def drop_old_partitions: (Time) -> Array[String]
         def update_retention: (Integer) -> Integer
         def meta_get: (String) -> String?

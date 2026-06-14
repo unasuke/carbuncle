@@ -164,6 +164,49 @@ module Carbuncle
           end
         end
 
+        # Phase 3 follow-up — finalize closed hours that are still marked
+        # provisional. Flips `provisional = 0` in place (no re-aggregation) for
+        # every row older than the current hour in both stats_hourly and
+        # stats_hourly_by_engine. In-place because the backlog can include hours
+        # whose queries_* partition was already retention-dropped; re-aggregating
+        # those would create an empty partition and overwrite the row with zeros.
+        # The aggregate values (the last per-minute provisional rollup) are kept.
+        #
+        # @param now [Time]
+        # @return [Integer] number of rows flipped across both tables
+        def finalize_stale_provisional(now)
+          cur_hour_ms = (now.utc.to_i / 3600) * 3600 * 1000
+          n = 0
+          @db.execute("UPDATE stats_hourly SET provisional = 0 WHERE provisional = 1 AND hour < ?", [cur_hour_ms])
+          n += @db.changes
+          @db.execute("UPDATE stats_hourly_by_engine SET provisional = 0 WHERE provisional = 1 AND hour < ?", [cur_hour_ms])
+          n += @db.changes
+          n
+        end
+
+        # Pure decision for a rollup ticker tick: given the last hour it rolled
+        # and the current time, return the list of actions to enqueue. On an
+        # hour rollover it finalizes the just-closed hour (re-aggregate,
+        # provisional=false), sweeps any older stragglers, then refreshes the
+        # current hour; otherwise it just refreshes the current hour.
+        #
+        # Extracted as a pure class method so the timer Thread itself (which
+        # sleeps 60s) need not be tested.
+        #
+        # @param last_hour_ms [Integer, nil] hour last rolled, or nil on first tick
+        # @param now_ms [Integer] current epoch ms
+        # @return [Array] each element is [:rollup, hour_ms, provisional_bool] or [:finalize_sweep]
+        def self.tick_rollups(last_hour_ms, now_ms)
+          cur = now_ms - (now_ms % 3_600_000)
+          actions = []
+          if last_hour_ms && last_hour_ms != cur
+            actions << [:rollup, last_hour_ms, false]
+            actions << [:finalize_sweep]
+          end
+          actions << [:rollup, cur, true]
+          actions
+        end
+
         # DROP TABLE for any queries_* partition whose date is older than
         # `now - retention_days`. Idempotent.
         #

@@ -46,14 +46,19 @@ module Carbuncle
               started_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 
               if db_on && target
-                # Rollup ticker: every 60s, ask main thread to refresh the
-                # provisional row for the current hour (ADR-024).
+                # Rollup ticker: every 60s, refresh the current hour's
+                # provisional row (ADR-024) and, on an hour rollover, finalize
+                # the just-closed hour + sweep any older stragglers
+                # (TelemetryDB.tick_rollups).
                 Thread.new do
+                  last_hour = nil
                   loop do
                     sleep 60
                     now_ms = (Time.now.to_f * 1000).to_i
-                    hour_ms = now_ms - (now_ms % 3_600_000)
-                    ::Ractor.current << [:rollup_now, hour_ms, true]
+                    Carbuncle::Resolver::Shared::TelemetryDB.tick_rollups(last_hour, now_ms).each do |action|
+                      ::Ractor.current << ((action.first == :rollup) ? [:rollup_now, action[1], action[2]] : action)
+                    end
+                    last_hour = now_ms - (now_ms % 3_600_000)
                   rescue
                     break
                   end
@@ -99,6 +104,8 @@ module Carbuncle
                     when :rollup_now
                       hour_ms, provisional = msg[1], msg[2]
                       target << [:rollup, hour_ms, provisional ? true : false] if target
+                    when :finalize_sweep
+                      target << [:finalize_sweep] if target
                     when :retention_sweep
                       target << [:sweep] if target
                     end

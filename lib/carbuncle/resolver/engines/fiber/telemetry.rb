@@ -31,13 +31,19 @@ module Carbuncle
             !@db_path.nil?
           end
 
+          # @return [Integer] number of stale-provisional rows finalized at
+          #   startup (0 when telemetry is disabled). The engine logs this.
           def start
-            return unless enabled?
+            return 0 unless enabled?
             @db = Carbuncle::Resolver::Shared::TelemetryDB.new(path: @db_path, retention_days: @retention_days)
+            # Synchronously finalize the backlog of closed-but-provisional hours
+            # before the writer/timer Threads start touching @db.
+            swept = @db.finalize_stale_provisional(Time.now)
             @queue = Thread::Queue.new
             @writer = Thread.new { writer_loop }
             @rollup_timer = Thread.new { rollup_loop }
             @sweep_timer = Thread.new { sweep_loop }
+            swept
           end
 
           # Fiber-side enqueue: O(1), never blocks the event loop on SQLite.
@@ -72,6 +78,7 @@ module Carbuncle
                 case msg.first
                 when :db_write then @db.insert_query(msg[1])
                 when :rollup then @db.rollup_hour(msg[1], provisional: msg[2], engine: @engine_name)
+                when :finalize_sweep then @db.finalize_stale_provisional(Time.now)
                 when :sweep then @db.drop_old_partitions(Time.now)
                 end
               rescue => e
@@ -81,11 +88,14 @@ module Carbuncle
           end
 
           def rollup_loop
+            last_hour = nil
             loop do
               sleep 60
               now_ms = (Time.now.to_f * 1000).to_i
-              hour_ms = now_ms - (now_ms % 3_600_000)
-              @queue.push([:rollup, hour_ms, true])
+              Carbuncle::Resolver::Shared::TelemetryDB.tick_rollups(last_hour, now_ms).each do |action|
+                @queue.push(action)
+              end
+              last_hour = now_ms - (now_ms % 3_600_000)
             rescue
               break
             end

@@ -222,6 +222,83 @@ class TestTelemetryDB < Minitest::Test
     assert_equal 7, raw_stats_hourly(hour_ms)["total"]
   end
 
+  # Phase 3 follow-up — rollup finalize.
+
+  def test_tick_rollups_initial_only_rolls_current
+    now_ms = 7_200_000 + 123
+    assert_equal [[:rollup, 7_200_000, true]], DB.tick_rollups(nil, now_ms)
+  end
+
+  def test_tick_rollups_same_hour_only_rolls_current
+    cur = 7_200_000
+    assert_equal [[:rollup, cur, true]], DB.tick_rollups(cur, cur + 500)
+  end
+
+  def test_tick_rollups_rollover_finalizes_prev_then_sweeps_then_current
+    prev = 3_600_000
+    now_ms = 7_200_000 + 50
+    assert_equal(
+      [[:rollup, prev, false], [:finalize_sweep], [:rollup, 7_200_000, true]],
+      DB.tick_rollups(prev, now_ms)
+    )
+  end
+
+  def test_finalize_stale_provisional_flips_past_keeps_current
+    past = Time.utc(2026, 5, 23, 8, 0, 0)
+    past_ms = (past.to_f * 1000).to_i
+    cur = Time.utc(2026, 5, 23, 10, 0, 0)
+    cur_ms = (cur.to_f * 1000).to_i
+
+    @db.insert_query(sample_row(ts: past + 10, engine: "ractor", decision: "block_nxdomain"))
+    @db.rollup_hour(past_ms, engine: "ractor", provisional: true)
+    @db.insert_query(sample_row(ts: cur + 10, engine: "fiber", decision: "allow"))
+    @db.rollup_hour(cur_ms, engine: "fiber", provisional: true)
+
+    flipped = @db.finalize_stale_provisional(Time.utc(2026, 5, 23, 10, 30, 0))
+
+    # 2 rows per past hour (stats_hourly + stats_hourly_by_engine).
+    assert_equal 2, flipped
+    assert_equal 0, raw_stats_hourly(past_ms)["provisional"], "closed hour finalized"
+    assert_equal 1, raw_stats_hourly(cur_ms)["provisional"], "current hour stays provisional"
+    assert_equal 0, raw_by_engine(past_ms).first["provisional"]
+    assert_equal 1, raw_by_engine(cur_ms).first["provisional"]
+  end
+
+  def test_finalize_stale_provisional_preserves_aggregates
+    past = Time.utc(2026, 5, 23, 8, 0, 0)
+    past_ms = (past.to_f * 1000).to_i
+    @db.insert_query(sample_row(ts: past + 10, decision: "block_nxdomain", cache: "hit"))
+    @db.insert_query(sample_row(ts: past + 20, decision: "allow", cache: "miss"))
+    @db.rollup_hour(past_ms, engine: "ractor", provisional: true)
+    before = raw_stats_hourly(past_ms)
+
+    @db.finalize_stale_provisional(Time.utc(2026, 5, 23, 10, 0, 0))
+    after = raw_stats_hourly(past_ms)
+
+    # Flip is in-place: only `provisional` changes, aggregates are untouched.
+    assert_equal 0, after["provisional"]
+    assert_equal before["total"], after["total"]
+    assert_equal before["blocked"], after["blocked"]
+    assert_equal before["cached"], after["cached"]
+  end
+
+  def test_finalize_stale_provisional_is_partition_independent
+    past = Time.utc(2026, 5, 23, 8, 0, 0)
+    past_ms = (past.to_f * 1000).to_i
+    @db.insert_query(sample_row(ts: past + 10, decision: "block_nxdomain"))
+    @db.rollup_hour(past_ms, engine: "ractor", provisional: true)
+    total_before = raw_stats_hourly(past_ms)["total"]
+
+    # Drop the partition (as retention would), then finalize: the row must be
+    # flipped without being re-aggregated to zero.
+    with_raw_db { |db| db.execute("DROP TABLE queries_#{past.strftime("%Y%m%d")}") }
+    @db.finalize_stale_provisional(Time.utc(2026, 5, 23, 10, 0, 0))
+
+    row = raw_stats_hourly(past_ms)
+    assert_equal 0, row["provisional"]
+    assert_equal total_before, row["total"], "must not zero out a dropped-partition hour"
+  end
+
   private
 
   def sample_row(overrides = {})
