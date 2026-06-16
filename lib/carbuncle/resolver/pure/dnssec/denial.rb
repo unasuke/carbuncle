@@ -99,8 +99,10 @@ module Carbuncle
           # === NSEC3 (RFC 5155 §8) ===========================================
 
           # @param nsec3_rrs [Array<DnssecRR::NSEC3>] verified NSEC3 records
+          # @param aggressive [Boolean] when true (RFC 8198 §5.2) an opt-out
+          #   covering NSEC3 cannot prove NXDOMAIN, so synthesis is refused
           # @return [Symbol, nil]
-          def verify_nsec3_denial(nsec3_rrs, qname, qtype, zone, limits: Shared::LIMITS_V0)
+          def verify_nsec3_denial(nsec3_rrs, qname, qtype, zone, limits: Shared::LIMITS_V0, aggressive: false)
             return nil if nsec3_rrs.empty?
             qname = normalize(qname)
             zone = normalize(zone)
@@ -129,6 +131,10 @@ module Carbuncle
               # §8.6: DS NODATA via opt-out → the delegation is unsigned (insecure).
               return :insecure_delegation
             end
+
+            # RFC 8198 §5.2: an opt-out covering NSEC3 does not prove the name's
+            # non-existence, so it cannot be used for aggressive synthesis.
+            return nil if aggressive && (nc_cover.flags & OPT_OUT) != 0
 
             # §8.4 Name Error: also need the wildcard at the closest encloser
             # covered (or, opt-out, accept the next-closer cover alone for DS).

@@ -12,7 +12,7 @@ module Carbuncle
           def self?.canonical_labels: (String) -> Array[String]
           def self?.verify_nsec_denial: (Array[untyped], String, Integer, String) -> Symbol?
           def self?.nsec_closest_encloser: (untyped, String) -> String?
-          def self?.verify_nsec3_denial: (Array[untyped], String, Integer, String, ?limits: untyped) -> Symbol?
+          def self?.verify_nsec3_denial: (Array[untyped], String, Integer, String, ?limits: untyped, ?aggressive: bool) -> Symbol?
           def self?.index_nsec3: (Array[untyped]) -> Hash[Symbol, untyped]?
           def self?.nsec3_match: (Hash[Symbol, untyped], String, untyped) -> untyped
           def self?.nsec3_cover: (Hash[Symbol, untyped], String, untyped) -> untyped

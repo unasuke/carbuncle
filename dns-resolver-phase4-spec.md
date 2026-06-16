@@ -246,7 +246,7 @@ conformance (3 経路 + Knot 署名ゾーン) / KeyTrap fuzz。
       を検証結果で設定。
 - [x] RFC 5011 自動更新器 (root DNSKEY 定期取得、KSK 状態を `managed_keys_path` に永続、
       hold-down 30 日、失敗時継続+警告)。
-- [ ] aggressive NSEC: negative cache (LRU) を拡張し検証済み NSEC/NSEC3 範囲を保持・合成。
+- [x] aggressive NSEC: negative cache (LRU) を拡張し検証済み NSEC/NSEC3 範囲を保持・合成。
 - [x] EDE (RFC 8914) 6+7/8/9/10 を `Edns.options` にエンコード。
 - [ ] エンジン配線: 各ドライバが解決後に Chain パスを駆動。RactorEngine の Validator Pool
       を実検証へ、Fiber/Sync は `Pure::DNSSEC.validate_rrset` 同期直呼び。
@@ -344,6 +344,17 @@ conformance (3 経路 + Knot 署名ゾーン) / KeyTrap fuzz。
   AddPend→hold-down→Valid、KeyRem→Missing→KeyPres、RevBit→Revoked(anchor 除外)、自己署名
   なし REVOKE 無効、RemTime→Removed purge、永続化往復を検証 (green)。
   **driver 接続 (root DNSKEY 定期取得→update→保存) は engine 配線 (項目10) で実施。**
+- 2026-06-16: チェックリスト 8 完了。`Pure::DNSSEC::AggressiveCache`
+  (`pure/dnssec/aggressive_cache.rb`) を実装 (RFC 8198)。RRSIG 検証済みの NSEC/NSEC3 を
+  signer ゾーンごとに expiry 付きで保持し、cache miss 時に `synthesize(qname, qtype,
+  qclass, now)` が `Denial` 規則で NXDOMAIN/NODATA をローカル合成 (上流非問い合わせ)、
+  証明不足/insecure は nil で上流フォールバック。**opt-out covering の NSEC3 は NXDOMAIN
+  合成不可** (§5.2) のため `Denial.verify_nsec3_denial(..., aggressive: true)` を追加。
+  TTL は §5.4 で 10800s 上限想定 (expires_at は driver が SOA.MINIMUM で算出)。LRU 上限
+  (容量超過で最古を evict)・`evict_expired`。完全一致の `Pure::Cache` を補完する範囲
+  index store (engine が miss 時に参照)。NXDOMAIN/NODATA 合成・範囲外 miss・期限切れ・
+  非 IN・容量 evict・opt-out 拒否を検証 (green)。pure・rbs・steep green。
+  **engine の miss-path 参照と挿入は項目10 で配線。**
 
 ### 確定した設計 (バッチ別サマリ)
 

@@ -1,0 +1,33 @@
+module Carbuncle
+  module Resolver
+    module Pure
+      module DNSSEC
+        class AggressiveCache
+          MAX_TTL: Integer
+
+          class Record < Data
+            attr_reader rr: untyped
+            attr_reader zone: String
+            attr_reader kind: Symbol
+            attr_reader expires_at: Numeric
+            def self.new: (rr: untyped, zone: String, kind: Symbol, expires_at: Numeric) -> Record
+          end
+
+          attr_reader capacity: Integer
+
+          def initialize: (capacity: Integer) -> void
+          def size: () -> Integer
+          def insert: (zone: String, expires_at: Numeric, ?nsec: Array[untyped], ?nsec3: Array[untyped]) -> void
+          def synthesize: (String, Integer, Integer, Numeric, ?limits: untyped) -> Symbol?
+          def evict_expired: (Numeric) -> Integer
+
+          private
+          def store_record: (String, Symbol, untyped, Numeric) -> void
+          def evict_overflow: () -> void
+          def candidate_zones: (String, Numeric) -> Array[String]
+          def live_records: (String, Symbol, Numeric) -> Array[untyped]
+        end
+      end
+    end
+  end
+end
