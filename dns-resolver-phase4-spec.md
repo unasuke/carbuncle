@@ -238,7 +238,7 @@ conformance (3 経路 + Knot 署名ゾーン) / KeyTrap fuzz。
 - [x] `Codec.canonical_rdata(rr)` (RFC 4034 §6.2、パース済み RR から再生成) + ゴールデン。
 - [x] `Pure::DNSSEC.validate_rrset(canonical, rrsig, dnskey_set, now)` (鍵集合検証、
       `dnssec_max_sig_verify`/`dnssec_max_key_try` カウント、OpenSSL)。
-- [ ] `Pure::DNSSEC::Chain` 状態機械 (top-down、`[:fetch_rrset]`/`[:verify]`/`[:done]`、
+- [x] `Pure::DNSSEC::Chain` 状態機械 (top-down、`[:fetch_rrset]`/`[:verify]`/`[:done]`、
       DS digest 照合、NSEC/NSEC3 フル否認証明、`nsec3_max_iterations` 上限)。
 - [x] trust anchor ローダ (presentation 形式 DNSKEY/DS) + Config
       `dnssec.trust_anchor`/`dnssec.managed_keys_path` 検証・読込。設定時のみ検証 ON。
@@ -312,6 +312,19 @@ conformance (3 経路 + Knot 署名ゾーン) / KeyTrap fuzz。
   **残: Chain オーケストレーション本体** (trust anchor→root→ゾーンの top-down DS→DNSKEY
   連鎖、`[:fetch_rrset]`/`[:verify]`/`[:done]` effect、apex DNSKEY を DS 照合で確立)。
   validator/denial/ds_matches の部品は揃ったので、Chain はそれらを束ねる状態機械。
+- 2026-06-16: チェックリスト 4 **完了**。`Pure::DNSSEC::Chain` (`pure/dnssec/chain.rb`)
+  を実装 (ADR-033、`Pure::Iterative` と同じ関数型 `State`/`next_action`/`apply_*`)。
+  trust anchor(root)→signer ゾーンへラベル境界ごとに top-down: 各境界で DS を取得・
+  検証 (`[:verify]`)→DS 照合鍵で DNSKEY RRset を検証して確立、DS が認証否認されたら
+  以降 insecure (NS あり DS なしの委任)。effect は `[:fetch_rrset, name, type]` /
+  `[:verify, label, canonical, rrsig, dnskey_set]` / `[:done, dnssec_state, reason]`。
+  最終的に answer (positive) を確立鍵で検証、または denial (negative) を RRSIG 検証後に
+  `Denial` で構造検査。resolution 横断の `dnssec_max_sig_verify` を emit verify 数で上限。
+  テスト用ヘルパ `test/support/dnssec_signer.rb` で **実 ECDSA 鍵の署名済み root→example
+  2階層**を構築し、スタブドライバ + 実 `validate_rrset` で統合検証: secure 正引き /
+  改竄→bogus / 未署名委任→insecure / DS 不一致→bogus / NXDOMAIN→secure (5 例 green)。
+  現状の制約: 単一 answer RRset (CNAME 連鎖の複数ゾーンは後続)、境界は per-label 降下
+  (cut 間 ENT は NODATA-DS で continue 扱い)。
 
 ### 確定した設計 (バッチ別サマリ)
 
