@@ -38,7 +38,11 @@ module Carbuncle
           :sidequery,        # {ns_name:, family:} when this State is a sub-resolution; nil otherwise
           # delegation cache
           :pending_cache_puts,           # Array of {key:, rrs:} RRsets (NS delegations / NS addresses) awaiting :cache_put
-          :started_from_delegation_cache # true if this qname's resolution began at a cached (non-root) delegation
+          :started_from_delegation_cache, # true if this qname's resolution began at a cached (non-root) delegation
+          # Phase 4: when true, outgoing upstream queries carry DO=1 so the
+          # authoritative servers return RRSIG/NSEC/DNSKEY for the Chain to verify
+          # (design doc / ADR-040). Default false keeps the non-DNSSEC path intact.
+          :dnssec
         )
 
         ROOT = "."
@@ -52,7 +56,7 @@ module Carbuncle
         #   default) keeps the State at "final stage" so the outgoing query is
         #   always the full qname — compatible with Phase 0 SyncDriver and tests.
         # @return [State]
-        def self.initial(query:, limits:, root_hints:, qname_minimization: false)
+        def self.initial(query:, limits:, root_hints:, qname_minimization: false, dnssec: false)
           q = query.questions.first
           raise ArgumentError, "no question" if q.nil?
           qname_lc = q.qname.downcase
@@ -83,7 +87,8 @@ module Carbuncle
             oob_targets_used: 0,
             sidequery: nil,
             pending_cache_puts: [].freeze,
-            started_from_delegation_cache: false
+            started_from_delegation_cache: false,
+            dnssec: dnssec
           )
         end
 
@@ -257,7 +262,7 @@ module Carbuncle
             # (a sub-resolution started from the root hints) before we can query it.
             return start_sidequery(state, next_candidate, bytes)
           end
-          packet = build_query_packet(tx, expected_case, outgoing_qtype, state.qclass)
+          packet = build_query_packet(tx, expected_case, outgoing_qtype, state.qclass, dnssec: state.dnssec)
           state.with(
             expected_case: expected_case,
             last_sent_tx: tx,
@@ -411,13 +416,13 @@ module Carbuncle
 
         # ---------- private-ish helpers ----------
 
-        def self.response_skeleton(query, rcode:, answers: [], authority: [], additional: [])
+        def self.response_skeleton(query, rcode:, answers: [], authority: [], additional: [], ad: 0, edns_options: [])
           q = query.questions.first
           questions = [Question.new(qname: q.qname.downcase, qtype: q.qtype, qclass: q.qclass)]
           header = Wire::Header.new(
             id: query.header.id,
             qr: 1, opcode: query.header.opcode, aa: 0, tc: 0, rd: query.header.rd, ra: 1,
-            z: 0, ad: 0, cd: 0, rcode: rcode,
+            z: 0, ad: ad, cd: query.header.cd, rcode: rcode,
             qd_count: questions.length,
             an_count: answers.length,
             ns_count: authority.length,
@@ -429,7 +434,7 @@ module Carbuncle
               extended_rcode: 0,
               version: 0,
               do_flag: query.edns.do_flag,
-              options: [].freeze
+              options: edns_options.freeze
             )
           end
           Wire::Message.new(
@@ -489,17 +494,22 @@ module Carbuncle
         end
         private_class_method :randomize_case
 
-        def self.build_query_packet(txid, qname, qtype, qclass)
+        def self.build_query_packet(txid, qname, qtype, qclass, dnssec: false)
           header = Wire::Header.new(
             id: txid, qr: 0, opcode: 0, aa: 0, tc: 0, rd: 0, ra: 0,
             z: 0, ad: 0, cd: 0, rcode: 0,
-            qd_count: 1, an_count: 0, ns_count: 0, ar_count: 0
+            qd_count: 1, an_count: 0, ns_count: 0, ar_count: (dnssec ? 1 : 0)
           )
           q = Wire::Question.new(qname: qname, qtype: qtype, qclass: qclass)
+          # DNSSEC: advertise EDNS with DO=1 (RFC 6891 buffer 1232 per flag-day)
+          # so authoritative servers attach RRSIG/NSEC/DNSKEY for the Chain.
+          edns = if dnssec
+            Wire::Edns.new(udp_size: 1232, extended_rcode: 0, version: 0, do_flag: true, options: [].freeze)
+          end
           msg = Wire::Message.new(
             header: header, questions: [q].freeze,
             answers: [].freeze, authority: [].freeze, additional: [].freeze,
-            edns: nil
+            edns: edns
           )
           Wire.encode(msg)
         end
@@ -900,7 +910,8 @@ module Carbuncle
             oob_targets_used: oob,
             sidequery: {ns_name: ns_name, family: family}.freeze,
             pending_cache_puts: [].freeze,
-            started_from_delegation_cache: false
+            started_from_delegation_cache: false,
+            dnssec: parent.dnssec
           )
         end
         private_class_method :build_sidequery_state

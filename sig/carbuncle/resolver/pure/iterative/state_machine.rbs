@@ -42,6 +42,7 @@ module Carbuncle
           attr_reader sidequery: Hash[Symbol, untyped]?
           attr_reader pending_cache_puts: Array[untyped]
           attr_reader started_from_delegation_cache: bool
+          attr_reader dnssec: bool
 
           def self.new: (
             client_query: Wire::Message,
@@ -68,13 +69,14 @@ module Carbuncle
             oob_targets_used: Integer,
             sidequery: Hash[Symbol, untyped]?,
             pending_cache_puts: Array[untyped],
-            started_from_delegation_cache: bool
+            started_from_delegation_cache: bool,
+            dnssec: bool
           ) -> State
 
           def with: (**untyped) -> State
         end
 
-        def self.initial: (query: Wire::Message, limits: Shared::Limits, root_hints: Array[NSCandidate], ?qname_minimization: bool) -> State
+        def self.initial: (query: Wire::Message, limits: Shared::Limits, root_hints: Array[NSCandidate], ?qname_minimization: bool, ?dnssec: bool) -> State
         def self.next_action: (State) -> effect
         def self.apply_cache_hit: (State, Cache::Entry?, ?Float?) -> State
         def self.apply_delegation: (State, Cache::Delegation?) -> State
@@ -86,7 +88,7 @@ module Carbuncle
         def self.fail_response: (State, Symbol) -> Wire::Message
         def self.fail_response_for_query: (Wire::Message, Symbol) -> Wire::Message
         def self.block_response: (query: Wire::Message, decision: Symbol) -> Wire::Message
-        def self.response_skeleton: (Wire::Message, rcode: Integer, ?answers: Array[untyped], ?authority: Array[untyped], ?additional: Array[untyped]) -> Wire::Message
+        def self.response_skeleton: (Wire::Message, rcode: Integer, ?answers: Array[untyped], ?authority: Array[untyped], ?additional: Array[untyped], ?ad: Integer, ?edns_options: Array[untyped]) -> Wire::Message
         def self.outgoing_question: (State) -> [String, Integer]
         def self.intermediate_stage?: (State) -> bool
       end

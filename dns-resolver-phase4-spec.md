@@ -242,7 +242,7 @@ conformance (3 経路 + Knot 署名ゾーン) / KeyTrap fuzz。
       DS digest 照合、NSEC/NSEC3 フル否認証明、`nsec3_max_iterations` 上限)。
 - [x] trust anchor ローダ (presentation 形式 DNSKEY/DS) + Config
       `dnssec.trust_anchor`/`dnssec.managed_keys_path` 検証・読込。設定時のみ検証 ON。
-- [ ] 上流クエリ DO=1 (DNSSEC 有効時)、CD/AD bit = RFC 標準、`response_skeleton` の AD
+- [x] 上流クエリ DO=1 (DNSSEC 有効時)、CD/AD bit = RFC 標準、`response_skeleton` の AD
       を検証結果で設定。
 - [x] RFC 5011 自動更新器 (root DNSKEY 定期取得、KSK 状態を `managed_keys_path` に永続、
       hold-down 30 日、失敗時継続+警告)。
@@ -355,6 +355,16 @@ conformance (3 経路 + Knot 署名ゾーン) / KeyTrap fuzz。
   index store (engine が miss 時に参照)。NXDOMAIN/NODATA 合成・範囲外 miss・期限切れ・
   非 IN・容量 evict・opt-out 拒否を検証 (green)。pure・rbs・steep green。
   **engine の miss-path 参照と挿入は項目10 で配線。**
+- 2026-06-16: チェックリスト 6 完了。DO/CD/AD の bit plumbing。`Pure::Iterative::State` に
+  `dnssec` フラグ追加 (既定 false で既存パス不変)、`initial(dnssec:)` で設定、sidequery
+  子へ継承。`build_query_packet(dnssec:)` が DO=1 + EDNS (bufsize 1232) を上流クエリに付与。
+  `response_skeleton` を `ad:`/`edns_options:` 受けに拡張し CD は **クエリの CD を echo**
+  (RFC 標準)。`Pure::DNSSEC::Response` (`pure/dnssec/response.rb`) に純粋判定:
+  `cd_passthrough?` (CD=1 で検証スキップ素通し)、`fail_closed?` (bogus は全員 SERVFAIL)、
+  `ad_bit?`/`ad_value` (secure かつ クライアント DO=1 or AD=1 のみ AD) — ADR-040。
+  非 DNSSEC は DO 無し・DNSSEC は DO=1、AD 既定/設定・CD echo・EDE options 添付、
+  fail_closed/ad_bit/cd_passthrough を検証 (green)。フルテスト・rbs・steep green。
+  **実際の Chain 起動と bit 適用 (検証結果→AD/SERVFAIL/EDE) は engine 配線 (項目10) で接続。**
 
 ### 確定した設計 (バッチ別サマリ)
 

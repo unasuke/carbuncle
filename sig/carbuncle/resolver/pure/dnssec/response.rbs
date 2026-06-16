@@ -1,0 +1,14 @@
+module Carbuncle
+  module Resolver
+    module Pure
+      module DNSSEC
+        module Response
+          def self?.cd_passthrough?: (untyped) -> bool
+          def self?.fail_closed?: (Symbol) -> bool
+          def self?.ad_bit?: (Symbol, untyped) -> bool
+          def self?.ad_value: (Symbol, untyped) -> Integer
+        end
+      end
+    end
+  end
+end
