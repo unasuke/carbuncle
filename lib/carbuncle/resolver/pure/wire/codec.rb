@@ -121,6 +121,76 @@ module Carbuncle
             encode(message).bytesize
           end
 
+          # Canonical RDATA per RFC 4034 §6.2 as corrected by RFC 6840 §5.1.
+          # Returns ONLY the RDATA bytes (no owner/type/class/ttl/rdlength) with
+          # every embedded domain name fully expanded (uncompressed) and the names
+          # of the listed RR types downcased. The two RFC 6840 corrections matter
+          # for verification correctness:
+          #   * RRSIG signer name IS downcased.
+          #   * NSEC next domain name is NOT downcased.
+          # @param rr a parsed RR struct
+          # @return [String] ASCII-8BIT canonical RDATA
+          def canonical_rdata(rr)
+            case rr
+            when RR::A, RR::AAAA
+              rr.addr.hton
+            when RR::NS
+              canonical_name(rr.nsdname)
+            when RR::CNAME
+              canonical_name(rr.target)
+            when RR::PTR
+              canonical_name(rr.ptrdname)
+            when RR::SOA
+              out = String.new(encoding: Encoding::ASCII_8BIT)
+              out << canonical_name(rr.mname)
+              out << canonical_name(rr.rname)
+              out << [rr.serial, rr.refresh, rr.retry, rr.expire, rr.minimum].pack("N5")
+              out
+            when RR::MX
+              [rr.preference].pack("n") + canonical_name(rr.exchange)
+            when RR::SRV
+              [rr.priority, rr.weight, rr.port].pack("nnn") + canonical_name(rr.target)
+            when RR::TXT
+              out = String.new(encoding: Encoding::ASCII_8BIT)
+              rr.strings.each do |s|
+                bytes = s.b
+                out << [bytes.bytesize].pack("C") << bytes
+              end
+              out
+            when DnssecRR::DNSKEY
+              DnssecRR.encode_dnskey_rdata(rr)
+            when DnssecRR::RRSIG
+              # signer name downcased (RFC 6840 §5.1). Note this whole-RR canonical
+              # RDATA is for completeness; verification uses the signer-canonical
+              # RRSIG prefix built in Pure::DNSSEC, not this.
+              out = String.new(encoding: Encoding::ASCII_8BIT)
+              out << [rr.type_covered, rr.algorithm, rr.labels, rr.original_ttl,
+                rr.expiration, rr.inception, rr.key_tag].pack("nCCNNNn")
+              out << canonical_name(rr.signer_name)
+              out << rr.signature.b
+              out
+            when DnssecRR::NSEC
+              # next domain NOT downcased (RFC 6840 §5.1); uncompressed.
+              out = String.new(encoding: Encoding::ASCII_8BIT)
+              out << encode_name(rr.next_domain)
+              out << DnssecRR.encode_type_bitmap(rr.types)
+              out
+            when DnssecRR::NSEC3
+              DnssecRR.encode_nsec3_rdata(rr)
+            when DnssecRR::DS
+              DnssecRR.encode_ds_rdata(rr)
+            when RR::Unknown
+              rr.rdata.b
+            else
+              raise EncodeError, "no canonical_rdata for RR class: #{rr.class}"
+            end
+          end
+
+          # Encode a domain name in canonical form: ASCII-downcased and uncompressed.
+          def canonical_name(name)
+            encode_name(ascii_downcase(name))
+          end
+
           # === decode helpers ===
 
           def decode_header(id, flags, qd, an, ns, ar)
@@ -262,6 +332,16 @@ module Carbuncle
                 name: name, ttl: ttl, priority: priority,
                 weight: weight, port: port, target: target
               )
+            when TYPE[:DNSKEY]
+              DnssecRR.decode_dnskey(name, ttl, rdata)
+            when TYPE[:RRSIG]
+              DnssecRR.decode_rrsig(name, ttl, rdata, full_buf, rdata_start)
+            when TYPE[:NSEC]
+              DnssecRR.decode_nsec(name, ttl, rdata, full_buf, rdata_start)
+            when TYPE[:NSEC3]
+              DnssecRR.decode_nsec3(name, ttl, rdata)
+            when TYPE[:DS]
+              DnssecRR.decode_ds(name, ttl, rdata)
             else
               RR::Unknown.new(
                 name: name, ttl: ttl, type: type,
@@ -390,6 +470,16 @@ module Carbuncle
             when RR::SRV
               rdata = [rr.priority, rr.weight, rr.port].pack("nnn") + encode_name(rr.target)
               encode_rr_frame(rr.name, TYPE[:SRV], CLASS_IN, rr.ttl, rdata)
+            when DnssecRR::DNSKEY
+              encode_rr_frame(rr.name, TYPE[:DNSKEY], CLASS_IN, rr.ttl, DnssecRR.encode_dnskey_rdata(rr))
+            when DnssecRR::RRSIG
+              encode_rr_frame(rr.name, TYPE[:RRSIG], CLASS_IN, rr.ttl, DnssecRR.encode_rrsig_rdata(rr))
+            when DnssecRR::NSEC
+              encode_rr_frame(rr.name, TYPE[:NSEC], CLASS_IN, rr.ttl, DnssecRR.encode_nsec_rdata(rr))
+            when DnssecRR::NSEC3
+              encode_rr_frame(rr.name, TYPE[:NSEC3], CLASS_IN, rr.ttl, DnssecRR.encode_nsec3_rdata(rr))
+            when DnssecRR::DS
+              encode_rr_frame(rr.name, TYPE[:DS], CLASS_IN, rr.ttl, DnssecRR.encode_ds_rdata(rr))
             when RR::Unknown
               encode_rr_frame(rr.name, rr.type, CLASS_IN, rr.ttl, rr.rdata.b)
             else

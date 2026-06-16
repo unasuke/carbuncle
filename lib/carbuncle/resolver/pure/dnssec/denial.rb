@@ -1,0 +1,265 @@
+# frozen_string_literal: true
+
+require "openssl"
+
+module Carbuncle
+  module Resolver
+    module Pure
+      module DNSSEC
+        # Authenticated denial of existence (RFC 4035 §5.4 for NSEC, RFC 5155 §8
+        # for NSEC3). These functions check only the *proof structure*; the Chain
+        # must have already RRSIG-verified the NSEC/NSEC3 RRsets (design doc
+        # §9.3.6) before calling here.
+        #
+        # Each verify_* returns:
+        #   :nxdomain / :nodata  — denial proven secure
+        #   :insecure_delegation — NSEC3 opt-out proves an unsigned delegation
+        #                          (the DS does not exist; treat child as insecure)
+        #   nil                  — proof failed (caller treats as bogus)
+        module Denial
+          BASE32HEX = "0123456789abcdefghijklmnopqrstuv"
+          BASE32HEX_INV = BASE32HEX.each_char.with_index.to_h { |c, i| [c, i] }.freeze
+
+          # NSEC3 type bit / flag helpers.
+          OPT_OUT = 0x01
+
+          module_function
+
+          # === canonical name ordering (RFC 4034 §6.1) =======================
+
+          # @return [-1,0,1] canonical comparison of two FQDNs, case-insensitive
+          def name_cmp(a, b)
+            la = canonical_labels(a)
+            lb = canonical_labels(b)
+            # Compare from the rightmost (most significant) label.
+            ra = la.reverse
+            rb = lb.reverse
+            ra.each_index do |i|
+              return 1 if i >= rb.length # b is a proper ancestor → sorts first
+              c = ra[i] <=> rb[i]
+              return c unless c.zero?
+            end
+            (la.length <=> lb.length)
+          end
+
+          # Does NSEC [owner, next) cover `name` (strictly between), with the
+          # zone-apex wraparound at the last NSEC (owner >= next)?
+          def covered_by?(owner, next_name, name)
+            o = name_cmp(owner, name)
+            n = name_cmp(next_name, name)
+            if name_cmp(owner, next_name) < 0
+              o < 0 && n > 0 # owner < name < next
+            else
+              # wrap: last NSEC of the zone. covers name > owner OR name < next.
+              o < 0 || n > 0
+            end
+          end
+
+          def canonical_labels(name)
+            return [] if name == "." || name.empty?
+            stripped = name.end_with?(".") ? name[0..-2] : name
+            stripped.split(".").map { |l| l.b.downcase }
+          end
+
+          # === NSEC (RFC 4035 §5.4) ==========================================
+
+          # @param nsec_rrs [Array<DnssecRR::NSEC>] verified NSEC records
+          def verify_nsec_denial(nsec_rrs, qname, qtype, _zone)
+            qname = normalize(qname)
+            # NODATA: an NSEC whose owner == qname and bitmap lacks qtype + CNAME.
+            match = nsec_rrs.find { |n| name_cmp(n.name, qname) == 0 }
+            if match
+              return nil if match.types.include?(qtype)
+              return nil if match.types.include?(Wire::TYPE[:CNAME])
+              return :nodata
+            end
+
+            # NXDOMAIN: an NSEC covers qname AND an NSEC covers *.closest-encloser.
+            cover = nsec_rrs.find { |n| covered_by?(n.name, n.next_domain, qname) }
+            return nil unless cover
+            ce = nsec_closest_encloser(cover, qname)
+            return nil unless ce
+            wildcard = "*.#{ce}"
+            return nil unless name_cmp(wildcard, qname) != 0 # sanity
+            wc_match = nsec_rrs.any? { |n| name_cmp(n.name, wildcard) == 0 }
+            wc_cover = nsec_rrs.any? { |n| covered_by?(n.name, n.next_domain, wildcard) }
+            (wc_match || wc_cover) ? :nxdomain : nil
+          end
+
+          # Closest encloser for NSEC NXDOMAIN: the longest ancestor of qname that
+          # is also an ancestor-or-self of the covering NSEC's owner or next.
+          def nsec_closest_encloser(cover, qname)
+            ancestors = ancestors_of(qname)
+            ancestors.each do |anc|
+              return anc if ancestor_or_equal?(anc, cover.name) || ancestor_or_equal?(anc, cover.next_domain)
+            end
+            nil
+          end
+
+          # === NSEC3 (RFC 5155 §8) ===========================================
+
+          # @param nsec3_rrs [Array<DnssecRR::NSEC3>] verified NSEC3 records
+          # @return [Symbol, nil]
+          def verify_nsec3_denial(nsec3_rrs, qname, qtype, zone, limits: Shared::LIMITS_V0)
+            return nil if nsec3_rrs.empty?
+            qname = normalize(qname)
+            zone = normalize(zone)
+            params = nsec3_rrs.first
+            # §8.2: reject mixed params; §8.1: only hash alg 1 (SHA-1) defined.
+            return nil unless nsec3_rrs.all? { |n| same_params?(n, params) }
+            return nil unless params.hash_algorithm == 1
+            return nil if params.iterations > limits.nsec3_max_iterations
+
+            indexed = index_nsec3(nsec3_rrs)
+            return nil if indexed.nil?
+
+            if (m = nsec3_match(indexed, qname, params))
+              # NODATA: matching NSEC3 for QNAME, QTYPE + CNAME absent (§8.5/§8.6).
+              return nil if m.types.include?(qtype) || m.types.include?(Wire::TYPE[:CNAME])
+              return :nodata
+            end
+
+            # No direct match → need a closest encloser proof (§8.3).
+            ce, next_closer = closest_encloser_nsec3(indexed, qname, zone, params)
+            return nil unless ce
+            nc_cover = nsec3_cover(indexed, next_closer, params)
+            return nil unless nc_cover
+
+            if qtype == Wire::TYPE[:DS] && (nc_cover.flags & OPT_OUT) != 0
+              # §8.6: DS NODATA via opt-out → the delegation is unsigned (insecure).
+              return :insecure_delegation
+            end
+
+            # §8.4 Name Error: also need the wildcard at the closest encloser
+            # covered (or, opt-out, accept the next-closer cover alone for DS).
+            wildcard = "*.#{ce}"
+            wc_cover = nsec3_cover(indexed, wildcard, params) || nsec3_match(indexed, wildcard, params)
+            wc_cover ? :nxdomain : nil
+          end
+
+          # Build [{owner_hash, record}] + a hash->record map; nil on bad base32.
+          def index_nsec3(nsec3_rrs)
+            list = nsec3_rrs.map do |rr|
+              first_label = rr.name.split(".").first
+              owner_hash = base32hex_decode(first_label)
+              return nil unless owner_hash
+              {owner_hash: owner_hash, next_hash: rr.next_hashed_owner.b, rr: rr}
+            end
+            {list: list, by_hash: list.to_h { |e| [e[:owner_hash], e[:rr]] }}
+          end
+
+          def nsec3_match(indexed, name, params)
+            h = nsec3_hash(name, params)
+            indexed[:by_hash][h]
+          end
+
+          def nsec3_cover(indexed, name, params)
+            h = nsec3_hash(name, params)
+            indexed[:list].each do |e|
+              return e[:rr] if hash_covered?(e[:owner_hash], e[:next_hash], h)
+            end
+            nil
+          end
+
+          # RFC 5155 §8.3 closest encloser proof. Returns [ce_name, next_closer].
+          def closest_encloser_nsec3(indexed, qname, zone, params)
+            ancestors = ancestors_within_zone(qname, zone) # qname's parent .. zone, longest first
+            ancestors.each_with_index do |anc, i|
+              next unless nsec3_match(indexed, anc, params)
+              # anc is matched → it's the closest encloser; next closer is one
+              # label longer toward qname.
+              next_closer = (i == 0) ? qname : ancestors[i - 1]
+              return [anc, next_closer]
+            end
+            nil
+          end
+
+          def same_params?(a, b)
+            a.hash_algorithm == b.hash_algorithm && a.iterations == b.iterations && a.salt == b.salt
+          end
+
+          # IH(salt, name, iterations) per RFC 5155 §5.
+          def nsec3_hash(name, params)
+            wire = Wire::Codec.encode_name(downcase_name(name))
+            digest = OpenSSL::Digest.digest("SHA1", wire + params.salt.b)
+            params.iterations.times do
+              digest = OpenSSL::Digest.digest("SHA1", digest + params.salt.b)
+            end
+            digest
+          end
+
+          def hash_covered?(owner_hash, next_hash, h)
+            if owner_hash < next_hash
+              owner_hash < h && h < next_hash
+            else
+              # wrap at the last NSEC3 of the chain
+              h > owner_hash || h < next_hash
+            end
+          end
+
+          # === shared name helpers ===========================================
+
+          def normalize(name)
+            return "." if name.nil? || name.empty? || name == "."
+            n = name.b
+            n.end_with?(".") ? n : "#{n}."
+          end
+
+          def downcase_name(name)
+            name.b.gsub(/[A-Z]/) { |c| (c.ord + 0x20).chr }
+          end
+
+          # Proper ancestors of qname (excluding qname itself), longest first,
+          # down to the root.
+          def ancestors_of(qname)
+            labels = canonical_labels(qname)
+            (1...labels.length).map { |i| labels[i..].join(".") + "." } + ["."]
+          end
+
+          # Ancestors of qname from its parent up to and including zone, longest
+          # first. Used to walk the closest-encloser candidates within the zone.
+          def ancestors_within_zone(qname, zone)
+            ql = canonical_labels(qname)
+            zl = canonical_labels(zone)
+            result = []
+            depth = ql.length - 1
+            while depth >= zl.length
+              result << (ql[(ql.length - depth)..].join(".") + ".")
+              depth -= 1
+            end
+            result << (zl.empty? ? "." : zl.join(".") + ".")
+            result
+          end
+
+          # Is `anc` an ancestor of (or equal to) `name`?
+          def ancestor_or_equal?(anc, name)
+            al = canonical_labels(anc)
+            nl = canonical_labels(name)
+            return false if al.length > nl.length
+            al.reverse.each_index.all? { |i| al.reverse[i] == nl.reverse[i] }
+          end
+
+          # === base32hex (RFC 4648 §7, lowercase, no padding) ================
+
+          def base32hex_decode(label)
+            return nil if label.nil? || label.empty?
+            bits = 0
+            value = 0
+            out = String.new(encoding: Encoding::ASCII_8BIT)
+            label.downcase.each_char do |ch|
+              v = BASE32HEX_INV[ch]
+              return nil unless v
+              value = (value << 5) | v
+              bits += 5
+              if bits >= 8
+                bits -= 8
+                out << ((value >> bits) & 0xFF).chr
+              end
+            end
+            out
+          end
+        end
+      end
+    end
+  end
+end

@@ -25,14 +25,22 @@ module Carbuncle
           :iterator_count, :workers_per_listener, :worker_local_size,
           :cache_max_entries, :refresh_interval, :log_level, :control_socket,
           :engine, :telemetry_db_path, :telemetry_retention_days, :query_log,
-          :control_token_file, :policy_sources, :policy_allowlist, :policy_block_mode
+          :control_token_file, :policy_sources, :policy_allowlist, :policy_block_mode,
+          :dnssec
+
+        # DNSSEC validation is enabled only when `dnssec.trust_anchor` is set
+        # (Phase 4 / ADR-036). managed_keys_path holds the RFC 5011 read-write
+        # state and defaults next to the bootstrap anchor.
+        Dnssec = Data.define(:trust_anchor, :managed_keys_path, :enabled) do
+          def enabled? = enabled
+        end
 
         def initialize(raw, listen_specs:, limits:, initial_snapshot:, root_hints:,
           iterator_count:, workers_per_listener:, worker_local_size:,
           cache_max_entries:, refresh_interval:, log_level:, control_socket:, engine:,
           telemetry_db_path: nil, telemetry_retention_days: 30, query_log: :blocked_only,
           control_token_file: nil, policy_sources: nil, policy_allowlist: nil,
-          policy_block_mode: nil)
+          policy_block_mode: nil, dnssec: nil)
           @raw = raw
           @listen_specs = listen_specs.freeze
           @limits = limits
@@ -56,6 +64,7 @@ module Carbuncle
           @policy_sources = policy_sources
           @policy_allowlist = policy_allowlist
           @policy_block_mode = policy_block_mode
+          @dnssec = dnssec || Dnssec.new(trust_anchor: nil, managed_keys_path: nil, enabled: false)
         end
 
         class ValidationError < StandardError
@@ -150,8 +159,33 @@ module Carbuncle
             control_token_file: overrides[:control_token_file] || control_block[:token_file],
             policy_sources: policy_inputs[:sources],
             policy_allowlist: policy_inputs[:allowlist],
-            policy_block_mode: policy_inputs[:block_mode]
+            policy_block_mode: policy_inputs[:block_mode],
+            dnssec: build_dnssec(hash[:dnssec] || {}, overrides)
           )
+        end
+
+        # Build the DNSSEC config. Validation is OFF unless `dnssec.trust_anchor`
+        # is set (ADR-036). When set, the anchor file must exist and parse; the
+        # managed-keys path (RFC 5011 read-write state) defaults next to it.
+        def self.build_dnssec(dnssec_block, overrides)
+          ta = overrides[:trust_anchor] || dnssec_block[:trust_anchor]
+          return Dnssec.new(trust_anchor: nil, managed_keys_path: nil, enabled: false) if ta.nil? || ta.to_s.empty?
+          ta = ta.to_s
+          errors = []
+          if !File.exist?(ta)
+            errors << {path: "dnssec.trust_anchor", message: "file not found: #{ta}"}
+          else
+            begin
+              anchors = Carbuncle::Resolver::Pure::DNSSEC::TrustAnchor.load_file(ta)
+              errors << {path: "dnssec.trust_anchor", message: "no DNSKEY/DS records found"} if anchors.empty?
+            rescue Carbuncle::Resolver::Pure::DNSSEC::TrustAnchor::ParseError => e
+              errors << {path: "dnssec.trust_anchor", message: "parse error: #{e.message}"}
+            end
+          end
+          raise ValidationError.new(errors) unless errors.empty?
+          managed = overrides[:managed_keys_path] || dnssec_block[:managed_keys_path] ||
+            File.join(File.dirname(File.expand_path(ta)), "carbuncle-managed-keys.json")
+          Dnssec.new(trust_anchor: ta, managed_keys_path: managed.to_s, enabled: true)
         end
 
         def self.build_listen_specs(hash, overrides)
