@@ -1,0 +1,28 @@
+module Carbuncle
+  module Resolver
+    module Pure
+      module DNSSEC
+        module TrustAnchor
+          class ParseError < StandardError
+          end
+
+          class Anchors < Data
+            attr_reader by_zone: Hash[String, Hash[Symbol, Array[untyped]]]
+            def self.new: (by_zone: Hash[String, Hash[Symbol, Array[untyped]]]) -> Anchors
+            def for: (String) -> Hash[Symbol, Array[untyped]]
+            def zones: () -> Array[String]
+            def empty?: () -> bool
+          end
+
+          def self?.load_file: (String) -> Anchors
+          def self?.parse: (String) -> Anchors
+          def self?.each_record: (String) { (Array[String]) -> void } -> void
+          def self?.split_record: (Array[String]) -> [String, String, Array[String]]
+          def self?.normalize_owner: (String) -> String
+          def self?.parse_dnskey: (String, Array[String]) -> Wire::DnssecRR::DNSKEY
+          def self?.parse_ds: (String, Array[String]) -> Wire::DnssecRR::DS
+        end
+      end
+    end
+  end
+end

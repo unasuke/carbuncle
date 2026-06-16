@@ -1,0 +1,69 @@
+module Carbuncle
+  module Resolver
+    module Pure
+      module DNSSEC
+        module Chain
+          class RRSet < Data
+            attr_reader owner: String
+            attr_reader type: Integer
+            attr_reader rrs: Array[untyped]
+            attr_reader rrsigs: Array[untyped]
+            def self.new: (owner: String, type: Integer, rrs: Array[untyped], rrsigs: Array[untyped]) -> RRSet
+          end
+
+          class Fetch < Data
+            attr_reader rrset: RRSet?
+            attr_reader denial: Array[RRSet]?
+            def self.new: (rrset: RRSet?, denial: Array[RRSet]?) -> Fetch
+            def found?: () -> bool
+          end
+
+          class State < Data
+            attr_reader query: Hash[Symbol, untyped]
+            attr_reader kind: Symbol
+            attr_reader answer: RRSet?
+            attr_reader denial: Array[RRSet]?
+            attr_reader signer_zone: String?
+            attr_reader trust_anchors: untyped
+            attr_reader now: untyped
+            attr_reader limits: untyped
+            attr_reader zones: Array[String]
+            attr_reader zi: Integer
+            attr_reader phase: Symbol
+            attr_reader current_keys: Array[untyped]
+            attr_reader secure: bool
+            attr_reader scratch: Hash[Symbol, untyped]
+            attr_reader verify_count: Integer
+            attr_reader result: Hash[Symbol, untyped]?
+            def self.new: (**untyped) -> State
+          end
+
+          def self?.start: (query: Hash[Symbol, untyped], kind: Symbol, trust_anchors: untyped, now: untyped, ?answer: untyped?, ?denial: untyped?, ?limits: untyped) -> State
+          def self?.next_action: (State) -> Array[untyped]
+          def self?.apply_fetch: (State, untyped) -> State
+          def self?.apply_verify: (State, Array[untyped]) -> State
+          def self?.action_establish_dnskey: (State) -> Array[untyped]
+          def self?.verify_action: (State, untyped, Array[untyped], Symbol) -> Array[untyped]
+          def self?.waiting_for_ds?: (State, String) -> bool
+          def self?.apply_ds_fetch: (State, untyped) -> State
+          def self?.apply_dnskey_fetch: (State, untyped) -> State
+          def self?.ds_set_for: (State, String) -> Array[untyped]
+          def self?.verify_more_or: (State, Symbol) { () -> State } -> State
+          def self?.pending_denial_rrsets: (State, Symbol) -> Array[untyped]
+          def self?.advance_zone: (State) -> State
+          def self?.start_final_verification: (State) -> State
+          def self?.confirm_insecure_delegation: (State) -> State
+          def self?.confirm_denial: (State) -> State
+          def self?.denial_result: (State, Array[untyped], String, Integer, parent: String) -> Symbol?
+          def self?.secure: (State) -> State
+          def self?.bogus: (State, Symbol) -> State
+          def self?.pick_rrsig: (untyped, Array[untyped]) -> untyped
+          def self?.zone_boundaries: (String, untyped) -> Array[String]
+          def self?.parent_zone: (String) -> String
+          def self?.normalize: (String?) -> String
+          def self?.done_state: (Hash[Symbol, untyped], Symbol, untyped, untyped, untyped, Symbol, Symbol) -> State
+        end
+      end
+    end
+  end
+end

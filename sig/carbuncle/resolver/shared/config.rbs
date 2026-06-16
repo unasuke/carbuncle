@@ -28,6 +28,15 @@ module Carbuncle
         attr_reader policy_sources: Array[Hash[Symbol, untyped]]?
         attr_reader policy_allowlist: Hash[Symbol, untyped]?
         attr_reader policy_block_mode: Symbol?
+        attr_reader dnssec: Dnssec
+
+        class Dnssec < Data
+          attr_reader trust_anchor: String?
+          attr_reader managed_keys_path: String?
+          attr_reader enabled: bool
+          def self.new: (trust_anchor: String?, managed_keys_path: String?, enabled: bool) -> Dnssec
+          def enabled?: () -> bool
+        end
 
         def initialize: (
           Hash[Symbol, untyped],
@@ -49,7 +58,8 @@ module Carbuncle
           ?control_token_file: String?,
           ?policy_sources: Array[Hash[Symbol, untyped]]?,
           ?policy_allowlist: Hash[Symbol, untyped]?,
-          ?policy_block_mode: Symbol?
+          ?policy_block_mode: Symbol?,
+          ?dnssec: Dnssec?
         ) -> void
 
         class ValidationError < StandardError
@@ -60,6 +70,7 @@ module Carbuncle
         def self.load_yaml: (String) -> Hash[Symbol, untyped]
         def self.validate!: (Hash[Symbol, untyped]) -> Hash[Symbol, untyped]
         def self.build: (Hash[Symbol, untyped], ?overrides: Hash[Symbol, untyped]) -> Config
+        def self.build_dnssec: (Hash[Symbol, untyped], Hash[Symbol, untyped]) -> Dnssec
         def self.build_listen_specs: (Hash[Symbol, untyped], Hash[Symbol, untyped]) -> Array[Hash[Symbol, untyped]]
         def self.parse_listen_entry: (Symbol, String) -> Array[Hash[Symbol, untyped]]
         def self.build_limits: (Hash[Symbol, untyped], Hash[Symbol, untyped]) -> Carbuncle::Resolver::Shared::Limits

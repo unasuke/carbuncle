@@ -1,0 +1,33 @@
+module Carbuncle
+  module Resolver
+    module Pure
+      module DNSSEC
+        module Denial
+          BASE32HEX: String
+          BASE32HEX_INV: Hash[String, Integer]
+          OPT_OUT: Integer
+
+          def self?.name_cmp: (String, String) -> Integer
+          def self?.covered_by?: (String, String, String) -> bool
+          def self?.canonical_labels: (String) -> Array[String]
+          def self?.verify_nsec_denial: (Array[untyped], String, Integer, String) -> Symbol?
+          def self?.nsec_closest_encloser: (untyped, String) -> String?
+          def self?.verify_nsec3_denial: (Array[untyped], String, Integer, String, ?limits: untyped) -> Symbol?
+          def self?.index_nsec3: (Array[untyped]) -> Hash[Symbol, untyped]?
+          def self?.nsec3_match: (Hash[Symbol, untyped], String, untyped) -> untyped
+          def self?.nsec3_cover: (Hash[Symbol, untyped], String, untyped) -> untyped
+          def self?.closest_encloser_nsec3: (Hash[Symbol, untyped], String, String, untyped) -> Array[String]?
+          def self?.same_params?: (untyped, untyped) -> bool
+          def self?.nsec3_hash: (String, untyped) -> String
+          def self?.hash_covered?: (String, String, String) -> bool
+          def self?.normalize: (String?) -> String
+          def self?.downcase_name: (String) -> String
+          def self?.ancestors_of: (String) -> Array[String]
+          def self?.ancestors_within_zone: (String, String) -> Array[String]
+          def self?.ancestor_or_equal?: (String, String) -> bool
+          def self?.base32hex_decode: (String?) -> String?
+        end
+      end
+    end
+  end
+end

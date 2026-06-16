@@ -1,0 +1,37 @@
+module Carbuncle
+  module Resolver
+    module Pure
+      module DNSSEC
+        ALGORITHMS: Hash[Integer, Symbol]
+        DS_DIGESTS: Hash[Integer, String]
+        UINT32_MOD: Integer
+
+        class Budget
+          attr_reader sig_verifies: Integer
+          def initialize: (untyped limits) -> void
+          def charge_sig_verify!: () -> bool
+          def exhausted?: () -> bool
+        end
+
+        def self?.algorithm_supported?: (Integer) -> bool
+        def self?.validate_rrset: (String, untyped, Array[untyped], untyped, ?limits: untyped, ?budget: untyped?) -> Array[untyped]
+        def self?.signed_data: (untyped, String) -> String
+        def self?.rrset_canonical_bytes: (Array[untyped], untyped) -> String
+        def self?.signing_owner: (String, Integer) -> String
+        def self?.ds_digest: (untyped, Integer) -> String?
+        def self?.ds_matches?: (untyped, untyped) -> bool
+        def self?.verify_signature: (Integer, untyped, String, String) -> bool
+        def self?.rsa_pkey: (String) -> untyped
+        def self?.ec_pkey: (String, String) -> untyped
+        def self?.ed_pkey: (String, String) -> untyped
+        def self?.ecdsa_der: (String, Integer) -> String
+        def self?.openssl_pkey?: (String) -> bool
+        def self?.serial_le?: (Integer, Integer) -> bool
+        def self?.owner_labels: (String) -> Array[String]
+        def self?.ascii_downcase_name: (String) -> String
+        def self?.ascii_downcase_label: (String) -> String
+        def self?.secure_compare: (String, String) -> bool
+      end
+    end
+  end
+end

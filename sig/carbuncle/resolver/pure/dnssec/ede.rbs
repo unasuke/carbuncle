@@ -1,0 +1,22 @@
+module Carbuncle
+  module Resolver
+    module Pure
+      module DNSSEC
+        module EDE
+          OPTION_CODE: Integer
+          DNSSEC_BOGUS: Integer
+          SIGNATURE_EXPIRED: Integer
+          SIGNATURE_NOT_YET_VALID: Integer
+          DNSKEY_MISSING: Integer
+          RRSIGS_MISSING: Integer
+          REASON_CODES: Hash[Symbol, Integer]
+
+          def self?.code_for: (Symbol) -> Integer
+          def self?.option_for: (Symbol, ?extra_text: String) -> Wire::EdnsOption
+          def self?.option: (Integer, ?extra_text: String) -> Wire::EdnsOption
+          def self?.parse: (Wire::EdnsOption) -> [Integer?, String]?
+        end
+      end
+    end
+  end
+end

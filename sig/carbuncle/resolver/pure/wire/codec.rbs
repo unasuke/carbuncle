@@ -25,6 +25,9 @@ module Carbuncle
           def self?.decode_rr: (String, Integer, Integer, String, String, Integer) -> untyped
           def self?.decode_edns: (String, Integer, Integer, String) -> Edns
 
+          def self?.canonical_rdata: (untyped) -> String
+          def self?.canonical_name: (String) -> String
+
           def self?.validate_counts!: (Message) -> void
           def self?.pack_flags: (Header) -> Integer
           def self?.encode_name: (String) -> String

@@ -250,7 +250,7 @@ conformance (3 経路 + Knot 署名ゾーン) / KeyTrap fuzz。
 - [x] EDE (RFC 8914) 6+7/8/9/10 を `Edns.options` にエンコード。
 - [ ] エンジン配線: 各ドライバが解決後に Chain パスを駆動。RactorEngine の Validator Pool
       を実検証へ、Fiber/Sync は `Pure::DNSSEC.validate_rrset` 同期直呼び。
-- [ ] `sig/` に新クラスの rbs、`rake steep` lenient green。
+- [x] `sig/` に新クラスの rbs、`rake steep` lenient green。
 - [ ] テスト: `test/pure/dnssec/*` vectors、`test/fuzz/test_fuzz_dnssec.rb`、Knot 署名
       stub の 3-way conformance、aggressive NSEC、(実ドメイン live は手動)。
 - [ ] `docs/dnssec.md` フル運用ガイド。
@@ -325,6 +325,13 @@ conformance (3 経路 + Knot 署名ゾーン) / KeyTrap fuzz。
   改竄→bogus / 未署名委任→insecure / DS 不一致→bogus / NXDOMAIN→secure (5 例 green)。
   現状の制約: 単一 answer RRset (CNAME 連鎖の複数ゾーンは後続)、境界は per-label 降下
   (cut 間 ENT は NODATA-DS で continue 扱い)。
+- 2026-06-16: チェックリスト 11 完了。新 DNSSEC クラスの rbs を追加
+  (`sig/.../pure/wire/dnssec_rr.rbs` 更新、`codec.rbs` に canonical_rdata/canonical_name、
+  `sig/.../pure/dnssec/{validator,trust_anchor,ede,denial,chain}.rbs` 新規、
+  `config.rbs` に `Config::Dnssec` + `dnssec` reader + `build_dnssec`)。既存規約に倣い
+  Data 構造体は `< Data` + attr_reader + `self.new`、module_function は `def self?.`、
+  crypto/OpenSSL 周辺は untyped。`rake steep` (lenient) **No type error detected** を維持
+  (Steepfile 変更不要・openssl ライブラリ追加も不要)。
 
 ### 確定した設計 (バッチ別サマリ)
 

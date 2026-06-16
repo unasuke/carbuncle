@@ -3,6 +3,85 @@ module Carbuncle
     module Pure
       module Wire
         module DnssecRR
+          FLAG_ZONE_KEY: Integer
+          FLAG_SECURE_ENTRY: Integer
+          FLAG_REVOKE: Integer
+
+          class DNSKEY < Data
+            attr_reader name: String
+            attr_reader ttl: Integer
+            attr_reader flags: Integer
+            attr_reader protocol: Integer
+            attr_reader algorithm: Integer
+            attr_reader public_key: String
+            def self.new: (name: String, ttl: Integer, flags: Integer, protocol: Integer, algorithm: Integer, public_key: String) -> DNSKEY
+          end
+
+          class RRSIG < Data
+            attr_reader name: String
+            attr_reader ttl: Integer
+            attr_reader type_covered: Integer
+            attr_reader algorithm: Integer
+            attr_reader labels: Integer
+            attr_reader original_ttl: Integer
+            attr_reader expiration: Integer
+            attr_reader inception: Integer
+            attr_reader key_tag: Integer
+            attr_reader signer_name: String
+            attr_reader signature: String
+            def self.new: (
+              name: String, ttl: Integer, type_covered: Integer, algorithm: Integer,
+              labels: Integer, original_ttl: Integer, expiration: Integer,
+              inception: Integer, key_tag: Integer, signer_name: String, signature: String
+            ) -> RRSIG
+          end
+
+          class NSEC < Data
+            attr_reader name: String
+            attr_reader ttl: Integer
+            attr_reader next_domain: String
+            attr_reader types: Array[Integer]
+            def self.new: (name: String, ttl: Integer, next_domain: String, types: Array[Integer]) -> NSEC
+          end
+
+          class NSEC3 < Data
+            attr_reader name: String
+            attr_reader ttl: Integer
+            attr_reader hash_algorithm: Integer
+            attr_reader flags: Integer
+            attr_reader iterations: Integer
+            attr_reader salt: String
+            attr_reader next_hashed_owner: String
+            attr_reader types: Array[Integer]
+            def self.new: (
+              name: String, ttl: Integer, hash_algorithm: Integer, flags: Integer,
+              iterations: Integer, salt: String, next_hashed_owner: String, types: Array[Integer]
+            ) -> NSEC3
+          end
+
+          class DS < Data
+            attr_reader name: String
+            attr_reader ttl: Integer
+            attr_reader key_tag: Integer
+            attr_reader algorithm: Integer
+            attr_reader digest_type: Integer
+            attr_reader digest: String
+            def self.new: (name: String, ttl: Integer, key_tag: Integer, algorithm: Integer, digest_type: Integer, digest: String) -> DS
+          end
+
+          def self?.decode_dnskey: (String, Integer, String) -> DNSKEY
+          def self?.decode_rrsig: (String, Integer, String, String, Integer) -> RRSIG
+          def self?.decode_nsec: (String, Integer, String, String, Integer) -> NSEC
+          def self?.decode_nsec3: (String, Integer, String) -> NSEC3
+          def self?.decode_ds: (String, Integer, String) -> DS
+          def self?.encode_dnskey_rdata: (DNSKEY) -> String
+          def self?.encode_rrsig_rdata: (RRSIG) -> String
+          def self?.encode_nsec_rdata: (NSEC) -> String
+          def self?.encode_nsec3_rdata: (NSEC3) -> String
+          def self?.encode_ds_rdata: (DS) -> String
+          def self?.parse_type_bitmap: (String) -> Array[Integer]
+          def self?.encode_type_bitmap: (Array[Integer]) -> String
+          def self?.key_tag: (DNSKEY) -> Integer
         end
       end
     end
