@@ -244,7 +244,7 @@ conformance (3 経路 + Knot 署名ゾーン) / KeyTrap fuzz。
       `dnssec.trust_anchor`/`dnssec.managed_keys_path` 検証・読込。設定時のみ検証 ON。
 - [ ] 上流クエリ DO=1 (DNSSEC 有効時)、CD/AD bit = RFC 標準、`response_skeleton` の AD
       を検証結果で設定。
-- [ ] RFC 5011 自動更新器 (root DNSKEY 定期取得、KSK 状態を `managed_keys_path` に永続、
+- [x] RFC 5011 自動更新器 (root DNSKEY 定期取得、KSK 状態を `managed_keys_path` に永続、
       hold-down 30 日、失敗時継続+警告)。
 - [ ] aggressive NSEC: negative cache (LRU) を拡張し検証済み NSEC/NSEC3 範囲を保持・合成。
 - [x] EDE (RFC 8914) 6+7/8/9/10 を `Edns.options` にエンコード。
@@ -332,6 +332,18 @@ conformance (3 経路 + Knot 署名ゾーン) / KeyTrap fuzz。
   Data 構造体は `< Data` + attr_reader + `self.new`、module_function は `def self?.`、
   crypto/OpenSSL 周辺は untyped。`rake steep` (lenient) **No type error detected** を維持
   (Steepfile 変更不要・openssl ライブラリ追加も不要)。
+- 2026-06-16: チェックリスト 7 完了。`Pure::DNSSEC::ManagedKeys` (`pure/dnssec/managed_keys.rb`)
+  を実装。RFC 5011 §4 状態機械 (Start/AddPend/Valid/Missing/Revoked/Removed と
+  NewKey/AddTime/KeyRem/KeyPres/RevBit/RemTime)。鍵同一性は (algorithm, public_key) で、
+  REVOKE で key_tag が変わっても追従。`update_zone(keys, observed, signed_key_tags, now)`
+  は **検証済み**の apex DNSKEY RRset を受けて遷移 (REVOKE は §2.1 どおり当該鍵の自己署名を
+  要求)。hold-down 30 日 (add/remove、テストは注入)。`bootstrap` は DNSKEY 形式 anchor を
+  Valid で seed。`active_dnskeys`/`to_anchors` が Valid+Missing を Chain 用 anchor に。
+  JSON 永続化 (`load`/`save`、`managed_keys_path`、public_key は base64)。失敗時は driver が
+  update を呼ばず active anchor 継続 + 警告 (純粋層は遷移のみ)。pure・rbs・steep green。
+  AddPend→hold-down→Valid、KeyRem→Missing→KeyPres、RevBit→Revoked(anchor 除外)、自己署名
+  なし REVOKE 無効、RemTime→Removed purge、永続化往復を検証 (green)。
+  **driver 接続 (root DNSKEY 定期取得→update→保存) は engine 配線 (項目10) で実施。**
 
 ### 確定した設計 (バッチ別サマリ)
 

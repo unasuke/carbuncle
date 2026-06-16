@@ -1,0 +1,42 @@
+module Carbuncle
+  module Resolver
+    module Pure
+      module DNSSEC
+        module ManagedKeys
+          ADD_HOLD_DOWN_SECONDS: Integer
+          REMOVE_HOLD_DOWN_SECONDS: Integer
+          STATE_VERSION: Integer
+
+          class Key < Data
+            attr_reader algorithm: Integer
+            attr_reader flags: Integer
+            attr_reader protocol: Integer
+            attr_reader public_key: String
+            attr_reader state: Symbol
+            attr_reader first_seen: untyped
+            attr_reader add_time: untyped
+            attr_reader remove_time: untyped
+            def self.new: (algorithm: Integer, flags: Integer, protocol: Integer, public_key: String, state: Symbol, first_seen: untyped, add_time: untyped, remove_time: untyped) -> Key
+            def dnskey: (String) -> Wire::DnssecRR::DNSKEY
+            def identity: () -> [Integer, String]
+            def anchor?: () -> bool
+          end
+
+          def self?.bootstrap: (untyped, untyped) -> Hash[String, Array[Key]]
+          def self?.update_zone: (Array[Key], Array[untyped], Array[Integer], untyped, ?add_hold_down: Integer, ?remove_hold_down: Integer) -> Array[Key]
+          def self?.advance_present: (Key, untyped) -> Key
+          def self?.advance_absent: (Key, untyped) -> Key?
+          def self?.sep?: (untyped) -> bool
+          def self?.active_dnskeys: (Array[Key], String) -> Array[Wire::DnssecRR::DNSKEY]
+          def self?.to_anchors: (Hash[String, Array[Key]]) -> untyped
+          def self?.load: (String) -> Hash[String, Array[Key]]
+          def self?.save: (String, Hash[String, Array[Key]]) -> void
+          def self?.to_h: (Hash[String, Array[Key]]) -> Hash[String, untyped]
+          def self?.from_h: (Hash[String, untyped]) -> Hash[String, Array[Key]]
+          def self?.key_to_h: (Key) -> Hash[String, untyped]
+          def self?.key_from_h: (Hash[String, untyped]) -> Key
+        end
+      end
+    end
+  end
+end
