@@ -36,8 +36,8 @@ class DnssecSigner
     end
 
     # Sign an arbitrary RRset with the ZSK.
-    def sign_rrset(owner, type, rrs)
-      rrsig = DnssecSigner.sign(rrs, type, @name, @zsk_priv, @zsk_dnskey)
+    def sign_rrset(owner, type, rrs, now: NOW)
+      rrsig = DnssecSigner.sign(rrs, type, @name, @zsk_priv, @zsk_dnskey, now: now)
       Carbuncle::Resolver::Pure::DNSSEC::Chain::RRSet.new(owner: owner, type: type, rrs: rrs.freeze, rrsigs: [rrsig].freeze)
     end
 

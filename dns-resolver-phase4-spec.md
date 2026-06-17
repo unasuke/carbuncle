@@ -248,7 +248,7 @@ conformance (3 経路 + Knot 署名ゾーン) / KeyTrap fuzz。
       hold-down 30 日、失敗時継続+警告)。
 - [x] aggressive NSEC: negative cache (LRU) を拡張し検証済み NSEC/NSEC3 範囲を保持・合成。
 - [x] EDE (RFC 8914) 6+7/8/9/10 を `Edns.options` にエンコード。
-- [ ] エンジン配線: 各ドライバが解決後に Chain パスを駆動。RactorEngine の Validator Pool
+- [x] エンジン配線: 各ドライバが解決後に Chain パスを駆動。RactorEngine の Validator Pool
       を実検証へ、Fiber/Sync は `Pure::DNSSEC.validate_rrset` 同期直呼び。
 - [x] `sig/` に新クラスの rbs、`rake steep` lenient green。
 - [ ] テスト: `test/pure/dnssec/*` vectors、`test/fuzz/test_fuzz_dnssec.rb`、Knot 署名
@@ -365,6 +365,19 @@ conformance (3 経路 + Knot 署名ゾーン) / KeyTrap fuzz。
   非 DNSSEC は DO 無し・DNSSEC は DO=1、AD 既定/設定・CD echo・EDE options 添付、
   fail_closed/ad_bit/cd_passthrough を検証 (green)。フルテスト・rbs・steep green。
   **実際の Chain 起動と bit 適用 (検証結果→AD/SERVFAIL/EDE) は engine 配線 (項目10) で接続。**
+- 2026-06-16: チェックリスト 10 完了。3 経路に DNSSEC 2nd-pass を配線。
+  共有頭脳 `Shared::DnssecValidation` (`shared/dnssec_validation.rb`): 解決応答 + `resolve_message`
+  /`verify` callable から answer/denial RRset を抽出→`Chain` を駆動→`dnssec_state` と
+  応答 bit (AD/SERVFAIL/EDE, ADR-040) を算出。`apply` で client message 生成。署名済み
+  root→example 階層に対し secure+AD / no-DO no-AD / bogus+SERVFAIL+EDE / unsigned→insecure /
+  CD passthrough / NXDOMAIN を単体検証 (green)。各エンジン: **SyncDriver** (`trust_anchors`
+  で DO=1 + 2nd-pass、DS/DNSKEY は内部 DO=1 再帰解決、crypto は同期 `validate_rrset`、
+  RRSIG 検証は wall-clock)、**FiberEngine** (同形、fiber 内同期、`meta[:dnssec_state]` 設定)、
+  **RactorEngine** (`ValidatorPool` を skeleton→実検証化し crypto を時間隔離 Ractor へ
+  `[:validate_rrset]`→`[:secure]`/`[:bogus]`、iterator が trust_anchors/validators を spawn
+  経由で受け 2nd-pass を駆動)。Validator Pool の secure/bogus を Ractor 内で単体検証 (green)。
+  DNSSEC は `dnssec.trust_anchor` 未設定なら全経路 off で既存不変。全テスト・rbs・steep green。
+  **3 経路の AD/SERVFAIL/insecure 一致 (end-to-end) は Knot fixture の conformance (項目12) で検証。**
 
 ### 確定した設計 (バッチ別サマリ)
 

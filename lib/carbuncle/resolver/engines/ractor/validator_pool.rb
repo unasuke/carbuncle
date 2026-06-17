@@ -51,6 +51,12 @@ module Carbuncle
                 r
               end
 
+              # The underlying validator Ractors (shareable), so the Engine can
+              # hand them to each Iterator for in-Ractor round-robin dispatch.
+              def ractors
+                @pool.dup.freeze
+              end
+
               def stop
                 @pool.each do |r|
                   r << :stop

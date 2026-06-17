@@ -92,6 +92,7 @@ module Carbuncle
 
             validators = Carbuncle::Resolver::Engines::Ractor::ValidatorPool.spawn
             @ractors[:validators] = validators
+            trust_anchors = load_trust_anchors
 
             listeners_by_id = {}
             @ractors[:listeners] = listeners_by_id
@@ -105,7 +106,9 @@ module Carbuncle
                 fetch_limiter: fetch_limiter,
                 telemetry: telemetry,
                 initial_snapshot: initial_snapshot,
-                wl_capacity: wl_cache_size
+                wl_capacity: wl_cache_size,
+                validators: validators.ractors,
+                trust_anchors: trust_anchors
               )
             end
             @ractors[:iterators] = iterators
@@ -385,6 +388,15 @@ module Carbuncle
 
           def root_hints
             @config.root_hints
+          end
+
+          # DNSSEC bootstrap trust anchors (Phase 4), or nil when disabled. The
+          # parsed Anchors are frozen/shareable so they can be handed to each
+          # Iterator Ractor.
+          def load_trust_anchors
+            d = @config.respond_to?(:dnssec) ? @config.dnssec : nil
+            return nil unless d&.enabled?
+            Carbuncle::Resolver::Pure::DNSSEC::TrustAnchor.load_file(d.trust_anchor)
           end
 
           def listen_specs

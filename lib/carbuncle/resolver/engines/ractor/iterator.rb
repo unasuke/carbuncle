@@ -25,8 +25,8 @@ module Carbuncle
         #   to Listener  ResolveReply
         module Iterator
           # @return [::Ractor]
-          def self.spawn(id:, limits:, root_hints:, cache:, fetch_limiter:, telemetry:, initial_snapshot:, wl_capacity: 1000)
-            ::Ractor.new(id, limits, root_hints, cache, fetch_limiter, telemetry, initial_snapshot, wl_capacity, name: "iterator-#{id}") do |iter_id, lim, hints, cache_r, fl_r, tel_r, snap, wl_cap|
+          def self.spawn(id:, limits:, root_hints:, cache:, fetch_limiter:, telemetry:, initial_snapshot:, wl_capacity: 1000, validators: [].freeze, trust_anchors: nil)
+            ::Ractor.new(id, limits, root_hints, cache, fetch_limiter, telemetry, initial_snapshot, wl_capacity, validators, trust_anchors, name: "iterator-#{id}") do |iter_id, lim, hints, cache_r, fl_r, tel_r, snap, wl_cap, validator_ractors, anchors|
               snapshot = snap
               wl_cache = Carbuncle::Resolver::Engines::Ractor::WorkerLocalCache.new(capacity: wl_cap)
               # Mutable listener_id => Ractor map; populated by the Engine
@@ -38,7 +38,7 @@ module Carbuncle
                 break if msg == :stop
                 case msg
                 when Carbuncle::Resolver::Engines::Ractor::Messages::ResolveRequest
-                  reply_bytes, meta = ::Carbuncle::Resolver::Engines::Ractor::Iterator.handle_request(msg, snapshot, wl_cache, lim, hints, cache_r, fl_r, tel_r)
+                  reply_bytes, meta = ::Carbuncle::Resolver::Engines::Ractor::Iterator.handle_request(msg, snapshot, wl_cache, lim, hints, cache_r, fl_r, tel_r, validator_ractors, anchors)
                   listener = listener_pool[msg.listener_id]
                   if listener
                     listener << Carbuncle::Resolver::Engines::Ractor::Messages::ResolveReply.new(
@@ -72,7 +72,7 @@ module Carbuncle
           # @return [Array(String, Hash)] (encoded response bytes, meta Hash)
           #   meta carries decision / cache / dnssec_state / upstream / rcode
           #   for the Listener to build the telemetry row.
-          def self.handle_request(req, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r)
+          def self.handle_request(req, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, validators = [].freeze, trust_anchors = nil)
             tel_r << [:increment, :queries_received] if tel_r
             meta = {decision: "allow", cache: "miss", dnssec_state: nil, upstream: nil, rcode: 0}
             query = req.query
@@ -95,8 +95,13 @@ module Carbuncle
               return [Pure::Wire.encode(blocked), meta]
             end
 
-            response, ext_meta = run_state_machine(query, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r)
+            dnssec_on = !trust_anchors.nil? && !trust_anchors.empty?
+            response, ext_meta = run_state_machine(query, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, dnssec: dnssec_on)
             meta.merge!(ext_meta) if ext_meta.is_a?(Hash)
+            if dnssec_on
+              response, dnssec_state = finalize_dnssec(query, response, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, validators, trust_anchors)
+              meta[:dnssec_state] = dnssec_state.to_s if dnssec_state
+            end
             meta[:rcode] = response.header.rcode if response.respond_to?(:header)
             [Pure::Wire.encode(response), meta]
           rescue => e
@@ -107,12 +112,50 @@ module Carbuncle
 
           # @return [Array(Object, Hash)] (response Message or fail response,
           #   meta_extra Hash with :cache and :upstream)
-          def self.run_state_machine(query, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r)
+          # DNSSEC 2nd pass (ADR-033) for the RactorEngine. Crypto is offloaded to
+          # the Validator Pool for time isolation (design doc §9.3.6); DS/DNSKEY
+          # fetches are internal DO=1 sub-resolutions on this Iterator.
+          # @return [Array(Wire::Message, Symbol)] (response, dnssec_state)
+          def self.finalize_dnssec(query, response, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, validators, trust_anchors)
+            rcode = response.header.rcode
+            return [response, nil] unless rcode == Pure::Wire::RCODE[:noerror] || rcode == Pure::Wire::RCODE[:nxdomain]
+            now = Process.clock_gettime(Process::CLOCK_REALTIME).to_i
+            rr = 0
+            verify = lambda do |canonical, rrsig, keys|
+              if validators.empty?
+                Pure::DNSSEC.validate_rrset(canonical, rrsig, keys, now, limits: limits)
+              else
+                v = validators[rr % validators.size]
+                rr += 1
+                v << [:validate_rrset, canonical, rrsig, keys, ::Ractor.current]
+                receive_for(%i[secure bogus])
+              end
+            end
+            resolve_message = lambda do |name, qtype|
+              run_state_machine(dnssec_subquery(name, qtype), snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, dnssec: true).first
+            end
+            result = Carbuncle::Resolver::Shared::DnssecValidation.validate(
+              response: response, client_query: query, trust_anchors: trust_anchors,
+              now: now, limits: limits, resolve_message: resolve_message, verify: verify
+            )
+            [Carbuncle::Resolver::Shared::DnssecValidation.apply(response, query, result), result.dnssec_state]
+          end
+
+          def self.dnssec_subquery(qname, qtype)
+            header = Pure::Wire::Header.new(id: 0, qr: 0, opcode: 0, aa: 0, tc: 0, rd: 1, ra: 0,
+              z: 0, ad: 0, cd: 0, rcode: 0, qd_count: 1, an_count: 0, ns_count: 0, ar_count: 0)
+            Pure::Wire::Message.new(header: header,
+              questions: [Pure::Wire::Question.new(qname: qname, qtype: qtype, qclass: Pure::Wire::CLASS_IN)].freeze,
+              answers: [].freeze, authority: [].freeze, additional: [].freeze, edns: nil)
+          end
+
+          def self.run_state_machine(query, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, dnssec: false)
             state = Pure::Iterative.initial(
               query: query,
               limits: limits,
               root_hints: root_hints,
-              qname_minimization: true
+              qname_minimization: true,
+              dnssec: dnssec
             )
             deadline = monotonic + (limits.total_resolve_timeout_ms / 1000.0)
             acquired_addrs = []
