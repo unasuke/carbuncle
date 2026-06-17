@@ -4,14 +4,15 @@ module Carbuncle
   module Resolver
     module Engines
       module Ractor
-        # Phase 1 spec §6.21 / Q26 — Validator Pool **skeleton**. Phase 0/1
-        # `Pure::Iterative` never emits :need_dnssec, so this never receives
-        # real work; the Ractors exist so the Engine wire-up is one continuous
-        # change in Phase 4.
+        # Phase 4 Validator Pool: time-isolated DNSSEC signature verification
+        # (design doc §9.3.6). Each Ractor runs the CPU-bound, socket-free
+        # Pure::DNSSEC.validate_rrset so a KeyTrap-style runaway is confined to
+        # one worker that the Supervisor can kill; the Iterator/Listener never
+        # block on crypto.
         #
         # Protocol:
-        #   [:validate, rrset, rrsig, dnskey_chain, requester]
-        #     → requester gets [:indeterminate]   (Phase 4: real validation)
+        #   [:validate_rrset, canonical_bytes, rrsig, dnskey_set, requester]
+        #     → requester gets [:secure] | [:bogus, reason]
         #   :stop
         module ValidatorPool
           def self.spawn(count: nil)
@@ -23,9 +24,15 @@ module Carbuncle
                   break if msg == :stop
                   next unless msg.is_a?(Array)
                   case msg.first
-                  when :validate
-                    requester = msg[4]
-                    requester << [:indeterminate]
+                  when :validate_rrset
+                    _, canonical, rrsig, dnskey_set, requester = msg
+                    result =
+                      begin
+                        Carbuncle::Resolver::Pure::DNSSEC.validate_rrset(canonical, rrsig, dnskey_set, Process.clock_gettime(Process::CLOCK_REALTIME).to_i)
+                      rescue => e
+                        [:bogus, :"validator_error_#{e.class.name.split("::").last.downcase}"]
+                      end
+                    requester << result
                   end
                 end
               end

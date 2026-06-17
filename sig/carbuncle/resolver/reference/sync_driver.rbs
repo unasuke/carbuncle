@@ -25,12 +25,15 @@ module Carbuncle
           policy_snapshot: Pure::Policy::Snapshot,
           cache: Pure::Cache::LRU,
           logger: Shared::JsonLogger,
-          ?block_mode: Symbol
+          ?block_mode: Symbol,
+          ?upstream_port_map: Hash[String, Integer]?,
+          ?trust_anchors: untyped
         ) -> void
 
         def start: () -> void
         def stop: () -> void
         def resolve: (Pure::Wire::Message, ?qname_minimization: bool) -> Pure::Wire::Message
+        def dnssec_enabled?: () -> bool
 
         private
         def install_signal_handlers: () -> void

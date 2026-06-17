@@ -128,6 +128,17 @@ module Carbuncle
             @config.root_hints
           end
 
+          # DNSSEC trust anchors (Phase 4), loaded once from the configured
+          # bootstrap file; nil when validation is disabled.
+          def dnssec_enabled?
+            @config.respond_to?(:dnssec) && @config.dnssec&.enabled?
+          end
+
+          def trust_anchors
+            return nil unless dnssec_enabled?
+            @trust_anchors ||= Carbuncle::Resolver::Pure::DNSSEC::TrustAnchor.load_file(@config.dnssec.trust_anchor)
+          end
+
           def query_log
             @config.respond_to?(:query_log) ? @config.query_log : :blocked_only
           end

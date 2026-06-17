@@ -56,8 +56,12 @@ module Carbuncle
               return [W.encode(blocked), meta]
             end
 
-            response, ext_meta = run_state_machine(query)
+            response, ext_meta = run_state_machine(query, dnssec: @engine.dnssec_enabled?)
             meta.merge!(ext_meta) if ext_meta.is_a?(Hash)
+            if @engine.dnssec_enabled?
+              response, dnssec_state = finalize_dnssec(query, response)
+              meta[:dnssec_state] = dnssec_state.to_s if dnssec_state
+            end
             meta[:rcode] = response.header.rcode if response.respond_to?(:header)
             [W.encode(response), meta]
           rescue => e
@@ -68,10 +72,36 @@ module Carbuncle
 
           private
 
-          def run_state_machine(query)
+          # DNSSEC 2nd pass (ADR-033): validate via the shared orchestration, fail
+          # closed on bogus, set AD on secure. Sub-resolutions (DS/DNSKEY) carry
+          # DO=1 and never re-enter this pass; crypto runs synchronously in-fiber.
+          # @return [Array(Wire::Message, Symbol)] (response, dnssec_state)
+          def finalize_dnssec(query, response)
+            rcode = response.header.rcode
+            return [response, nil] unless rcode == W::RCODE[:noerror] || rcode == W::RCODE[:nxdomain]
+            now = Process.clock_gettime(Process::CLOCK_REALTIME).to_i
+            limits = @engine.limits
+            result = Carbuncle::Resolver::Shared::DnssecValidation.validate(
+              response: response, client_query: query, trust_anchors: @engine.trust_anchors,
+              now: now, limits: limits,
+              resolve_message: ->(name, qtype) { run_state_machine(dnssec_subquery(name, qtype), dnssec: true).first },
+              verify: ->(canonical, rrsig, keys) { Carbuncle::Resolver::Pure::DNSSEC.validate_rrset(canonical, rrsig, keys, now, limits: limits) }
+            )
+            [Carbuncle::Resolver::Shared::DnssecValidation.apply(response, query, result), result.dnssec_state]
+          end
+
+          def dnssec_subquery(qname, qtype)
+            header = W::Header.new(id: 0, qr: 0, opcode: 0, aa: 0, tc: 0, rd: 1, ra: 0,
+              z: 0, ad: 0, cd: 0, rcode: 0, qd_count: 1, an_count: 0, ns_count: 0, ar_count: 0)
+            W::Message.new(header: header,
+              questions: [W::Question.new(qname: qname, qtype: qtype, qclass: W::CLASS_IN)].freeze,
+              answers: [].freeze, authority: [].freeze, additional: [].freeze, edns: nil)
+          end
+
+          def run_state_machine(query, dnssec: false)
             limits = @engine.limits
             state = I.initial(
-              query: query, limits: limits, root_hints: @engine.root_hints, qname_minimization: true
+              query: query, limits: limits, root_hints: @engine.root_hints, qname_minimization: true, dnssec: dnssec
             )
             deadline = monotonic + (limits.total_resolve_timeout_ms / 1000.0)
             cache = @engine.cache

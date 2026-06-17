@@ -1,0 +1,29 @@
+module Carbuncle
+  module Resolver
+    module Shared
+      module DnssecValidation
+        class Result < Data
+          attr_reader dnssec_state: Symbol
+          attr_reader ad: Integer
+          attr_reader ede_options: Array[untyped]
+          attr_reader servfail: bool
+          def self.new: (dnssec_state: Symbol, ad: Integer, ede_options: Array[untyped], servfail: bool) -> Result
+          def servfail?: () -> bool
+        end
+
+        PASSTHROUGH: Result
+
+        def self?.validate: (response: untyped, client_query: untyped, trust_anchors: untyped, now: untyped, limits: untyped, resolve_message: untyped, verify: untyped) -> Result
+        def self?.apply: (untyped, untyped, Result) -> untyped
+        def self?.drive: (untyped, untyped, untyped, ?max_steps: Integer) -> Array[untyped]
+        def self?.build_chain: (untyped, untyped, untyped, untyped, untyped) -> untyped
+        def self?.message_to_fetch: (untyped, String, Integer) -> untyped
+        def self?.negative?: (untyped, Integer) -> bool
+        def self?.answer_rrset: (untyped, String, Integer) -> untyped
+        def self?.denial_rrsets: (untyped) -> Array[untyped]
+        def self?.rrsigs_for: (Array[untyped], String, Integer) -> Array[untyped]
+        def self?.rr_type: (untyped) -> Integer?
+      end
+    end
+  end
+end

@@ -15,7 +15,10 @@ module Carbuncle
         # @param upstream_port_map [Hash<String,Integer>, nil] test-only override
         #   mapping bare IP strings to non-53 ports. Used by the E2E harness so
         #   stub authoritative servers can bind ephemeral ports without root.
-        def initialize(listen:, root_hints:, limits:, policy_snapshot:, cache:, logger:, block_mode: :nxdomain, upstream_port_map: nil)
+        # @param trust_anchors [Pure::DNSSEC::TrustAnchor::Anchors, nil] when
+        #   present (and non-empty), DNSSEC validation runs as a 2nd pass and
+        #   upstream queries carry DO=1 (Phase 4 / ADR-036).
+        def initialize(listen:, root_hints:, limits:, policy_snapshot:, cache:, logger:, block_mode: :nxdomain, upstream_port_map: nil, trust_anchors: nil)
           host, port = listen.split(":")
           @listen_host = host
           @listen_port = Integer(port)
@@ -26,6 +29,7 @@ module Carbuncle
           @logger = logger
           @block_mode = block_mode
           @upstream_port_map = upstream_port_map
+          @trust_anchors = trust_anchors
           @stop = false
           @udp_sock = nil
           @tcp_sock = nil
@@ -75,12 +79,65 @@ module Carbuncle
         def resolve(query, qname_minimization: false)
           state = Pure::Iterative.initial(
             query: query, limits: @limits, root_hints: @root_hints,
-            qname_minimization: qname_minimization
+            qname_minimization: qname_minimization, dnssec: dnssec_enabled?
+          )
+          response = run_state_machine(state)
+          return response unless dnssec_enabled?
+          finalize_dnssec(query, response)
+        end
+
+        def dnssec_enabled?
+          !@trust_anchors.nil? && !@trust_anchors.empty?
+        end
+
+        private
+
+        # DNSSEC 2nd pass (design doc ADR-033): validate the resolved answer via
+        # the shared orchestration, then fail closed (SERVFAIL) on bogus or set
+        # AD on secure. Fetches (DS/DNSKEY) are satisfied by internal DO=1
+        # recursive resolutions; crypto runs synchronously (Fiber/Sync share this
+        # — the Ractor engine swaps in the Validator Pool for `verify`).
+        def finalize_dnssec(client_query, response)
+          rcode = response.header.rcode
+          return response unless rcode == Pure::Wire::RCODE[:noerror] || rcode == Pure::Wire::RCODE[:nxdomain]
+          now = wall_clock
+          result = Shared::DnssecValidation.validate(
+            response: response, client_query: client_query, trust_anchors: @trust_anchors,
+            now: now, limits: @limits,
+            resolve_message: ->(name, qtype) { resolve_internal(name, qtype) },
+            verify: ->(canonical, rrsig, keys) { Pure::DNSSEC.validate_rrset(canonical, rrsig, keys, now, limits: @limits) }
+          )
+          Shared::DnssecValidation.apply(response, client_query, result)
+        end
+
+        # Internal DO=1 recursive resolution for a Chain fetch (DS/DNSKEY). Runs
+        # the same state machine but never re-enters the DNSSEC 2nd pass.
+        def resolve_internal(qname, qtype)
+          q = build_internal_query(qname, qtype)
+          state = Pure::Iterative.initial(
+            query: q, limits: @limits, root_hints: @root_hints,
+            qname_minimization: false, dnssec: true
           )
           run_state_machine(state)
         end
 
-        private
+        def build_internal_query(qname, qtype)
+          header = Pure::Wire::Header.new(
+            id: 0, qr: 0, opcode: 0, aa: 0, tc: 0, rd: 1, ra: 0,
+            z: 0, ad: 0, cd: 0, rcode: 0, qd_count: 1, an_count: 0, ns_count: 0, ar_count: 0
+          )
+          Pure::Wire::Message.new(
+            header: header,
+            questions: [Pure::Wire::Question.new(qname: qname, qtype: qtype, qclass: Pure::Wire::CLASS_IN)].freeze,
+            answers: [].freeze, authority: [].freeze, additional: [].freeze, edns: nil
+          )
+        end
+
+        # Wall-clock seconds for RRSIG inception/expiration checks (cache TTLs use
+        # the monotonic clock; DNSSEC validity needs real time).
+        def wall_clock
+          Process.clock_gettime(Process::CLOCK_REALTIME).to_i
+        end
 
         def install_signal_handlers
           %w[INT TERM].each do |sig|
