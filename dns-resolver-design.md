@@ -413,6 +413,8 @@ end
 
 **Trust anchor のソース**: 設定 `dnssec.trust_anchor` で指定したファイルから DNSKEY または DS 形式で読み込む。**IANA root trust anchor の同梱はしない**。初期インストール手順 (`unbound-anchor` 等で取得して配置する) はオペレーションドキュメントに記載する。RFC 5011 自動更新の挙動は Phase 4 で実装、更新失敗時の挙動は「直近成功時の anchor を継続使用 + 警告ログ」。
 
+> **Phase 4 で確定/実装済み** (ADR-033〜040、`docs/dnssec.md`): Validator は `Pure::DNSSEC.validate_rrset` (1 RRset × DNSKEY 集合)、orchestration は独立した `Pure::DNSSEC::Chain` 状態機械による解決後 top-down パス (ADR-033/034)。canonical RDATA は `Codec.canonical_rdata` (RFC 4034 §6.2 + RFC 6840 §5.1 訂正、ADR-037)。algo 8/10/13/14/15/16・DS digest 2/4、Ed448 は OpenSSL 未対応時 insecure フォールバック (ADR-035)。`dnssec.trust_anchor` 設定時のみ有効、RFC 5011 管理状態は `dnssec.managed_keys_path` に永続 (ADR-036)。否認は NSEC/NSEC3 フル + aggressive NSEC (ADR-038)、EDE は DNSSEC 理由コードのみ (ADR-039)、CD/AD/DO は RFC 標準 (ADR-040)。
+
 ### 4.5 Cache データ構造
 
 ```ruby
@@ -1062,6 +1064,8 @@ Ractor 構成では、暴走した Iterator / Validator Ractor を Supervisor �
   値の初期値は §9.5 の Limits v0 に集約する。
 - **Validator Pool による時間隔離**: RactorEngine では検証は Validator Ractor 上で動くため、検証が暴走しても Listener / Iterator はブロックされず、Supervisor が暴走 Validator を kill できる。CPU 枯渇攻撃の被害を 1 Ractor に閉じ込められる。
 - **trust anchor の保護**: trust anchor ファイルは resolver 専用 UID のみ読み書き可能。RFC 5011 自動更新の検証も厳格に。
+
+> **Phase 4 で実装済み** (ADR-034/040): 3 カウンタ (`dnssec_max_sig_verify`=32 / `dnssec_max_key_try`=4 / `nsec3_max_iterations`=150) を実際に消費し、超過で bogus 打ち切り (`test/fuzz/test_fuzz_dnssec.rb`)。Validator Pool は `[:validate_rrset]`→`[:secure]`/`[:bogus]` の実検証 Ractor に。fail closed (`bogus`→全クライアント SERVFAIL) + EDE は `Pure::DNSSEC::Response` / `EDE` で実装。
 
 #### 9.3.7 管理面 (Control Plane / Web UI) の攻撃面
 
@@ -1761,6 +1765,86 @@ coalescing のメカニズムは Ractor (中央 Ractor) と Fiber (`Async::Condi
 
 ---
 
+### ADR-033: DNSSEC 検証 = 解決後の独立 `Pure::DNSSEC::Chain` 状態機械による top-down パス
+
+**背景**: Phase 4 で DNSSEC 検証を 3 経路 (RactorEngine / FiberEngine / SyncDriver) に載せる。検証の orchestration をどこに置くか、鍵取得と crypto をどう分離するかを決める必要があった。
+
+**決定**: 検証は `Pure::Iterative` ではなく**独立した `Pure::DNSSEC::Chain` 状態機械** (`next_action`/`apply_*`、`Pure::Iterative` と同じ関数型スタイル) に置き、各エンジンのドライバが**解決後の 2nd パス**として駆動する。Chain は trust anchor (root) から当該ゾーンまで top-down に DS→DNSKEY→answer を辿る。連鎖に要る DNS レコードの**取得はドライバが高レベル `[:fetch_rrset, qname, qtype]` effect (通常の再帰 resolve、検証内 fetch は入れ子検証なし) で行い**、**crypto は `[:verify, …]` effect** で担う。3 経路共有のロジックは `Shared::DnssecValidation` に集約し、各ドライバは `resolve_message` / `verify` callable を渡すだけにした。
+
+**関連**: §4.4、§9.3.6、`lib/carbuncle/resolver/pure/dnssec/chain.rb`、`lib/carbuncle/resolver/shared/dnssec_validation.rb`
+
+---
+
+### ADR-034: Validator 粒度 = 1 RRset × DNSKEY 集合、KeyTrap 3 カウンタを消費
+
+**背景**: KeyTrap (CVE-2023-50387) 対策の検証コスト上限をどの単位で数えるか。
+
+**決定**: Validator (`Pure::DNSSEC.validate_rrset`) の粒度は **1 RRset × DNSKEY 集合**。鍵を順に試し `secure`/`bogus` を返す。KeyTrap の 3 カウンタ (Limits v0 の `dnssec_max_sig_verify`=32 / `dnssec_max_key_try`=4 / `nsec3_max_iterations`=150) を実際に消費する: `dnssec_max_key_try` は 1 RRset 内、`dnssec_max_sig_verify` は 1 解決全体 (`Budget` で横断計上、Chain も emit する verify 数を backstop として上限)、`nsec3_max_iterations` は NSEC3 ハッシュ計算。値は現状維持で値自体の ADR は不要。
+
+**関連**: §9.3.6、`lib/carbuncle/resolver/pure/dnssec/validator.rb`、`lib/carbuncle/resolver/shared/limits.rb`、`test/fuzz/test_fuzz_dnssec.rb`
+
+---
+
+### ADR-035: サポート algorithm (8/10/13/14/15/16) / DS digest (2/4) と downgrade リスク受容
+
+**背景**: 対応する DNSKEY algorithm / DS digest type を絞る必要がある。
+
+**決定**: RFC 8624 の MUST/RECOMMENDED に限定し、algo **8/10/13/14/15/16**、DS digest **2/4** のみ検証する。それ以外は **insecure 扱い** (未署名とみなす) とし、algorithm downgrade を許すリスクは設計判断として受容する。**Ed448 (#16) は含める**が、実行時に OpenSSL の対応を `algorithm_supported?` で判定し、**未対応ビルドでは Ed448 を insecure フォールバック**にして docs に明記する。
+
+**関連**: §4.4、`docs/dnssec.md`、`lib/carbuncle/resolver/pure/dnssec/validator.rb`
+
+---
+
+### ADR-036: trust anchor = `dnssec.trust_anchor` 設定時のみ有効、RFC 5011 管理状態を永続化
+
+**背景**: trust anchor のソースと DNSSEC の ON/OFF、RFC 5011 自動更新の状態保持方法を決める。
+
+**決定**: trust anchor は `dnssec.trust_anchor` (presentation 形式 DNSKEY/DS のファイルパス) で与える。**設定時のみ DNSSEC 検証が有効化**され、別 `enabled` フラグは持たない。IANA root anchor は同梱しない。RFC 5011 自動更新の管理状態は read-write の `dnssec.managed_keys_path` (既定は anchor 隣の `carbuncle-managed-keys.json`) に JSON で永続化し、再起動で hold-down 進捗を保持する。hold-down は add/remove とも 30 日、更新失敗時は直近成功 anchor を継続使用 + 警告ログ。
+
+**関連**: §4.4、`lib/carbuncle/resolver/pure/dnssec/trust_anchor.rb`、`lib/carbuncle/resolver/pure/dnssec/managed_keys.rb`、`lib/carbuncle/resolver/shared/config.rb`
+
+---
+
+### ADR-037: canonical RDATA は codec の `canonical_rdata(rr)` 再シリアライザ (RFC 4034 §6.2)
+
+**背景**: RRSIG 検証に要る RFC 4034 §6.2 canonical 形式をどう得るか。
+
+**決定**: パース済み RR 構造体から canonical RDATA を再生成する `Codec.canonical_rdata(rr)` を追加する。**RFC 6840 §5.1 の訂正を反映**し、NSEC の next domain name は小文字化せず、RRSIG の signer name は小文字化する (NS/CNAME/SOA/PTR/MX/SRV の embedded name は小文字化、DNSKEY/NSEC3/DS/TXT は名前を持たないので RDATA そのまま)。validator はこれで RRset の canonical wire 形を組んで署名検証する。
+
+**関連**: §4.4、`lib/carbuncle/resolver/pure/wire/codec.rb`
+
+---
+
+### ADR-038: aggressive NSEC (RFC 8198) を検証済み範囲のローカル合成で実装
+
+**背景**: 検証済み NSEC/NSEC3 を再利用して否認応答をローカル合成し、上流問い合わせ・遅延・プライバシー露出を減らす。
+
+**決定**: RRSIG 検証済みの NSEC/NSEC3 を signer ゾーンごとに expiry 付きで保持する範囲 index store (`Pure::DNSSEC::AggressiveCache`、LRU 上限) を設け、cache miss 時に `Denial` 規則で NXDOMAIN/NODATA を合成する。完全一致の `Pure::Cache` を補完する。opt-out covering の NSEC3 では NXDOMAIN を合成しない (§5.2)。TTL は SOA.MINIMUM / 10800s 上限。エンジンの miss-path への consult/insert 配線は後続。
+
+**関連**: §4.5、`lib/carbuncle/resolver/pure/dnssec/aggressive_cache.rb`、`lib/carbuncle/resolver/pure/dnssec/denial.rb`
+
+---
+
+### ADR-039: EDE (RFC 8914) は DNSSEC 理由コードのみ
+
+**背景**: bogus/SERVFAIL 応答に失敗理由を載せる手段。
+
+**決定**: Extended DNS Errors (RFC 8914) を `Edns.options` (option code 15、DATA = INFO-CODE 2 octets ‖ EXTRA-TEXT) で付与する。**DNSSEC 理由コードのみ**: 6 (DNSSEC Bogus) を基本に、判明時は 7 (Signature Expired) / 8 (Not Yet Valid) / 9 (DNSKEY Missing) / 10 (RRSIGs Missing)。denylist ブロック等 DNSSEC 以外の EDE は本 Phase 対象外。
+
+**関連**: §9.3.6、`lib/carbuncle/resolver/pure/dnssec/ede.rb`
+
+---
+
+### ADR-040: CD/AD/DO は RFC 標準
+
+**背景**: DNSSEC 関連ヘッダビットの扱いを RFC 準拠で確定する。
+
+**決定**: `dnssec.trust_anchor` 設定時は**メイン解決・検証 fetch とも全上流クエリで DO=1** を立てる (RRSIG/NSEC/DNSKEY を持ち帰らせる)。DO に関係なく**常に検証**し、`bogus` は誰に対しても **SERVFAIL** (非-DO クライアントも保護、fail closed)。**AD** は `secure` かつクライアントクエリの DO=1 または AD=1 のときのみ立てる。**CD=1** なら検証をスキップして素通し (`dnssec_state=indeterminate`・AD なし)。`secure` のみ cache し、`bogus`/`indeterminate` は cache しない。
+
+**関連**: §4.5、§9.3.6、`lib/carbuncle/resolver/pure/dnssec/response.rb`、`lib/carbuncle/resolver/pure/iterative/state_machine.rb`
+
+---
+
 ## 14. 参考実装 / 仕様
 
 ### RFC
@@ -1893,6 +1977,8 @@ Phase spec で大方針を覆す決定を入れたくなったら、それは本
 - [x] §16 Phase 別 spec の書き方規則
 - [x] §6 FiberEngine 実装 (Phase 3): 素 socket + `Fiber.scheduler` (ADR-028/029)、`Async::Condition` coalescing (ADR-030)、Ractor/Fiber 共有コード抽出 (ADR-031)、blocklist ローカル再読込の両 Engine 配線 (ADR-032)。conformance 3-way (sync/fiber/ractor) green
 - [x] §13 ADR-028〜032 追加
+- [x] §4.4 / §9.3.6 Phase 4 DNSSEC 実装 (ADR-033〜040): `Pure::DNSSEC` (validator/chain/denial/trust_anchor/managed_keys/aggressive_cache/ede/response)、`Codec.canonical_rdata`、`Wire::DnssecRR`、3 経路配線 (`Shared::DnssecValidation` + SyncDriver/Fiber/Ractor、Validator Pool 実検証)、KeyTrap 3 カウンタ消費、RFC 5011 / aggressive NSEC / EDE。`docs/dnssec.md` 運用ガイド。pure vectors + KeyTrap fuzz green、3-way conformance は Knot DNSSEC fixture で skip-gated
+- [x] §13 ADR-033〜040 追加
 
 ### 残課題 (Phase spec / 別検証で扱う)
 
@@ -1904,6 +1990,8 @@ Phase spec で大方針を覆す決定を入れたくなったら、それは本
 - [ ] §8.3.1 の URL からの blocklist 取得 (`Fetcher` / `FetchCache` / ETag) と Config URL ソース対応 — Phase 4+ (ADR-032 でスコープ外と確定)
 - [ ] `/metrics` (Prometheus exporter) — Phase 4+ (Phase 3 spec で確定。両 Engine 共通機能として導入)
 - [ ] Phase 3 性能比較レポート (`docs/phase3-perf.md`) の Pi 実機実測 — 開発機計測で Phase 3 完了、Pi は申し送り
+- [ ] aggressive NSEC (ADR-038) のエンジン miss-path 接続 — `AggressiveCache` は実装・単体検証済みだが、cache miss 前の consult / 検証済み否認の insert を各ドライバに配線するのは後続 (「2 回目クエリで上流非問い合わせ」の E2E はこの配線が前提)
+- [ ] Phase 4 DNSSEC の実 Knot fixture / 実ドメイン (`internetsociety.org`→AD, `dnssec-failed.org`→SERVFAIL) での conformance 実走 — テストは skip-gated で用意済み (docker/Knot のある環境で実行)
 
 ### 更新ルール (本書を変える人へ)
 

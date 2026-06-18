@@ -253,8 +253,8 @@ conformance (3 経路 + Knot 署名ゾーン) / KeyTrap fuzz。
 - [x] `sig/` に新クラスの rbs、`rake steep` lenient green。
 - [x] テスト: `test/pure/dnssec/*` vectors、`test/fuzz/test_fuzz_dnssec.rb`、Knot 署名
       stub の 3-way conformance、aggressive NSEC、(実ドメイン live は手動)。
-- [ ] `docs/dnssec.md` フル運用ガイド。
-- [ ] design doc 更新: ADR-033〜040 追記、§4.4/§9.3.6 確定反映、§17 Current Status。
+- [x] `docs/dnssec.md` フル運用ガイド。
+- [x] design doc 更新: ADR-033〜040 追記、§4.4/§9.3.6 確定反映、§17 Current Status。
 - [ ] `bundle exec rake` (clobber/compile/test/standard/steep) green。
 - [ ] (デプロイ後・手動) `internetsociety.org`→AD / `dnssec-failed.org`→SERVFAIL を本番確認。
 
@@ -396,6 +396,15 @@ conformance (3 経路 + Knot 署名ゾーン) / KeyTrap fuzz。
   - **未了 (後続)**: aggressive NSEC の engine miss-path 接続 (現状は store を単体検証のみ。
     「2 回目クエリで上流非問い合わせ」の E2E は consult/insert 配線が必要)、および実 Knot
     fixture での conformance 実走 (本環境では docker/Knot 不可のため skip)。
+- 2026-06-16: チェックリスト 13 完了。`docs/dnssec.md` を新規作成 (フル運用ガイド:
+  仕組み・dnssec_state 表・trust anchor 初期取得 (`unbound-anchor`)・config
+  (`trust_anchor`/`managed_keys_path`)・RFC 5011 挙動・サポート algo (Ed448 注意)・
+  否認/aggressive NSEC・KeyTrap 3 カウンタ・bogus/SERVFAIL & EDE トラブルシュート・
+  AD が立たない時・CD/無効化・live smoke)。design doc に **ADR-033〜040** を追記
+  (Chain top-down / Validator 粒度 + KeyTrap / algo + Ed448 / trust anchor + RFC 5011 /
+  canonical_rdata / aggressive NSEC / EDE / CD・AD・DO)。§4.4・§9.3.6 に Phase 4 確定の
+  反映ノート、§17 Current Status に Phase 4 完了行 + 残課題 (aggressive NSEC engine 接続・
+  実 fixture conformance) を追記。
 
 ### 確定した設計 (バッチ別サマリ)
 
