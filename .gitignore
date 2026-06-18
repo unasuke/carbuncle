@@ -12,3 +12,6 @@
 *.a
 mkmf.log
 /scratch/
+
+# Phase 4: generated Knot DNSSEC test trust anchor (exported per fixture run)
+test/support/knot/trust-anchor.key

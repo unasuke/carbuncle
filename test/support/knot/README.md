@@ -28,10 +28,28 @@ up / down は呼び出し側で。
 | `zones/com.zone`  | TLD (`com.`) zone — `example.com.` への delegation + glue |
 | `zones/example.com.zone` | leaf zone — Phase 0 stub と同じレコード |
 
-## DNSSEC
+## DNSSEC (Phase 4)
 
-Phase 1.5 では zone を unsigned のまま使う (Q14)。`knot.conf` 内に
-`# dnssec-signing: on` のコメントを残してあり、Phase 4 で有効化する。
+`knot.conf` の `signed` テンプレートで `dnssec-signing: on` を有効化し、
+`.` / `com.` / `example.com.` を自動署名 (NSEC) する。`unsigned.` は
+`default` テンプレート (未署名) で、root から **DS なしで委任**するため
+insecure 経路を検証できる。
+
+`test/engines/conformance/test_dnssec.rb` は fixture 到達 **かつ**
+root KSK をエクスポートした `trust-anchor.key` がある時のみ実行する
+(なければ skip)。初回起動後にエクスポート:
+
+```sh
+docker compose -f test/support/knot/compose.yml up -d
+docker compose -f test/support/knot/compose.yml exec knot \
+  keymgr . dnskey | awk '/DNSKEY 257/' > test/support/knot/trust-anchor.key
+```
+
+`bundle exec rake conformance:knot` で SyncDriver 経由の signed→AD /
+unsigned→insecure / 署名 NXDOMAIN→AD を検証する。Fiber / Ractor は同一の
+`Shared::DnssecValidation` + `Pure::DNSSEC::Chain` 経路を通るため
+dnssec_state は構造的に一致する (`test/shared/test_dnssec_validation.rb`、
+`test/engines/ractor/test_validator_pool.rb` で個別に検証)。
 
 ## タグ pin の方針
 

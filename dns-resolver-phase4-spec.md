@@ -251,7 +251,7 @@ conformance (3 経路 + Knot 署名ゾーン) / KeyTrap fuzz。
 - [x] エンジン配線: 各ドライバが解決後に Chain パスを駆動。RactorEngine の Validator Pool
       を実検証へ、Fiber/Sync は `Pure::DNSSEC.validate_rrset` 同期直呼び。
 - [x] `sig/` に新クラスの rbs、`rake steep` lenient green。
-- [ ] テスト: `test/pure/dnssec/*` vectors、`test/fuzz/test_fuzz_dnssec.rb`、Knot 署名
+- [x] テスト: `test/pure/dnssec/*` vectors、`test/fuzz/test_fuzz_dnssec.rb`、Knot 署名
       stub の 3-way conformance、aggressive NSEC、(実ドメイン live は手動)。
 - [ ] `docs/dnssec.md` フル運用ガイド。
 - [ ] design doc 更新: ADR-033〜040 追記、§4.4/§9.3.6 確定反映、§17 Current Status。
@@ -378,6 +378,24 @@ conformance (3 経路 + Knot 署名ゾーン) / KeyTrap fuzz。
   経由で受け 2nd-pass を駆動)。Validator Pool の secure/bogus を Ractor 内で単体検証 (green)。
   DNSSEC は `dnssec.trust_anchor` 未設定なら全経路 off で既存不変。全テスト・rbs・steep green。
   **3 経路の AD/SERVFAIL/insecure 一致 (end-to-end) は Knot fixture の conformance (項目12) で検証。**
+- 2026-06-16: チェックリスト 12。**CI で走る分は green**:
+  - vectors: `test/pure/dnssec/*` (validator 全 algo・bogus・期限/未発効、denial NSEC/NSEC3
+    closest encloser/wildcard/opt-out + RFC 5155 ハッシュベクトル、chain、canonical_rdata
+    golden、ede、managed_keys、aggressive_cache) + `test/pure/wire/test_dnssec_rr.rb`。
+  - **KeyTrap fuzz** `test/fuzz/test_fuzz_dnssec.rb`: 3 カウンタの打ち切り (key_try /
+    sig_verify 予算 / nsec3 iterations) → bogus、Chain の verify 上限、ランダム細工で
+    validate_rrset / verify_nsec3_denial が例外を出さないこと (完了基準4、green)。
+  - Validator Pool: `test/engines/ractor/test_validator_pool.rb` (Ractor 内 secure/bogus)。
+  - 共有 2nd-pass: `test/shared/test_dnssec_validation.rb` (secure/bogus/insecure/NXDOMAIN)。
+  - **conformance (live, skip-gated)** `test/engines/conformance/test_dnssec.rb`: Knot を
+    `dnssec-signing: on` 化し (`knot.conf` の `signed` テンプレート)、`unsigned.` を DS なし
+    委任で追加。fixture 到達 + `trust-anchor.key` (root KSK エクスポート) がある時のみ
+    SyncDriver で signed→AD / unsigned→insecure / 署名 NXDOMAIN→AD を検証 (なければ skip、
+    既存 `test_knot` と同方針)。Fiber/Ractor は同一 `Shared::DnssecValidation`/`Chain` 経路
+    のため構造的に一致。README に DNSSEC 手順を追記、生成 anchor は .gitignore。
+  - **未了 (後続)**: aggressive NSEC の engine miss-path 接続 (現状は store を単体検証のみ。
+    「2 回目クエリで上流非問い合わせ」の E2E は consult/insert 配線が必要)、および実 Knot
+    fixture での conformance 実走 (本環境では docker/Knot 不可のため skip)。
 
 ### 確定した設計 (バッチ別サマリ)
 

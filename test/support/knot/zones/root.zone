@@ -14,3 +14,8 @@ a.root-servers.test.    IN  A     127.0.0.1
 
 com.                    IN  NS    ns1.com.
 ns1.com.                IN  A     127.0.0.1
+
+; Phase 4: insecure delegation — NS but no DS, so the child is unsigned.
+; Knot auto-signing emits the NSEC proving the absent DS at `unsigned.`.
+unsigned.               IN  NS    ns.unsigned.
+ns.unsigned.            IN  A     127.0.0.1

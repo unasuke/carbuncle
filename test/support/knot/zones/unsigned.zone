@@ -1,0 +1,16 @@
+; Phase 4 conformance — deliberately UNSIGNED zone (template: default, no
+; dnssec-signing). The signed root delegates to it WITHOUT a DS record, so a
+; validating resolver proves the delegation is insecure (RFC 4035) and serves
+; the answer with dnssec_state=insecure / AD=0.
+$TTL 60
+$ORIGIN unsigned.
+@        IN  SOA   ns.unsigned. admin.unsigned. (
+                   2026052201 ; serial
+                   3600       ; refresh
+                   600        ; retry
+                   1209600    ; expire
+                   300        ; minimum
+                   )
+@        IN  NS    ns.unsigned.
+ns       IN  A     127.0.0.1
+host     IN  A     192.0.2.50
