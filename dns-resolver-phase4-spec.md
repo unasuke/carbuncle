@@ -229,8 +229,11 @@ conformance (3 経路 + Knot 署名ゾーン) / KeyTrap fuzz。
 
 ## Current Status
 
-**インタビュー完了。** 実装着手可能。実装者は本セクションを随時更新すること
-(Implementors MUST keep this section updated as they work)。
+**実装完了 (Implementation complete)。** チェックリストの実装項目はすべて完了し、
+`bundle exec rake` (clobber/compile/test/standard/steep) green。残るは
+デプロイ後・手動の本番確認 (`internetsociety.org`→AD / `dnssec-failed.org`→SERVFAIL)
+と、後続に送った 2 点 (aggressive NSEC の engine miss-path 接続 / 実 Knot fixture での
+3-way conformance 実走) のみ。詳細は下記 Updates と design doc §17。
 
 ### 実装チェックリスト
 
@@ -255,7 +258,7 @@ conformance (3 経路 + Knot 署名ゾーン) / KeyTrap fuzz。
       stub の 3-way conformance、aggressive NSEC、(実ドメイン live は手動)。
 - [x] `docs/dnssec.md` フル運用ガイド。
 - [x] design doc 更新: ADR-033〜040 追記、§4.4/§9.3.6 確定反映、§17 Current Status。
-- [ ] `bundle exec rake` (clobber/compile/test/standard/steep) green。
+- [x] `bundle exec rake` (clobber/compile/test/standard/steep) green。
 - [ ] (デプロイ後・手動) `internetsociety.org`→AD / `dnssec-failed.org`→SERVFAIL を本番確認。
 
 ### Updates
@@ -405,6 +408,13 @@ conformance (3 経路 + Knot 署名ゾーン) / KeyTrap fuzz。
   canonical_rdata / aggressive NSEC / EDE / CD・AD・DO)。§4.4・§9.3.6 に Phase 4 確定の
   反映ノート、§17 Current Status に Phase 4 完了行 + 残課題 (aggressive NSEC engine 接続・
   実 fixture conformance) を追記。
+- 2026-06-16: チェックリスト 14 完了。`bundle exec rake`
+  (clobber/compile/test/standard/steep) green: **357 runs / 1448 assertions /
+  0 failures / 0 errors / 4 skips** (skip は Knot fixture 不在の DNSSEC conformance 3 +
+  既存 1)、standardrb クリーン、steep "No type error detected"。
+  **Phase 4 実装完了。** 後続: (a) aggressive NSEC の engine miss-path consult/insert 配線、
+  (b) 実 Knot DNSSEC fixture / 実ドメインでの 3-way conformance 実走 (skip-gated 済み)、
+  (c) デプロイ後の手動 live 確認 (完了基準 1/2)。
 
 ### 確定した設計 (バッチ別サマリ)
 
