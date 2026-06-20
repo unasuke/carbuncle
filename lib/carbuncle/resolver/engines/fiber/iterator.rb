@@ -56,6 +56,13 @@ module Carbuncle
               return [W.encode(blocked), meta]
             end
 
+            if @engine.dnssec_enabled? && (synth = aggressive_consult(query))
+              meta[:cache] = "aggressive"
+              meta[:dnssec_state] = "secure"
+              meta[:rcode] = synth.header.rcode
+              return [W.encode(synth), meta]
+            end
+
             response, ext_meta = run_state_machine(query, dnssec: @engine.dnssec_enabled?)
             meta.merge!(ext_meta) if ext_meta.is_a?(Hash)
             if @engine.dnssec_enabled?
@@ -81,13 +88,35 @@ module Carbuncle
             return [response, nil] unless rcode == W::RCODE[:noerror] || rcode == W::RCODE[:nxdomain]
             now = Process.clock_gettime(Process::CLOCK_REALTIME).to_i
             limits = @engine.limits
-            result = Carbuncle::Resolver::Shared::DnssecValidation.validate(
+            dv = Carbuncle::Resolver::Shared::DnssecValidation
+            result = dv.validate(
               response: response, client_query: query, trust_anchors: @engine.trust_anchors,
               now: now, limits: limits,
               resolve_message: ->(name, qtype) { run_state_machine(dnssec_subquery(name, qtype), dnssec: true).first },
               verify: ->(canonical, rrsig, keys) { Carbuncle::Resolver::Pure::DNSSEC.validate_rrset(canonical, rrsig, keys, now, limits: limits) }
             )
-            [Carbuncle::Resolver::Shared::DnssecValidation.apply(response, query, result), result.dnssec_state]
+            if result.dnssec_state == :secure && (rcode == W::RCODE[:nxdomain] || negative_noerror?(response))
+              dv.aggressive_insert(@engine.aggressive_cache, response, monotonic, limits)
+            end
+            [dv.apply(response, query, result), result.dnssec_state]
+          end
+
+          # RFC 8198: try local synthesis from validated NSEC/NSEC3 ranges before
+          # resolving upstream. Real cache hits take precedence (checked here).
+          def aggressive_consult(query)
+            q = query.questions.first
+            return nil if q.nil?
+            key = C::Key.new(name_lc: q.qname.downcase, qtype: q.qtype, qclass: q.qclass)
+            return nil if @engine.cache.get(key, now: monotonic)
+            kind = @engine.aggressive_cache.synthesize(q.qname.downcase, q.qtype, q.qclass, monotonic, limits: @engine.limits)
+            return nil unless kind
+            soa = @engine.aggressive_cache.negative_soa(q.qname.downcase, monotonic)
+            Carbuncle::Resolver::Shared::DnssecValidation.synthesize_negative(query, kind, soa)
+          end
+
+          def negative_noerror?(response)
+            response.header.rcode == W::RCODE[:noerror] &&
+              response.answers.none? { |rr| !rr.is_a?(W::DnssecRR::RRSIG) }
           end
 
           def dnssec_subquery(qname, qtype)

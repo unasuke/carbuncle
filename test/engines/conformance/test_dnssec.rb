@@ -71,6 +71,25 @@ class TestDnssecConformance < Minitest::Test
     assert_equal 1, response.header.ad, "authenticated NXDOMAIN must set AD"
   end
 
+  # RFC 8198: a second in-range NXDOMAIN is synthesised from the validated NSEC
+  # range cached by the first, without re-querying upstream.
+  def test_aggressive_nsec_reuses_validated_range
+    d = driver
+    thread = Thread.new { d.start }
+    wait_until { d.listen_port && d.listen_port > 0 }
+    begin
+      first = query_via("127.0.0.1", d.listen_port, "absent-aaa.example.com.", W::TYPE[:A])
+      assert_equal W::RCODE[:nxdomain], first.header.rcode
+      # A different name covered by the same NSEC range, answered from cache.
+      second = query_via("127.0.0.1", d.listen_port, "absent-bbb.example.com.", W::TYPE[:A])
+      assert_equal W::RCODE[:nxdomain], second.header.rcode
+      assert_equal 1, second.header.ad
+    ensure
+      d.stop
+      thread.join(2)
+    end
+  end
+
   private
 
   def resolve(qname, qtype)

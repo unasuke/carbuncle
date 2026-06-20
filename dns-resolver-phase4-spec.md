@@ -415,6 +415,17 @@ conformance (3 経路 + Knot 署名ゾーン) / KeyTrap fuzz。
   **Phase 4 実装完了。** 後続: (a) aggressive NSEC の engine miss-path consult/insert 配線、
   (b) 実 Knot DNSSEC fixture / 実ドメインでの 3-way conformance 実走 (skip-gated 済み)、
   (c) デプロイ後の手動 live 確認 (完了基準 1/2)。
+- 2026-06-16: 後続 (a) **aggressive NSEC の engine miss-path 配線完了**。
+  `AggressiveCache` に SOA 保持 (`negative_soa`) を追加、`Shared::DnssecValidation` に
+  `synthesize_negative` (検証済み範囲→AD 付き NXDOMAIN/NODATA 合成) と `aggressive_insert`
+  (secure 否認の NSEC/NSEC3+SOA を TTL cap で挿入) を追加。**3 経路**に consult/insert を
+  配線: SyncDriver / FiberEngine (engine が `aggressive_cache` 保持) / RactorEngine
+  (worker-local、wl_cache と同方針)。cache miss 前に consult し、範囲内なら上流非問い合わせ
+  でローカル合成、範囲外は上流フォールバック。real cache hit が優先。E2E
+  (`test/reference/test_aggressive_nsec_e2e.rb`): 到達不可 upstream を与え、範囲内→即
+  NXDOMAIN+AD (上流未問い合わせ)、範囲外→SERVFAIL (上流フォールバック) を検証 (green)。
+  conformance に live ケース追加 (skip-gated)。残る後続は (b) 実 fixture conformance 実走、
+  (c) 手動 live のみ。全テスト・rbs・steep green。
 
 ### 確定した設計 (バッチ別サマリ)
 

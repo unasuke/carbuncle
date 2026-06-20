@@ -58,6 +58,41 @@ module Carbuncle
           end
         end
 
+        # === aggressive NSEC (RFC 8198) helpers ===========================
+
+        # Build a synthesised negative response (validated-secure ranges -> AD).
+        # @param kind [:nxdomain, :nodata]
+        # @param soa [Wire::RR::SOA, nil]
+        # @return [Wire::Message]
+        def synthesize_negative(client_query, kind, soa)
+          rcode = (kind == :nxdomain) ? W::RCODE[:nxdomain] : W::RCODE[:noerror]
+          authority = soa ? [soa] : []
+          ad = DNS::Response.ad_value(:secure, client_query)
+          Pure::Iterative.response_skeleton(client_query, rcode: rcode, authority: authority, ad: ad)
+        end
+
+        # Insert a securely-validated negative answer's NSEC/NSEC3 + SOA into the
+        # aggressive cache so future in-range queries are answered locally
+        # (RFC 8198). TTL is capped per §5.4 / Limits.
+        def aggressive_insert(cache, response, now, limits)
+          denial = denial_rrsets(response)
+          return if denial.empty?
+          signer = denial.first.rrsigs.first&.signer_name
+          return if signer.nil?
+          nsec = denial.select { |s| s.type == W::TYPE[:NSEC] }.flat_map(&:rrs)
+          nsec3 = denial.select { |s| s.type == W::TYPE[:NSEC3] }.flat_map(&:rrs)
+          soa = response.authority.find { |rr| rr.is_a?(W::RR::SOA) }
+          ttl = aggressive_ttl(nsec + nsec3, soa, limits)
+          cache.insert(zone: signer.downcase, expires_at: now + ttl, nsec: nsec, nsec3: nsec3, soa: soa)
+        end
+
+        def aggressive_ttl(records, soa, limits)
+          ttls = records.map(&:ttl)
+          ttls << soa.minimum << soa.ttl if soa
+          ttls << limits.negative_max_ttl << Pure::DNSSEC::AggressiveCache::MAX_TTL
+          ttls.compact.min
+        end
+
         # Run the Chain to a terminal dnssec_state. Returns [state_sym, reason].
         def drive(state, resolve_message, verify, max_steps: 512)
           max_steps.times do

@@ -112,6 +112,51 @@ class TestSharedDnssecValidation < Minitest::Test
     assert_equal :secure, result.dnssec_state
   end
 
+  # === aggressive NSEC (RFC 8198) wiring ===
+
+  def soa_rr
+    W::RR::SOA.new(name: "example.", ttl: 300, mname: "ns.example.", rname: "a.example.",
+      serial: 1, refresh: 3600, retry: 600, expire: 1_209_600, minimum: 300)
+  end
+
+  def test_synthesize_negative_nxdomain_with_ad
+    msg = DV.synthesize_negative(client_query, :nxdomain, soa_rr)
+    assert_equal W::RCODE[:nxdomain], msg.header.rcode
+    assert_equal 1, msg.header.ad
+    assert_includes msg.authority, soa_rr
+  end
+
+  def test_synthesize_negative_nodata_is_noerror
+    msg = DV.synthesize_negative(client_query(do_flag: false), :nodata, soa_rr)
+    assert_equal W::RCODE[:noerror], msg.header.rcode
+    assert_equal 0, msg.header.ad # client didn't signal DO/AD
+  end
+
+  def test_aggressive_insert_then_synthesize
+    apex = D::NSEC.new(name: "example.", ttl: 3600, next_domain: "a.example.",
+      types: [W::TYPE[:SOA], W::TYPE[:NS], W::TYPE[:RRSIG], W::TYPE[:NSEC], W::TYPE[:DNSKEY]].freeze)
+    cover = D::NSEC.new(name: "a.example.", ttl: 3600, next_domain: "z.example.",
+      types: [W::TYPE[:A], W::TYPE[:RRSIG], W::TYPE[:NSEC]].freeze)
+    d1 = @example.sign_rrset("example.", W::TYPE[:NSEC], [apex])
+    d2 = @example.sign_rrset("a.example.", W::TYPE[:NSEC], [cover])
+    authority = (d1.rrs + d1.rrsigs + d2.rrs + d2.rrsigs + [soa_rr])
+    response = W::Message.new(
+      header: W::Header.new(id: 1, qr: 1, opcode: 0, aa: 0, tc: 0, rd: 1, ra: 1,
+        z: 0, ad: 0, cd: 0, rcode: W::RCODE[:nxdomain],
+        qd_count: 1, an_count: 0, ns_count: authority.length, ar_count: 0),
+      questions: [W::Question.new(qname: "nope.example.", qtype: W::TYPE[:A], qclass: 1)].freeze,
+      answers: [].freeze, authority: authority.freeze, additional: [].freeze, edns: nil
+    )
+    cache = Carbuncle::Resolver::Pure::DNSSEC::AggressiveCache.new(capacity: 100)
+    now = 1000.0
+    DV.aggressive_insert(cache, response, now, Carbuncle::Resolver::Shared::LIMITS_V0)
+    # A different covered name is now answerable locally.
+    assert_equal :nxdomain, cache.synthesize("nope.example.", W::TYPE[:A], W::CLASS_IN, now)
+    assert_equal soa_rr, cache.negative_soa("nope.example.", now)
+    # TTL capped at SOA.MINIMUM (300) -> expired after that.
+    assert_nil cache.synthesize("nope.example.", W::TYPE[:A], W::CLASS_IN, now + 301)
+  end
+
   def flip(bytes)
     out = bytes.dup
     out.setbyte(out.bytesize - 1, out.getbyte(out.bytesize - 1) ^ 0x01)

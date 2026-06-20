@@ -1990,7 +1990,7 @@ Phase spec で大方針を覆す決定を入れたくなったら、それは本
 - [ ] §8.3.1 の URL からの blocklist 取得 (`Fetcher` / `FetchCache` / ETag) と Config URL ソース対応 — Phase 4+ (ADR-032 でスコープ外と確定)
 - [ ] `/metrics` (Prometheus exporter) — Phase 4+ (Phase 3 spec で確定。両 Engine 共通機能として導入)
 - [ ] Phase 3 性能比較レポート (`docs/phase3-perf.md`) の Pi 実機実測 — 開発機計測で Phase 3 完了、Pi は申し送り
-- [ ] aggressive NSEC (ADR-038) のエンジン miss-path 接続 — `AggressiveCache` は実装・単体検証済みだが、cache miss 前の consult / 検証済み否認の insert を各ドライバに配線するのは後続 (「2 回目クエリで上流非問い合わせ」の E2E はこの配線が前提)
+- [x] aggressive NSEC (ADR-038) のエンジン miss-path 接続 — 3 経路で cache miss 前の consult / secure 否認の insert を配線済み。E2E (`test/reference/test_aggressive_nsec_e2e.rb`) で到達不可 upstream に対し範囲内→上流非問い合わせ NXDOMAIN / 範囲外→上流フォールバックを検証
 - [ ] Phase 4 DNSSEC の実 Knot fixture / 実ドメイン (`internetsociety.org`→AD, `dnssec-failed.org`→SERVFAIL) での conformance 実走 — テストは skip-gated で用意済み (docker/Knot のある環境で実行)
 
 ### 更新ルール (本書を変える人へ)

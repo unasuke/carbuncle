@@ -32,8 +32,10 @@ module Carbuncle
 
         def start: () -> void
         def stop: () -> void
+        attr_reader aggressive: untyped
         def resolve: (Pure::Wire::Message, ?qname_minimization: bool) -> Pure::Wire::Message
         def dnssec_enabled?: () -> bool
+        def aggressive_consult: (Pure::Wire::Message) -> Pure::Wire::Message?
 
         private
         def install_signal_handlers: () -> void

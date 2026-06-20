@@ -29,6 +29,10 @@ module Carbuncle
             ::Ractor.new(id, limits, root_hints, cache, fetch_limiter, telemetry, initial_snapshot, wl_capacity, validators, trust_anchors, name: "iterator-#{id}") do |iter_id, lim, hints, cache_r, fl_r, tel_r, snap, wl_cap, validator_ractors, anchors|
               snapshot = snap
               wl_cache = Carbuncle::Resolver::Engines::Ractor::WorkerLocalCache.new(capacity: wl_cap)
+              # RFC 8198 aggressive negative cache, worker-local like wl_cache
+              # (each Iterator builds its own; a miss just goes upstream). Only
+              # created when DNSSEC validation is on.
+              agg_cache = (anchors && !anchors.empty?) ? Carbuncle::Resolver::Pure::DNSSEC::AggressiveCache.new(capacity: 10_000) : nil
               # Mutable listener_id => Ractor map; populated by the Engine
               # via [:register_listener, id, ractor] messages after spawn.
               listener_pool = {}
@@ -38,7 +42,7 @@ module Carbuncle
                 break if msg == :stop
                 case msg
                 when Carbuncle::Resolver::Engines::Ractor::Messages::ResolveRequest
-                  reply_bytes, meta = ::Carbuncle::Resolver::Engines::Ractor::Iterator.handle_request(msg, snapshot, wl_cache, lim, hints, cache_r, fl_r, tel_r, validator_ractors, anchors)
+                  reply_bytes, meta = ::Carbuncle::Resolver::Engines::Ractor::Iterator.handle_request(msg, snapshot, wl_cache, lim, hints, cache_r, fl_r, tel_r, validator_ractors, anchors, agg_cache)
                   listener = listener_pool[msg.listener_id]
                   if listener
                     listener << Carbuncle::Resolver::Engines::Ractor::Messages::ResolveReply.new(
@@ -72,7 +76,7 @@ module Carbuncle
           # @return [Array(String, Hash)] (encoded response bytes, meta Hash)
           #   meta carries decision / cache / dnssec_state / upstream / rcode
           #   for the Listener to build the telemetry row.
-          def self.handle_request(req, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, validators = [].freeze, trust_anchors = nil)
+          def self.handle_request(req, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, validators = [].freeze, trust_anchors = nil, agg_cache = nil)
             tel_r << [:increment, :queries_received] if tel_r
             meta = {decision: "allow", cache: "miss", dnssec_state: nil, upstream: nil, rcode: 0}
             query = req.query
@@ -96,10 +100,16 @@ module Carbuncle
             end
 
             dnssec_on = !trust_anchors.nil? && !trust_anchors.empty?
+            if dnssec_on && agg_cache && (synth = aggressive_consult(query, wl_cache, agg_cache, limits))
+              meta[:cache] = "aggressive"
+              meta[:dnssec_state] = "secure"
+              meta[:rcode] = synth.header.rcode
+              return [Pure::Wire.encode(synth), meta]
+            end
             response, ext_meta = run_state_machine(query, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, dnssec: dnssec_on)
             meta.merge!(ext_meta) if ext_meta.is_a?(Hash)
             if dnssec_on
-              response, dnssec_state = finalize_dnssec(query, response, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, validators, trust_anchors)
+              response, dnssec_state = finalize_dnssec(query, response, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, validators, trust_anchors, agg_cache)
               meta[:dnssec_state] = dnssec_state.to_s if dnssec_state
             end
             meta[:rcode] = response.header.rcode if response.respond_to?(:header)
@@ -116,7 +126,7 @@ module Carbuncle
           # the Validator Pool for time isolation (design doc §9.3.6); DS/DNSKEY
           # fetches are internal DO=1 sub-resolutions on this Iterator.
           # @return [Array(Wire::Message, Symbol)] (response, dnssec_state)
-          def self.finalize_dnssec(query, response, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, validators, trust_anchors)
+          def self.finalize_dnssec(query, response, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, validators, trust_anchors, agg_cache = nil)
             rcode = response.header.rcode
             return [response, nil] unless rcode == Pure::Wire::RCODE[:noerror] || rcode == Pure::Wire::RCODE[:nxdomain]
             now = Process.clock_gettime(Process::CLOCK_REALTIME).to_i
@@ -134,11 +144,33 @@ module Carbuncle
             resolve_message = lambda do |name, qtype|
               run_state_machine(dnssec_subquery(name, qtype), snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, dnssec: true).first
             end
-            result = Carbuncle::Resolver::Shared::DnssecValidation.validate(
+            dv = Carbuncle::Resolver::Shared::DnssecValidation
+            result = dv.validate(
               response: response, client_query: query, trust_anchors: trust_anchors,
               now: now, limits: limits, resolve_message: resolve_message, verify: verify
             )
-            [Carbuncle::Resolver::Shared::DnssecValidation.apply(response, query, result), result.dnssec_state]
+            if agg_cache && result.dnssec_state == :secure && (rcode == Pure::Wire::RCODE[:nxdomain] || negative_noerror?(response))
+              dv.aggressive_insert(agg_cache, response, monotonic, limits)
+            end
+            [dv.apply(response, query, result), result.dnssec_state]
+          end
+
+          # RFC 8198 local synthesis from validated NSEC/NSEC3 ranges. Skips when
+          # the worker-local cache already has the answer (real cache precedence).
+          def self.aggressive_consult(query, wl_cache, agg_cache, limits)
+            q = query.questions.first
+            return nil if q.nil?
+            key = Pure::Cache::Key.new(name_lc: q.qname.downcase, qtype: q.qtype, qclass: q.qclass)
+            return nil if wl_cache.get(key, now: monotonic)
+            kind = agg_cache.synthesize(q.qname.downcase, q.qtype, q.qclass, monotonic, limits: limits)
+            return nil unless kind
+            soa = agg_cache.negative_soa(q.qname.downcase, monotonic)
+            Carbuncle::Resolver::Shared::DnssecValidation.synthesize_negative(query, kind, soa)
+          end
+
+          def self.negative_noerror?(response)
+            response.header.rcode == Pure::Wire::RCODE[:noerror] &&
+              response.answers.none? { |rr| !rr.is_a?(Pure::Wire::DnssecRR::RRSIG) }
           end
 
           def self.dnssec_subquery(qname, qtype)

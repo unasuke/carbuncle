@@ -139,6 +139,12 @@ module Carbuncle
             @trust_anchors ||= Carbuncle::Resolver::Pure::DNSSEC::TrustAnchor.load_file(@config.dnssec.trust_anchor)
           end
 
+          # RFC 8198 aggressive negative cache (Phase 4); nil when DNSSEC off.
+          def aggressive_cache
+            return nil unless dnssec_enabled?
+            @aggressive_cache ||= Carbuncle::Resolver::Pure::DNSSEC::AggressiveCache.new(capacity: 10_000)
+          end
+
           def query_log
             @config.respond_to?(:query_log) ? @config.query_log : :blocked_only
           end

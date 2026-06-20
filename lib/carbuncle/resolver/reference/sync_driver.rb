@@ -12,6 +12,10 @@ module Carbuncle
       class SyncDriver
         attr_reader :listen_host, :listen_port, :listen_tcp_port
 
+        # RFC 8198 aggressive negative cache (nil when DNSSEC is off). Exposed so
+        # operators/tests can inspect or pre-seed validated denial ranges.
+        attr_reader :aggressive
+
         # @param upstream_port_map [Hash<String,Integer>, nil] test-only override
         #   mapping bare IP strings to non-53 ports. Used by the E2E harness so
         #   stub authoritative servers can bind ephemeral ports without root.
@@ -30,6 +34,7 @@ module Carbuncle
           @block_mode = block_mode
           @upstream_port_map = upstream_port_map
           @trust_anchors = trust_anchors
+          @aggressive = trust_anchors ? Pure::DNSSEC::AggressiveCache.new(capacity: 10_000) : nil
           @stop = false
           @udp_sock = nil
           @tcp_sock = nil
@@ -77,6 +82,9 @@ module Carbuncle
         # @param qname_minimization [Boolean]
         # @return [Pure::Wire::Message]
         def resolve(query, qname_minimization: false)
+          if dnssec_enabled? && (synthesized = aggressive_consult(query))
+            return synthesized
+          end
           state = Pure::Iterative.initial(
             query: query, limits: @limits, root_hints: @root_hints,
             qname_minimization: qname_minimization, dnssec: dnssec_enabled?
@@ -84,6 +92,20 @@ module Carbuncle
           response = run_state_machine(state)
           return response unless dnssec_enabled?
           finalize_dnssec(query, response)
+        end
+
+        # RFC 8198: on a real cache miss, try to synthesise NXDOMAIN/NODATA from
+        # validated NSEC/NSEC3 ranges already in the aggressive cache — no
+        # upstream query. Real cache entries take precedence.
+        def aggressive_consult(query)
+          q = query.questions.first
+          return nil if q.nil?
+          key = Pure::Cache::Key.new(name_lc: q.qname.downcase, qtype: q.qtype, qclass: q.qclass)
+          return nil if @cache.get(key, now: monotonic)
+          kind = @aggressive.synthesize(q.qname.downcase, q.qtype, q.qclass, monotonic, limits: @limits)
+          return nil unless kind
+          soa = @aggressive.negative_soa(q.qname.downcase, monotonic)
+          Shared::DnssecValidation.synthesize_negative(query, kind, soa)
         end
 
         def dnssec_enabled?
@@ -107,7 +129,16 @@ module Carbuncle
             resolve_message: ->(name, qtype) { resolve_internal(name, qtype) },
             verify: ->(canonical, rrsig, keys) { Pure::DNSSEC.validate_rrset(canonical, rrsig, keys, now, limits: @limits) }
           )
+          # RFC 8198: remember securely-denied ranges for local synthesis.
+          if result.dnssec_state == :secure && (rcode == Pure::Wire::RCODE[:nxdomain] || negative_noerror?(response))
+            Shared::DnssecValidation.aggressive_insert(@aggressive, response, monotonic, @limits)
+          end
           Shared::DnssecValidation.apply(response, client_query, result)
+        end
+
+        def negative_noerror?(response)
+          response.header.rcode == Pure::Wire::RCODE[:noerror] &&
+            response.answers.none? { |rr| !rr.is_a?(Pure::Wire::DnssecRR::RRSIG) }
         end
 
         # Internal DO=1 recursive resolution for a Chain fetch (DS/DNSKEY). Runs

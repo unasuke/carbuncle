@@ -30,20 +30,35 @@ module Carbuncle
             raise ArgumentError, "capacity must be positive" if capacity <= 0
             @capacity = capacity
             @store = {} # key [zone, kind, owner_lc] => Record (insertion-ordered LRU)
+            @soa = {}   # zone => {rr:, expires_at:} for synthesised-response authority
           end
 
           def size = @store.size
 
-          # Insert RRSIG-verified denial records for a zone.
+          # Insert RRSIG-verified denial records for a zone, plus the zone SOA so
+          # a synthesised NXDOMAIN/NODATA can carry it in the authority section.
           # @param zone [String] the signer zone (lowercased FQDN)
           # @param nsec [Array<DnssecRR::NSEC>]
           # @param nsec3 [Array<DnssecRR::NSEC3>]
+          # @param soa [Wire::RR::SOA, nil]
           # @param expires_at [Numeric] absolute expiry (now + capped TTL)
-          def insert(zone:, expires_at:, nsec: [], nsec3: [])
+          def insert(zone:, expires_at:, nsec: [], nsec3: [], soa: nil)
             zone = Denial.normalize(zone)
             nsec.each { |rr| store_record(zone, :nsec, rr, expires_at) }
             nsec3.each { |rr| store_record(zone, :nsec3, rr, expires_at) }
+            @soa[zone] = {rr: soa, expires_at: expires_at} if soa
             evict_overflow
+          end
+
+          # SOA for the deepest cached zone covering qname (for response synthesis).
+          # @return [Wire::RR::SOA, nil]
+          def negative_soa(qname, now)
+            qname = Denial.normalize(qname)
+            candidate_zones(qname, now).each do |zone|
+              entry = @soa[zone]
+              return entry[:rr] if entry && entry[:expires_at] > now
+            end
+            nil
           end
 
           # Try to synthesise a negative answer for (qname, qtype) from the cache.
@@ -72,6 +87,7 @@ module Carbuncle
           def evict_expired(now)
             before = @store.size
             @store.delete_if { |_k, rec| rec.expires_at <= now }
+            @soa.delete_if { |_z, e| e[:expires_at] <= now }
             before - @store.size
           end
 

@@ -17,7 +17,8 @@ module Carbuncle
 
           def initialize: (capacity: Integer) -> void
           def size: () -> Integer
-          def insert: (zone: String, expires_at: Numeric, ?nsec: Array[untyped], ?nsec3: Array[untyped]) -> void
+          def insert: (zone: String, expires_at: Numeric, ?nsec: Array[untyped], ?nsec3: Array[untyped], ?soa: untyped) -> void
+          def negative_soa: (String, Numeric) -> untyped
           def synthesize: (String, Integer, Integer, Numeric, ?limits: untyped) -> Symbol?
           def evict_expired: (Numeric) -> Integer
 
