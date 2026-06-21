@@ -31,7 +31,7 @@ module SmartDriverHarness
 
   module_function
 
-  def build_stub
+  def build_stub(truncate_udp: false)
     soa_root = W::RR::SOA.new(
       name: ".", ttl: 3600, mname: "a.root-servers.test.", rname: "admin.root.",
       serial: 1, refresh: 3600, retry: 600, expire: 1209600, minimum: 300
@@ -100,7 +100,7 @@ module SmartDriverHarness
       soa: soa_example_net, referrals: {}
     )
 
-    StubAuthoritative.new(zones: [root, com, example, net, example_net])
+    StubAuthoritative.new(zones: [root, com, example, net, example_net], truncate_udp: truncate_udp)
   end
 
   # Build (but do not start) a SmartDriver wired to the stub's ephemeral ports.
@@ -132,14 +132,22 @@ module SmartDriverHarness
       auth_port: auth_port,
       root_port: root_port,
       net_port: net_port,
-      example_net_port: example_net_port
+      example_net_port: example_net_port,
+      # TCP ports for the upstream TCP-fallback path (ADR-042).
+      root_tcp_port: stub.ports["."][:tcp],
+      tld_tcp_port: stub.ports["com."][:tcp],
+      auth_tcp_port: stub.ports["example.com."][:tcp],
+      net_tcp_port: stub.ports["net."][:tcp],
+      example_net_tcp_port: stub.ports["example.net."][:tcp]
     )
   end
 
   # A SyncDriver subclass that routes :query_ns effects to the right ephemeral
   # stub port by candidate NS name.
   class SmartDriver < R::SyncDriver
-    def initialize(stub:, root_port:, tld_port:, auth_port:, net_port:, example_net_port:, **kwargs)
+    def initialize(stub:, root_port:, tld_port:, auth_port:, net_port:, example_net_port:,
+      root_tcp_port: nil, tld_tcp_port: nil, auth_tcp_port: nil, net_tcp_port: nil,
+      example_net_tcp_port: nil, **kwargs)
       super(**kwargs)
       @stub = stub
       @port_for_ns = {
@@ -148,6 +156,13 @@ module SmartDriverHarness
         "ns.example.com." => auth_port,
         "ns1.net." => net_port,
         "ns.example.net." => example_net_port
+      }
+      @tcp_port_for_ns = {
+        "a.root-servers.test." => root_tcp_port,
+        "ns1.com." => tld_tcp_port,
+        "ns.example.com." => auth_tcp_port,
+        "ns1.net." => net_tcp_port,
+        "ns.example.net." => example_net_tcp_port
       }
       @upstream_count = 0
     end
@@ -184,11 +199,17 @@ module SmartDriverHarness
         when :query_ns
           addr = action[1]
           packet = action[2]
+          transport = action[3] || :udp
           # Discover NS name for this addr from state.current_ns_candidates
           candidate = state.current_ns_candidates.find { |c| c.addr == addr }
           ns_name = candidate&.name
-          port = @port_for_ns[ns_name] || (addr.respond_to?(:port) ? addr.port : 53)
-          bytes = udp_send_recv_to(addr, port, packet, @limits.upstream_timeout_ms)
+          bytes = if transport == :tcp
+            tcp_port = @tcp_port_for_ns[ns_name] || (addr.respond_to?(:port) ? addr.port : 53)
+            tcp_send_recv_to(addr, tcp_port, packet, @limits.upstream_timeout_ms)
+          else
+            port = @port_for_ns[ns_name] || (addr.respond_to?(:port) ? addr.port : 53)
+            udp_send_recv_to(addr, port, packet, @limits.upstream_timeout_ms)
+          end
           state = Carbuncle::Resolver::Pure::Iterative.apply_response(state, bytes, addr)
         when :done
           send :cache_put_from, state, action[1]
@@ -217,6 +238,26 @@ module SmartDriverHarness
         rescue
           nil
         end
+      end
+    end
+
+    # Upstream TCP fallback to the stub's per-zone TCP port (mirrors the real
+    # drivers' tcp_send_recv: 2-byte length framing, length prefix stripped).
+    def tcp_send_recv_to(addr, port, packet, timeout_ms)
+      @upstream_count += 1
+      ip = addr.respond_to?(:ip) ? addr.ip : addr
+      sock = TCPSocket.new(ip.to_s, port)
+      sock.write([packet.bytesize].pack("n") + packet)
+      len_bytes = sock.read(2)
+      return nil if len_bytes.nil? || len_bytes.bytesize < 2
+      sock.read(len_bytes.unpack1("n"))
+    rescue
+      nil
+    ensure
+      begin
+        sock&.close
+      rescue
+        nil
       end
     end
   end

@@ -7,11 +7,11 @@ class TestWireCodec < Minitest::Test
   W = Carbuncle::Resolver::Pure::Wire
   GOLDEN_DIR = File.expand_path("../../support/golden_vectors", __dir__)
 
-  def make_msg(answers: [], authority: [], additional: [], questions: nil, rcode: 0, edns: nil)
+  def make_msg(answers: [], authority: [], additional: [], questions: nil, rcode: 0, edns: nil, tc: 0)
     questions ||= [W::Question.new(qname: "example.com.", qtype: W::TYPE[:A], qclass: W::CLASS_IN)]
     W::Message.new(
       header: W::Header.new(
-        id: 0xabcd, qr: 1, opcode: 0, aa: 1, tc: 0, rd: 1, ra: 1,
+        id: 0xabcd, qr: 1, opcode: 0, aa: 1, tc: tc, rd: 1, ra: 1,
         z: 0, ad: 0, cd: 0, rcode: rcode,
         qd_count: questions.length, an_count: answers.length,
         ns_count: authority.length, ar_count: additional.length + (edns ? 1 : 0)
@@ -34,6 +34,19 @@ class TestWireCodec < Minitest::Test
   def test_query_minimal_roundtrip
     msg = WireBuilder.query(qname: "example.com.", qtype: W::TYPE[:A])
     assert_roundtrip(msg)
+  end
+
+  def test_tc_bit_roundtrips
+    # The TC (truncation) flag must survive encode/decode — the iterative resolver
+    # relies on msg.header.tc to trigger TCP fallback (RFC 7766, ADR-042).
+    a = W::RR::A.new(name: "example.com.", ttl: 300, addr: IPAddr.new("93.184.216.34").freeze)
+    msg = make_msg(answers: [a], tc: 1)
+    decoded = W.decode(W.encode(msg))
+    assert_equal 1, decoded.header.tc, "TC=1 must decode back to 1"
+    assert_roundtrip(msg)
+
+    decoded0 = W.decode(W.encode(make_msg(answers: [a], tc: 0)))
+    assert_equal 0, decoded0.header.tc
   end
 
   def test_a_record_response_roundtrip

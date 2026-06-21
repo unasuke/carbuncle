@@ -10,8 +10,13 @@ class StubAuthoritative
 
   Zone = Data.define(:name, :records, :referrals, :soa)
 
-  def initialize(zones:)
+  # @param truncate_udp [Boolean] when true, UDP responses are returned with the
+  #   TC (truncation) bit set and empty sections, forcing the resolver to retry
+  #   over TCP (RFC 7766). TCP responses are always complete. Used to exercise the
+  #   upstream TCP-fallback path (ADR-042).
+  def initialize(zones:, truncate_udp: false)
     @zones = zones
+    @truncate_udp = truncate_udp
     @threads = []
     @udp_socks = {}
     @tcp_socks = {}
@@ -87,7 +92,7 @@ class StubAuthoritative
       next unless ready
       begin
         packet, from = sock.recvfrom(4096)
-        response = build_response(zone, packet)
+        response = build_response(zone, packet, truncate: @truncate_udp)
         sock.send(response, 0, from[3], from[1]) if response
       rescue IOError, Errno::EBADF
         break
@@ -121,11 +126,24 @@ class StubAuthoritative
     end
   end
 
-  def build_response(zone, packet)
+  def build_response(zone, packet, truncate: false)
     query = W.decode(packet)
     q = query.questions.first
     qname_lc = q.qname.downcase
     @query_count_mutex.synchronize { @query_count += 1 }
+
+    # Truncated UDP response: TC=1 with empty sections forces a TCP retry.
+    if truncate
+      header = W::Header.new(
+        id: query.header.id, qr: 1, opcode: 0, aa: 0, tc: 1, rd: query.header.rd, ra: 0,
+        z: 0, ad: 0, cd: 0, rcode: W::RCODE[:noerror],
+        qd_count: 1, an_count: 0, ns_count: 0, ar_count: 0
+      )
+      return W.encode(W::Message.new(
+        header: header, questions: [q].freeze,
+        answers: [].freeze, authority: [].freeze, additional: [].freeze, edns: nil
+      ))
+    end
 
     answers = []
     authority = []
