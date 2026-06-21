@@ -5,6 +5,7 @@ module Carbuncle
         PRAGMAS: Array[String]
         BLOCKED_DECISIONS: Array[String]
         CACHED_VALUES: Array[String]
+        DNSSEC_STATES: Array[String]
         DEFAULT_RETENTION_DAYS: Integer
 
         attr_reader path: String
@@ -14,8 +15,8 @@ module Carbuncle
         def close: () -> void
         def partition_name: (Integer) -> String
         def insert_query: (Hash[Symbol, untyped]) -> void
-        def rollup_hour: (Integer, engine: String, ?provisional: bool, ?extra_total: Integer) -> void
-        def rollup_hour_by_engine: (String, Integer, bool, Integer, String) -> void
+        def rollup_hour: (Integer, engine: String, ?provisional: bool, ?extra_total: Integer, ?extra_dnssec: Hash[String, Integer]) -> void
+        def rollup_hour_by_engine: (String, Integer, bool, Integer, String, ?Hash[String, Integer]) -> void
         def finalize_stale_provisional: (Time) -> Integer
         def self.tick_rollups: (Integer?, Integer) -> Array[Array[untyped]]
         def drop_old_partitions: (Time) -> Array[String]
@@ -30,6 +31,7 @@ module Carbuncle
         def ensure_stats_hourly_by_engine!: () -> void
         def ensure_partition!: (String) -> void
         def migrate_engine_column!: (String) -> void
+        def migrate_dnssec_columns!: (String) -> void
       end
     end
   end

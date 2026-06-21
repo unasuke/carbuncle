@@ -43,6 +43,12 @@ module Carbuncle
             ::Ractor.new(level_sym, db_enabled, relay_target, name: "telemetry") do |lvl, db_on, target|
               logger = Carbuncle::Resolver::Shared::JsonLogger.new(level: lvl, component: "telemetry")
               counters = Hash.new(0)
+              # Per-hour DNSSEC tally: {hour_ms => {dnssec_state => count}}. Lives
+              # here (next to the relay) so the rollup relay can ship it to the DB
+              # writer; never summed from the partition (ADR-041). Only populated
+              # when a db relay target exists, and each closed hour is dropped on
+              # its finalize rollup to keep memory bounded.
+              dnssec_by_hour = {}
               started_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 
               if db_on && target
@@ -101,9 +107,22 @@ module Carbuncle
                       decision = row[:decision]
                       counters[:"queries_decision_#{decision}"] += 1 if decision
                       target << [:db_write, row] if target
+                    when :dnssec_observe
+                      # Gated on `target`: with no DB relay there is nothing to
+                      # flush the tally into, so discard rather than grow it
+                      # unboundedly (ADR-041).
+                      if target
+                        _, ts, state = msg
+                        hour = ts - (ts % 3_600_000)
+                        (dnssec_by_hour[hour] ||= Hash.new(0))[state] += 1
+                      end
                     when :rollup_now
                       hour_ms, provisional = msg[1], msg[2]
-                      target << [:rollup, hour_ms, provisional ? true : false] if target
+                      if target
+                        prov = provisional ? true : false
+                        target << [:rollup, hour_ms, prov, dnssec_by_hour[hour_ms]&.dup || {}]
+                        dnssec_by_hour.delete(hour_ms) unless prov
+                      end
                     when :finalize_sweep
                       target << [:finalize_sweep] if target
                     when :retention_sweep

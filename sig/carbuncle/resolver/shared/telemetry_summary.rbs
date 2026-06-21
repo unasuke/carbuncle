@@ -13,6 +13,7 @@ module Carbuncle
 
         private
         def stats_hourly_rows: (Integer, Integer) -> Array[Hash[Symbol, untyped]]
+        def dnssec_fields: (Integer?, Integer?, Integer?, Integer?) -> Hash[Symbol, untyped]
         def period_stats: (Array[Hash[Symbol, untyped]], Integer, Integer) -> Hash[Symbol, untyped]
         def hourly_rows: (Hash[Integer, untyped], Integer, Integer) -> Array[Hash[Symbol, untyped]]
         def by_engine_rows: (Integer, Integer) -> Array[Hash[Symbol, untyped]]
@@ -33,6 +34,7 @@ module Carbuncle
         def self.parse: (Array[String], ?err: IO) -> Options?
         def self.format_json: (Hash[Symbol, untyped]) -> String
         def self.format_text: (Hash[Symbol, untyped]) -> String
+        def self.dnssec_json: (Hash[Symbol, untyped]) -> Hash[Symbol, untyped]
         def self.pct: (Float?) -> String
         def self.latency: (Float?) -> String
         def self.iso_local: (Integer) -> String

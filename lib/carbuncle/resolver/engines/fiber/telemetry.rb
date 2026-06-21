@@ -25,6 +25,11 @@ module Carbuncle
             @writer = nil
             @rollup_timer = nil
             @sweep_timer = nil
+            # Per-hour DNSSEC tally {hour_ms => {dnssec_state => count}}, only
+            # touched on the writer Thread (ADR-041). Never summed from the
+            # partition; shipped into rollup_hour(extra_dnssec:) and dropped per
+            # closed hour on finalize.
+            @dnssec_by_hour = {}
           end
 
           def enabled?
@@ -49,6 +54,14 @@ module Carbuncle
           # Fiber-side enqueue: O(1), never blocks the event loop on SQLite.
           def record_query(row)
             @queue&.push([:db_write, row])
+          end
+
+          # Fiber-side DNSSEC observation, independent of the blocked_only skip in
+          # record_query (allow rows are dropped from queries_* but still counted).
+          # No-op when telemetry is disabled (@queue is nil), symmetric with the
+          # RactorEngine's target gating (ADR-041).
+          def observe_dnssec(ts, state)
+            @queue&.push([:dnssec_observe, ts, state])
           end
 
           def stop
@@ -77,7 +90,13 @@ module Carbuncle
               begin
                 case msg.first
                 when :db_write then @db.insert_query(msg[1])
-                when :rollup then @db.rollup_hour(msg[1], provisional: msg[2], engine: @engine_name)
+                when :dnssec_observe
+                  hour = msg[1] - (msg[1] % 3_600_000)
+                  (@dnssec_by_hour[hour] ||= Hash.new(0))[msg[2]] += 1
+                when :rollup
+                  @db.rollup_hour(msg[1], provisional: msg[2], engine: @engine_name,
+                    extra_dnssec: @dnssec_by_hour[msg[1]] || {})
+                  @dnssec_by_hour.delete(msg[1]) unless msg[2]
                 when :finalize_sweep then @db.finalize_stale_provisional(Time.now)
                 when :sweep then @db.drop_old_partitions(Time.now)
                 end

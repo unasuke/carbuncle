@@ -11,11 +11,13 @@ module Carbuncle
           @writer: Thread?
           @rollup_timer: Thread?
           @sweep_timer: Thread?
+          @dnssec_by_hour: Hash[Integer, Hash[String, Integer]]
 
           def initialize: (db_path: String?, retention_days: Integer, engine_name: String) -> void
           def enabled?: () -> bool
           def start: () -> Integer
           def record_query: (Hash[Symbol, untyped] row) -> void
+          def observe_dnssec: (Integer, String) -> void
           def stop: () -> void
 
           private

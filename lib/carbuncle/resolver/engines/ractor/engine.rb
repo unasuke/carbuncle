@@ -243,7 +243,7 @@ module Carbuncle
                 begin
                   case msg.first
                   when :db_write then database.insert_query(msg[1])
-                  when :rollup then database.rollup_hour(msg[1], provisional: msg[2], engine: NAME)
+                  when :rollup then database.rollup_hour(msg[1], provisional: msg[2], engine: NAME, extra_dnssec: msg[3] || {})
                   when :finalize_sweep then database.finalize_stale_provisional(Time.now)
                   when :sweep then database.drop_old_partitions(Time.now)
                   end

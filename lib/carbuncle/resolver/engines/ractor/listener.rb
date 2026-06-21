@@ -171,6 +171,13 @@ module Carbuncle
                         reply: reply,
                         engine: eng_name
                       )
+                      # DNSSEC tally observation is independent of the blocked_only
+                      # skip: allow rows are dropped from queries_* but their
+                      # dnssec_state must still be counted (the whole point — the
+                      # protected queries are the allowed ones). ADR-041.
+                      if tel && row[:dnssec_state]
+                        tel << [:dnssec_observe, row[:ts], row[:dnssec_state]]
+                      end
                       unless qlog == :blocked_only && Carbuncle::Resolver::Shared::TelemetryWriter.skip_for_blocked_only?(row)
                         tel << [:record_query, row]
                       end

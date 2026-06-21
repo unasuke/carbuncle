@@ -72,8 +72,9 @@ module Carbuncle
 
         def stats_hourly_rows(from_ms, to_ms)
           return [] unless table_exists?("stats_hourly")
-          @db.execute(<<~SQL, [from_ms, to_ms]).map do |hour, total, blocked, cached, avg, provisional|
-            SELECT hour, total, blocked, cached, avg_latency_ms, provisional
+          @db.execute(<<~SQL, [from_ms, to_ms]).map do |hour, total, blocked, cached, avg, provisional, secure, insecure, bogus, indeterminate|
+            SELECT hour, total, blocked, cached, avg_latency_ms, provisional,
+                   dnssec_secure, dnssec_insecure, dnssec_bogus, dnssec_indeterminate
             FROM stats_hourly
             WHERE hour >= ? AND hour < ?
             ORDER BY hour ASC
@@ -84,9 +85,30 @@ module Carbuncle
               blocked: blocked || 0,
               cached: cached || 0,
               avg_latency_ms: avg,
-              provisional: provisional == 1
+              provisional: provisional == 1,
+              **dnssec_fields(secure, insecure, bogus, indeterminate)
             }
           end
+        end
+
+        # Build the flat dnssec_* fields (four counts + evaluated + secure_pct)
+        # shared by per-hour rows and per-engine rows. evaluated is the sum of all
+        # four states (indeterminate included — ADR-041); secure_pct is nil when
+        # nothing was evaluated.
+        def dnssec_fields(secure, insecure, bogus, indeterminate)
+          secure ||= 0
+          insecure ||= 0
+          bogus ||= 0
+          indeterminate ||= 0
+          evaluated = secure + insecure + bogus + indeterminate
+          {
+            dnssec_secure: secure,
+            dnssec_insecure: insecure,
+            dnssec_bogus: bogus,
+            dnssec_indeterminate: indeterminate,
+            dnssec_evaluated: evaluated,
+            dnssec_secure_pct: evaluated.zero? ? nil : secure * 100.0 / evaluated
+          }
         end
 
         def period_stats(rows, from_ms, to_ms)
@@ -111,7 +133,13 @@ module Carbuncle
             cached: cached,
             block_pct: total.zero? ? nil : blocked * 100.0 / total,
             cache_pct: total.zero? ? nil : cached * 100.0 / total,
-            avg_latency_ms: total.zero? ? nil : avg_latency
+            avg_latency_ms: total.zero? ? nil : avg_latency,
+            dnssec: dnssec_fields(
+              rows.sum { |r| r[:dnssec_secure] },
+              rows.sum { |r| r[:dnssec_insecure] },
+              rows.sum { |r| r[:dnssec_bogus] },
+              rows.sum { |r| r[:dnssec_indeterminate] }
+            )
           }
         end
 
@@ -122,7 +150,8 @@ module Carbuncle
           while hour < to_ms
             buckets << (by_hour[hour] || {
               hour_ms: hour, total: 0, blocked: 0, cached: 0,
-              avg_latency_ms: nil, provisional: false
+              avg_latency_ms: nil, provisional: false,
+              **dnssec_fields(0, 0, 0, 0)
             })
             hour += HOUR_MS
           end
@@ -135,8 +164,10 @@ module Carbuncle
         # pre-feature DB (table absent) by returning []. Sorted by engine name.
         def by_engine_rows(from_ms, to_ms)
           return [] unless table_exists?("stats_hourly_by_engine")
-          @db.execute(<<~SQL, [from_ms, to_ms]).map do |engine, total, blocked, cached|
-            SELECT engine, SUM(total) AS total, SUM(blocked) AS blocked, SUM(cached) AS cached
+          @db.execute(<<~SQL, [from_ms, to_ms]).map do |engine, total, blocked, cached, secure, insecure, bogus, indeterminate|
+            SELECT engine, SUM(total) AS total, SUM(blocked) AS blocked, SUM(cached) AS cached,
+                   SUM(dnssec_secure) AS dnssec_secure, SUM(dnssec_insecure) AS dnssec_insecure,
+                   SUM(dnssec_bogus) AS dnssec_bogus, SUM(dnssec_indeterminate) AS dnssec_indeterminate
             FROM stats_hourly_by_engine
             WHERE hour >= ? AND hour < ?
             GROUP BY engine
@@ -150,7 +181,8 @@ module Carbuncle
               total: total,
               blocked: blocked,
               cached: cached,
-              block_pct: total.zero? ? nil : blocked * 100.0 / total
+              block_pct: total.zero? ? nil : blocked * 100.0 / total,
+              **dnssec_fields(secure, insecure, bogus, indeterminate)
             }
           end
         end
@@ -297,7 +329,8 @@ module Carbuncle
                 cached: data[:period][:cached],
                 block_pct: data[:period][:block_pct],
                 cache_pct: data[:period][:cache_pct],
-                avg_latency_ms: data[:period][:avg_latency_ms]
+                avg_latency_ms: data[:period][:avg_latency_ms],
+                dnssec: dnssec_json(data[:period][:dnssec])
               },
               hourly: data[:hourly].map do |h|
                 {
@@ -306,7 +339,12 @@ module Carbuncle
                   blocked: h[:blocked],
                   cached: h[:cached],
                   avg_latency_ms: h[:avg_latency_ms],
-                  provisional: h[:provisional]
+                  provisional: h[:provisional],
+                  dnssec_secure: h[:dnssec_secure],
+                  dnssec_insecure: h[:dnssec_insecure],
+                  dnssec_bogus: h[:dnssec_bogus],
+                  dnssec_indeterminate: h[:dnssec_indeterminate],
+                  dnssec_secure_pct: h[:dnssec_secure_pct]
                 }
               end,
               by_engine: data[:by_engine],
@@ -323,16 +361,22 @@ module Carbuncle
             lines << "Total:       #{p[:total]}"
             lines << "Blocked:     #{p[:blocked]} (#{pct(p[:block_pct])})"
             lines << "Cached:      #{p[:cached]} (#{pct(p[:cache_pct])})"
+            dn = p[:dnssec]
+            lines << format(
+              "DNSSEC:      secure %d  insecure %d  bogus %d  indeterminate %d  (secure %s)",
+              dn[:dnssec_secure], dn[:dnssec_insecure], dn[:dnssec_bogus],
+              dn[:dnssec_indeterminate], pct(dn[:dnssec_secure_pct])
+            )
             lines << "Avg latency: #{latency(p[:avg_latency_ms])}"
             lines << ""
             lines << "Hourly:"
-            lines << "  hour                 total  blocked  cached  avg_latency"
+            lines << "  hour                 total  blocked  cached  avg_latency  dnssec%"
             data[:hourly].each do |h|
               flag = h[:provisional] ? " *" : ""
               lines << format(
-                "  %-19s  %5d  %7d  %6d  %11s%s",
+                "  %-19s  %5d  %7d  %6d  %11s  %7s%s",
                 human_local(h[:hour_ms]), h[:total], h[:blocked], h[:cached],
-                latency(h[:avg_latency_ms]), flag
+                latency(h[:avg_latency_ms]), pct(h[:dnssec_secure_pct]), flag
               )
             end
             lines << ""
@@ -340,11 +384,12 @@ module Carbuncle
             if data[:by_engine].empty?
               lines << "  (none)"
             else
-              lines << "  engine    total  blocked  cached  block%"
+              lines << "  engine    total  blocked  cached  block%  dnssec%"
               data[:by_engine].each do |e|
                 lines << format(
-                  "  %-8s  %5d  %7d  %6d  %7s",
-                  e[:engine], e[:total], e[:blocked], e[:cached], pct(e[:block_pct])
+                  "  %-8s  %5d  %7d  %6d  %7s  %7s",
+                  e[:engine], e[:total], e[:blocked], e[:cached], pct(e[:block_pct]),
+                  pct(e[:dnssec_secure_pct])
                 )
               end
             end
@@ -360,6 +405,19 @@ module Carbuncle
             lines << ""
             lines << "DB size: #{human_size(data[:db_size])}"
             lines.join("\n")
+          end
+
+          # Period DNSSEC counts as a nested JSON object with unprefixed keys
+          # (the flat per-hour / per-engine rows keep the dnssec_ prefix).
+          def dnssec_json(d)
+            {
+              secure: d[:dnssec_secure],
+              insecure: d[:dnssec_insecure],
+              bogus: d[:dnssec_bogus],
+              indeterminate: d[:dnssec_indeterminate],
+              evaluated: d[:dnssec_evaluated],
+              secure_pct: d[:dnssec_secure_pct]
+            }
           end
 
           def pct(value)

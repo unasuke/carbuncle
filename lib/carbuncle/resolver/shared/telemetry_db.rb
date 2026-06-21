@@ -31,6 +31,13 @@ module Carbuncle
         # control/schema/README.md §4.1 for the enum spec.
         BLOCKED_DECISIONS = %w[block_nxdomain block_refused block_null refused rate_limited].freeze
 
+        # dnssec_state values rolled up into the stats_hourly dnssec_* columns.
+        # Each maps to the column `dnssec_<value>`. The in-memory per-hour tally
+        # (owned by the engine, fed by the listener) is keyed by these strings;
+        # the rollup writes only these four and ignores any unknown state so a
+        # future dnssec_state value is absorbed without a contract bump.
+        DNSSEC_STATES = %w[secure insecure bogus indeterminate].freeze
+
         # cache values that count as "served from cache" in the rollup.
         CACHED_VALUES = %w[hit coalesced stale].freeze
 
@@ -47,6 +54,8 @@ module Carbuncle
           ensure_meta!
           ensure_stats_hourly!
           ensure_stats_hourly_by_engine!
+          migrate_dnssec_columns!("stats_hourly")
+          migrate_dnssec_columns!("stats_hourly_by_engine")
         end
 
         def close
@@ -89,7 +98,12 @@ module Carbuncle
         # @param engine [String] the current engine name ("ractor" / "fiber").
         #   Required. Used to attribute `extra_total` to the right engine in the
         #   per-engine breakdown (stats_hourly_by_engine).
-        def rollup_hour(hour_ms, engine:, provisional: false, extra_total: 0)
+        # @param extra_dnssec [Hash{String=>Integer}] per-dnssec_state counts for
+        #   this hour, sourced from the engine's in-memory tally (NOT the
+        #   partition — see ADR-041). Keys are dnssec_state strings; only the four
+        #   in DNSSEC_STATES are written to columns, unknown keys are ignored and
+        #   missing keys default to 0. Pass {} when DNSSEC is disabled.
+        def rollup_hour(hour_ms, engine:, provisional: false, extra_total: 0, extra_dnssec: {})
           table = partition_name(hour_ms)
           ensure_partition!(table)
           binds = BLOCKED_DECISIONS + CACHED_VALUES + [hour_ms, hour_ms + 3_600_000]
@@ -107,20 +121,27 @@ module Carbuncle
           cached = (row && row[2]) || 0
           avg_latency_ms = row && row[3]
           total = partition_total + extra_total
+          dnssec = DNSSEC_STATES.map { |s| extra_dnssec[s] || 0 }
 
-          @db.execute(<<~SQL, [hour_ms, total, blocked, cached, avg_latency_ms, nil, provisional ? 1 : 0])
-            INSERT INTO stats_hourly (hour, total, blocked, cached, avg_latency_ms, p99_latency_ms, provisional)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+          @db.execute(<<~SQL, [hour_ms, total, blocked, cached, avg_latency_ms, nil, provisional ? 1 : 0, *dnssec])
+            INSERT INTO stats_hourly
+              (hour, total, blocked, cached, avg_latency_ms, p99_latency_ms, provisional,
+               dnssec_secure, dnssec_insecure, dnssec_bogus, dnssec_indeterminate)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(hour) DO UPDATE SET
-              total          = excluded.total,
-              blocked        = excluded.blocked,
-              cached         = excluded.cached,
-              avg_latency_ms = excluded.avg_latency_ms,
-              p99_latency_ms = excluded.p99_latency_ms,
-              provisional    = excluded.provisional
+              total                = excluded.total,
+              blocked              = excluded.blocked,
+              cached               = excluded.cached,
+              avg_latency_ms       = excluded.avg_latency_ms,
+              p99_latency_ms       = excluded.p99_latency_ms,
+              provisional          = excluded.provisional,
+              dnssec_secure        = excluded.dnssec_secure,
+              dnssec_insecure      = excluded.dnssec_insecure,
+              dnssec_bogus         = excluded.dnssec_bogus,
+              dnssec_indeterminate = excluded.dnssec_indeterminate
           SQL
 
-          rollup_hour_by_engine(table, hour_ms, provisional, extra_total, engine)
+          rollup_hour_by_engine(table, hour_ms, provisional, extra_total, engine, extra_dnssec)
         end
 
         # Per-engine breakdown of the same hour window into stats_hourly_by_engine.
@@ -128,7 +149,7 @@ module Carbuncle
         # blocked_only allow count, which is not in queries_*) to the *current*
         # engine's row — exact for a single-engine run, an approximation only if
         # engines were switched within this wall-clock hour.
-        def rollup_hour_by_engine(table, hour_ms, provisional, extra_total, current_engine)
+        def rollup_hour_by_engine(table, hour_ms, provisional, extra_total, current_engine, extra_dnssec = {})
           binds = BLOCKED_DECISIONS + CACHED_VALUES + [hour_ms, hour_ms + 3_600_000]
           agg = {}
           @db.execute(<<~SQL, binds).each do |eng, c, blocked, cached, avg_latency_ms|
@@ -144,22 +165,32 @@ module Carbuncle
             agg[eng] = {total: c || 0, blocked: blocked || 0, cached: cached || 0, avg: avg_latency_ms}
           end
 
-          # extra_total belongs to the current engine, even if it has no rows
-          # in queries_* this hour (blocked_only: it served only allows).
+          # extra_total and the whole dnssec tally belong to the current engine,
+          # even if it has no rows in queries_* this hour (blocked_only: it served
+          # only allows). dnssec is never summed from the partition (ADR-041), so
+          # other engines' rows get zero dnssec.
           cur = (agg[current_engine] ||= {total: 0, blocked: 0, cached: 0, avg: nil})
           cur[:total] += extra_total
+          cur[:dnssec] = DNSSEC_STATES.map { |s| extra_dnssec[s] || 0 }
 
           agg.each do |eng, a|
-            @db.execute(<<~SQL, [hour_ms, eng, a[:total], a[:blocked], a[:cached], a[:avg], nil, provisional ? 1 : 0])
-              INSERT INTO stats_hourly_by_engine (hour, engine, total, blocked, cached, avg_latency_ms, p99_latency_ms, provisional)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            dnssec = a[:dnssec] || [0, 0, 0, 0]
+            @db.execute(<<~SQL, [hour_ms, eng, a[:total], a[:blocked], a[:cached], a[:avg], nil, provisional ? 1 : 0, *dnssec])
+              INSERT INTO stats_hourly_by_engine
+                (hour, engine, total, blocked, cached, avg_latency_ms, p99_latency_ms, provisional,
+                 dnssec_secure, dnssec_insecure, dnssec_bogus, dnssec_indeterminate)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
               ON CONFLICT(hour, engine) DO UPDATE SET
-                total          = excluded.total,
-                blocked        = excluded.blocked,
-                cached         = excluded.cached,
-                avg_latency_ms = excluded.avg_latency_ms,
-                p99_latency_ms = excluded.p99_latency_ms,
-                provisional    = excluded.provisional
+                total                = excluded.total,
+                blocked              = excluded.blocked,
+                cached               = excluded.cached,
+                avg_latency_ms       = excluded.avg_latency_ms,
+                p99_latency_ms       = excluded.p99_latency_ms,
+                provisional          = excluded.provisional,
+                dnssec_secure        = excluded.dnssec_secure,
+                dnssec_insecure      = excluded.dnssec_insecure,
+                dnssec_bogus         = excluded.dnssec_bogus,
+                dnssec_indeterminate = excluded.dnssec_indeterminate
             SQL
           end
         end
@@ -265,7 +296,11 @@ module Carbuncle
               cached          INTEGER NOT NULL DEFAULT 0,
               avg_latency_ms  REAL,
               p99_latency_ms  REAL,
-              provisional     INTEGER NOT NULL DEFAULT 0
+              provisional     INTEGER NOT NULL DEFAULT 0,
+              dnssec_secure        INTEGER NOT NULL DEFAULT 0,
+              dnssec_insecure      INTEGER NOT NULL DEFAULT 0,
+              dnssec_bogus         INTEGER NOT NULL DEFAULT 0,
+              dnssec_indeterminate INTEGER NOT NULL DEFAULT 0
             )
           SQL
         end
@@ -283,6 +318,10 @@ module Carbuncle
               avg_latency_ms  REAL,
               p99_latency_ms  REAL,
               provisional     INTEGER NOT NULL DEFAULT 0,
+              dnssec_secure        INTEGER NOT NULL DEFAULT 0,
+              dnssec_insecure      INTEGER NOT NULL DEFAULT 0,
+              dnssec_bogus         INTEGER NOT NULL DEFAULT 0,
+              dnssec_indeterminate INTEGER NOT NULL DEFAULT 0,
               PRIMARY KEY (hour, engine)
             )
           SQL
@@ -327,6 +366,21 @@ module Carbuncle
             @db.execute("UPDATE #{table} SET engine = 'ractor' WHERE engine IS NULL")
           else
             @db.execute("ALTER TABLE #{table} ADD COLUMN engine TEXT NOT NULL DEFAULT 'ractor'")
+          end
+        end
+
+        # Add the four dnssec_* aggregate columns to a pre-existing stats table
+        # (additive, still contract v1 — ADR-041). Each missing column is added
+        # via `ALTER TABLE ... ADD COLUMN ... NOT NULL DEFAULT 0`, which backfills
+        # existing rows to 0 in one statement. Idempotent: present columns are
+        # skipped. Run once per process for each of stats_hourly /
+        # stats_hourly_by_engine from initialize.
+        def migrate_dnssec_columns!(table)
+          existing = @db.execute("PRAGMA table_info(#{table})").map { |col| col[1] }
+          DNSSEC_STATES.each do |state|
+            column = "dnssec_#{state}"
+            next if existing.include?(column)
+            @db.execute("ALTER TABLE #{table} ADD COLUMN #{column} INTEGER NOT NULL DEFAULT 0")
           end
         end
       end
