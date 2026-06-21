@@ -222,6 +222,128 @@ class TestTelemetryDB < Minitest::Test
     assert_equal 7, raw_stats_hourly(hour_ms)["total"]
   end
 
+  # Phase 4 — DNSSEC aggregate columns.
+
+  def test_rollup_hour_writes_dnssec_columns_from_extra_dnssec
+    hour = Time.utc(2026, 5, 23, 12, 0, 0)
+    hour_ms = (hour.to_f * 1000).to_i
+
+    @db.rollup_hour(hour_ms, provisional: false, engine: "ractor",
+      extra_dnssec: {"secure" => 120, "insecure" => 30, "bogus" => 2, "indeterminate" => 848})
+
+    row = raw_stats_hourly(hour_ms)
+    assert_equal 120, row["dnssec_secure"]
+    assert_equal 30, row["dnssec_insecure"]
+    assert_equal 2, row["dnssec_bogus"]
+    assert_equal 848, row["dnssec_indeterminate"]
+  end
+
+  def test_rollup_hour_dnssec_ignores_unknown_keys_and_defaults_missing
+    hour = Time.utc(2026, 5, 23, 12, 0, 0)
+    hour_ms = (hour.to_f * 1000).to_i
+
+    # "future_state" must be ignored; insecure/bogus/indeterminate default to 0.
+    @db.rollup_hour(hour_ms, provisional: false, engine: "ractor",
+      extra_dnssec: {"secure" => 5, "future_state" => 99})
+
+    row = raw_stats_hourly(hour_ms)
+    assert_equal 5, row["dnssec_secure"]
+    assert_equal 0, row["dnssec_insecure"]
+    assert_equal 0, row["dnssec_bogus"]
+    assert_equal 0, row["dnssec_indeterminate"]
+  end
+
+  def test_rollup_hour_with_empty_dnssec_writes_zeros
+    hour = Time.utc(2026, 5, 23, 12, 0, 0)
+    hour_ms = (hour.to_f * 1000).to_i
+
+    @db.rollup_hour(hour_ms, provisional: false, engine: "ractor")
+    row = raw_stats_hourly(hour_ms)
+    assert_equal 0, row["dnssec_secure"]
+    assert_equal 0, row["dnssec_indeterminate"]
+  end
+
+  def test_rollup_hour_provisional_then_finalize_replaces_dnssec
+    hour = Time.utc(2026, 5, 23, 12, 0, 0)
+    hour_ms = (hour.to_f * 1000).to_i
+
+    @db.rollup_hour(hour_ms, provisional: true, engine: "ractor",
+      extra_dnssec: {"secure" => 3})
+    assert_equal 3, raw_stats_hourly(hour_ms)["dnssec_secure"]
+
+    # Finalize with the accumulated-so-far tally (REPLACE, not add).
+    @db.rollup_hour(hour_ms, provisional: false, engine: "ractor",
+      extra_dnssec: {"secure" => 7, "bogus" => 1})
+    row = raw_stats_hourly(hour_ms)
+    assert_equal 7, row["dnssec_secure"], "REPLACE, not accumulate"
+    assert_equal 1, row["dnssec_bogus"]
+    assert_equal 0, row["provisional"]
+  end
+
+  def test_rollup_hour_attributes_dnssec_to_current_engine_only
+    hour = Time.utc(2026, 5, 23, 12, 0, 0)
+    hour_ms = (hour.to_f * 1000).to_i
+
+    # Both engines have partition rows this hour, but the dnssec tally is the
+    # current engine's (fiber) in-memory count — attributed wholly to fiber.
+    @db.insert_query(sample_row(ts: hour + 60, engine: "ractor", decision: "block_nxdomain"))
+    @db.insert_query(sample_row(ts: hour + 120, engine: "fiber", decision: "allow"))
+
+    @db.rollup_hour(hour_ms, provisional: false, engine: "fiber",
+      extra_dnssec: {"secure" => 9, "insecure" => 4})
+
+    by_engine = raw_by_engine(hour_ms).to_h { |r| [r["engine"], r] }
+    assert_equal 9, by_engine["fiber"]["dnssec_secure"]
+    assert_equal 4, by_engine["fiber"]["dnssec_insecure"]
+    assert_equal 0, by_engine["ractor"]["dnssec_secure"], "non-current engine gets 0 dnssec"
+    assert_equal 0, by_engine["ractor"]["dnssec_insecure"]
+
+    # stats_hourly carries the same tally.
+    assert_equal 9, raw_stats_hourly(hour_ms)["dnssec_secure"]
+  end
+
+  def test_migrates_pre_existing_stats_tables_adding_dnssec_columns
+    path = File.join(@tmp, "old_stats.db")
+    raw = SQLite3::Database.new(path)
+    # stats tables as they existed before Phase 4 (no dnssec_* columns).
+    raw.execute(<<~SQL)
+      CREATE TABLE stats_hourly (
+        hour INTEGER PRIMARY KEY, total INTEGER NOT NULL DEFAULT 0,
+        blocked INTEGER NOT NULL DEFAULT 0, cached INTEGER NOT NULL DEFAULT 0,
+        avg_latency_ms REAL, p99_latency_ms REAL, provisional INTEGER NOT NULL DEFAULT 0 )
+    SQL
+    raw.execute(<<~SQL)
+      CREATE TABLE stats_hourly_by_engine (
+        hour INTEGER NOT NULL, engine TEXT NOT NULL, total INTEGER NOT NULL DEFAULT 0,
+        blocked INTEGER NOT NULL DEFAULT 0, cached INTEGER NOT NULL DEFAULT 0,
+        avg_latency_ms REAL, p99_latency_ms REAL, provisional INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (hour, engine) )
+    SQL
+    raw.execute("INSERT INTO stats_hourly (hour, total, blocked, cached) VALUES (?, ?, ?, ?)",
+      [3_600_000, 50, 5, 10])
+    raw.execute("INSERT INTO stats_hourly_by_engine (hour, engine, total) VALUES (?, ?, ?)",
+      [3_600_000, "ractor", 50])
+    raw.close
+
+    db2 = DB.new(path: path, retention_days: 30)
+    begin
+      %w[stats_hourly stats_hourly_by_engine].each do |table|
+        cols = with_raw_db_at(path) { |db| db.execute("PRAGMA table_info(#{table})").map { |c| c["name"] } }
+        DB::DNSSEC_STATES.each do |state|
+          assert_includes cols, "dnssec_#{state}", "#{table} must gain dnssec_#{state}"
+        end
+      end
+
+      # Existing row is preserved and backfilled to 0 on the new columns.
+      row = with_raw_db_at(path) { |db| db.execute("SELECT * FROM stats_hourly WHERE hour = 3600000").first }
+      assert_equal 50, row["total"]
+      assert_equal 0, row["dnssec_secure"]
+      assert_equal 0, row["dnssec_indeterminate"]
+    ensure
+      db2.close
+    end
+  end
+
   # Phase 3 follow-up — rollup finalize.
 
   def test_tick_rollups_initial_only_rolls_current
@@ -333,8 +455,12 @@ class TestTelemetryDB < Minitest::Test
     with_raw_db { |db| db.execute("PRAGMA table_info(#{table})") }
   end
 
-  def with_raw_db
-    db = SQLite3::Database.new(@path)
+  def with_raw_db(&block)
+    with_raw_db_at(@path, &block)
+  end
+
+  def with_raw_db_at(path)
+    db = SQLite3::Database.new(path)
     db.results_as_hash = true
     begin
       yield db

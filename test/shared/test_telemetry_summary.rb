@@ -153,6 +153,85 @@ class TestTelemetrySummary < Minitest::Test
     assert_match(/By engine:\n  \(none\)/, out_text.string)
   end
 
+  # Phase 4 — DNSSEC aggregation.
+
+  def test_dnssec_aggregation_in_period_hourly_and_by_engine
+    seed do |db|
+      db.rollup_hour(@hour_ms, provisional: false, engine: "fiber",
+        extra_dnssec: {"secure" => 12, "insecure" => 3, "bogus" => 0, "indeterminate" => 5})
+    end
+
+    summary = S::TelemetrySummary.new(path: @path)
+    data = summary.summary(hours: 2, top: 5)
+    summary.close
+
+    # period: nested-friendly flat hash with evaluated + secure_pct.
+    dn = data[:period][:dnssec]
+    assert_equal 12, dn[:dnssec_secure]
+    assert_equal 3, dn[:dnssec_insecure]
+    assert_equal 0, dn[:dnssec_bogus]
+    assert_equal 5, dn[:dnssec_indeterminate]
+    assert_equal 20, dn[:dnssec_evaluated]
+    assert_in_delta 60.0, dn[:dnssec_secure_pct], 0.01
+
+    # hourly: latest bucket carries the same counts; zero-filled buckets are 0/nil.
+    last = data[:hourly].last
+    assert_equal 12, last[:dnssec_secure]
+    assert_in_delta 60.0, last[:dnssec_secure_pct], 0.01
+    assert_nil data[:hourly].first[:dnssec_secure_pct], "zero-filled hour has nil secure_pct"
+
+    # by_engine: attributed to fiber.
+    fiber = data[:by_engine].find { |e| e[:engine] == "fiber" }
+    assert_equal 12, fiber[:dnssec_secure]
+    assert_in_delta 60.0, fiber[:dnssec_secure_pct], 0.01
+  end
+
+  def test_dnssec_json_and_text_output
+    seed do |db|
+      db.rollup_hour(@hour_ms, provisional: false, engine: "fiber",
+        extra_dnssec: {"secure" => 12, "insecure" => 3, "indeterminate" => 5})
+    end
+
+    out_json = StringIO.new
+    S::TelemetrySummary.run(["--db", @path, "--hours", "2", "--json"], out: out_json, err: StringIO.new)
+    parsed = JSON.parse(out_json.string)
+    # period.dnssec is nested with unprefixed keys.
+    assert_equal 12, parsed["period"]["dnssec"]["secure"]
+    assert_equal 20, parsed["period"]["dnssec"]["evaluated"]
+    assert_in_delta 60.0, parsed["period"]["dnssec"]["secure_pct"], 0.01
+    # hourly/by_engine use flat prefixed keys.
+    assert_equal 12, parsed["hourly"].last["dnssec_secure"]
+    assert_in_delta 60.0, parsed["hourly"].last["dnssec_secure_pct"], 0.01
+    fiber = parsed["by_engine"].find { |e| e["engine"] == "fiber" }
+    assert_equal 12, fiber["dnssec_secure"]
+
+    out_text = StringIO.new
+    S::TelemetrySummary.run(["--db", @path, "--hours", "2"], out: out_text, err: StringIO.new)
+    assert_match(/DNSSEC:\s+secure 12\s+insecure 3\s+bogus 0\s+indeterminate 5\s+\(secure 60\.0%\)/, out_text.string)
+    assert_match(/dnssec%/, out_text.string)
+  end
+
+  def test_dnssec_na_when_nothing_evaluated
+    seed do |db|
+      db.rollup_hour(@hour_ms, provisional: false, engine: "ractor") # no extra_dnssec
+    end
+
+    summary = S::TelemetrySummary.new(path: @path)
+    data = summary.summary(hours: 2, top: 5)
+    summary.close
+    assert_equal 0, data[:period][:dnssec][:dnssec_evaluated]
+    assert_nil data[:period][:dnssec][:dnssec_secure_pct]
+
+    out_text = StringIO.new
+    S::TelemetrySummary.run(["--db", @path, "--hours", "2"], out: out_text, err: StringIO.new)
+    assert_match(/DNSSEC:\s+secure 0\s+insecure 0\s+bogus 0\s+indeterminate 0\s+\(secure n\/a\)/, out_text.string)
+
+    out_json = StringIO.new
+    S::TelemetrySummary.run(["--db", @path, "--hours", "2", "--json"], out: out_json, err: StringIO.new)
+    parsed = JSON.parse(out_json.string)
+    assert_nil parsed["period"]["dnssec"]["secure_pct"]
+  end
+
   private
 
   def seed

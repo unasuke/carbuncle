@@ -43,7 +43,76 @@ class TestFiberTelemetry < Minitest::Test
     assert_equal "fiber", host_rows.first["engine"], "FiberEngine must stamp engine='fiber'"
   end
 
+  # Phase 4 — DNSSEC tally. observe_dnssec feeds an in-memory per-hour tally on
+  # the writer Thread; rollup writes it into stats_hourly.dnssec_*.
+  def test_observe_dnssec_rolled_up_into_columns
+    tmp = Dir.mktmpdir("fiber_dnssec")
+    db_path = File.join(tmp, "t.db")
+    hour_ms = (Time.now.utc.to_i / 3600 * 3600) * 1000
+    tel = F::Telemetry.new(db_path: db_path, retention_days: 30, engine_name: "fiber")
+    tel.start
+    begin
+      ts = hour_ms + 1000
+      3.times { tel.observe_dnssec(ts, "secure") }
+      tel.observe_dnssec(ts, "bogus")
+      # Trigger the same :rollup the timer Thread would, on the same queue.
+      tel.instance_variable_get(:@queue).push([:rollup, hour_ms, false])
+
+      wait_until(timeout: 5) { stats_dnssec(db_path, hour_ms) }
+      row = stats_dnssec(db_path, hour_ms)
+      assert_equal 3, row["dnssec_secure"]
+      assert_equal 1, row["dnssec_bogus"]
+    ensure
+      tel.stop
+      FileUtils.rm_rf(tmp)
+    end
+  end
+
+  # The crux (ADR-041): under query_log=blocked_only the listener skips
+  # record_query for allow rows but still calls observe_dnssec — so the allow
+  # row is absent from queries_* yet counted in dnssec_*. This reproduces that
+  # contract at the Telemetry seam: observe without a matching record_query.
+  def test_blocked_only_allow_counted_in_dnssec_without_partition_row
+    tmp = Dir.mktmpdir("fiber_dnssec_blocked_only")
+    db_path = File.join(tmp, "t.db")
+    hour_ms = (Time.now.utc.to_i / 3600 * 3600) * 1000
+    tel = F::Telemetry.new(db_path: db_path, retention_days: 30, engine_name: "fiber")
+    tel.start
+    begin
+      # Two secure allow queries: observed, but NOT recorded (blocked_only skip).
+      2.times { tel.observe_dnssec(hour_ms + 1000, "secure") }
+      tel.instance_variable_get(:@queue).push([:rollup, hour_ms, false])
+
+      wait_until(timeout: 5) { stats_dnssec(db_path, hour_ms) }
+      assert_equal 2, stats_dnssec(db_path, hour_ms)["dnssec_secure"],
+        "allow queries are counted in dnssec_* even though skipped from queries_*"
+      # rollup_hour creates the (empty) partition to aggregate from, but no allow
+      # row was inserted — the dnssec count came purely from the in-memory tally.
+      assert_equal 0, partition_row_count(db_path),
+        "no allow row was persisted to queries_* (count came from the tally)"
+    ensure
+      tel.stop
+      FileUtils.rm_rf(tmp)
+    end
+  end
+
   private
+
+  def stats_dnssec(db_path, hour_ms)
+    db = SQLite3::Database.new(db_path)
+    db.results_as_hash = true
+    db.execute("SELECT * FROM stats_hourly WHERE hour = ?", [hour_ms]).first
+  ensure
+    db&.close
+  end
+
+  def partition_row_count(db_path)
+    db = SQLite3::Database.new(db_path)
+    tables = db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'queries_%'").map { |r| r[0] }
+    tables.sum { |t| db.execute("SELECT COUNT(*) FROM #{t}").first[0] }
+  ensure
+    db&.close
+  end
 
   # Open a second read-only connection (WAL allows concurrent readers) and
   # gather rows from every queries_* partition.
