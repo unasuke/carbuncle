@@ -62,8 +62,8 @@ resolver の UID だけ。
 |-------|------|
 | `meta` | key/value。`contract_version` などを保持 |
 | `queries_YYYYMMDD` | UTC 日付ごとの partition。1 クエリ 1 行 (blocked_only では非 allow のみ) |
-| `stats_hourly` | UTC 1 時間ごとの集計。`provisional = 1` は進行中の時間 |
-| `stats_hourly_by_engine` | 上記の **engine 別** 内訳 (`PRIMARY KEY (hour, engine)`) |
+| `stats_hourly` | UTC 1 時間ごとの集計。`provisional = 1` は進行中の時間。Phase 4 で `dnssec_*` 4 列追加 (§4「DNSSEC 保護率の読み方」) |
+| `stats_hourly_by_engine` | 上記の **engine 別** 内訳 (`PRIMARY KEY (hour, engine)`)。同じく `dnssec_*` 4 列を持つ |
 
 partition 名は **UTC 日付** で決まる (JST 変換は書き込み時に行わない)。詳細は
 README §3。
@@ -159,10 +159,49 @@ SELECT hour, engine, total, blocked, cached
 FROM   stats_hourly_by_engine
 WHERE  hour >= (strftime('%s','now') - 86400) * 1000
 ORDER  BY hour DESC, engine ASC;
+
+-- 直近 24 時間の DNSSEC 保護率 (4 状態件数と secure%)
+SELECT hour,
+       dnssec_secure, dnssec_insecure, dnssec_bogus, dnssec_indeterminate,
+       (dnssec_secure + dnssec_insecure + dnssec_bogus + dnssec_indeterminate) AS evaluated,
+       CASE
+         WHEN (dnssec_secure + dnssec_insecure + dnssec_bogus + dnssec_indeterminate) > 0
+         THEN ROUND(dnssec_secure * 100.0 /
+              (dnssec_secure + dnssec_insecure + dnssec_bogus + dnssec_indeterminate), 1)
+         ELSE NULL
+       END AS secure_pct
+FROM   stats_hourly
+WHERE  hour >= (strftime('%s','now') - 86400) * 1000
+ORDER  BY hour DESC;
 ```
 
 > `carbuncle-telemetry` の出力にも period 単位の "By engine" 内訳 (text 表 +
 > JSON `by_engine`) が出る。
+
+### DNSSEC 保護率の読み方
+
+`stats_hourly` / `stats_hourly_by_engine` の `dnssec_*` 4 列は、その時間に解決した
+クエリの `dnssec_state` 別件数。`carbuncle-telemetry` はこれを period / 時間別 /
+engine 別に集計し、**secure%** を次式で出す:
+
+```
+secure% = dnssec_secure / (dnssec_secure + dnssec_insecure + dnssec_bogus + dnssec_indeterminate)
+```
+
+- 分母 (`evaluated`) は **4 状態すべての和**。`indeterminate`（検証未到達）も分母に
+  含むため、検証が結論に達したクエリだけの比率を見たい場合は
+  `dnssec_secure / (dnssec_secure + dnssec_insecure + dnssec_bogus)` を自前で計算する。
+- `evaluated == 0`（DNSSEC 無効など、全件 `dnssec_state = NULL`）のときは secure% は
+  `n/a`（JSON では `null`）。text 表の `dnssec%` 列・period の DNSSEC 行・`by_engine`
+  も同様で、DNSSEC 未使用環境でも列/行は常に出力される（件数 0 + secure% n/a）。
+- **重要 — 件数は `queries_*` を SUM していない**。既定の `query_log=blocked_only`
+  では `decision=allow` 行が `queries_*` に保存されない（README §4.7）。DNSSEC で
+  守られるのはまさにこの allow クエリなので、resolver は in-memory の per-hour タリー
+  で全件を数え、rollup 時に `dnssec_*` 列へ直接書く。よって blocked_only でも
+  `dnssec_secure` 等は 0 にならない。
+- **再起動の制限**: in-memory タリーは揮発するため、**進行中 (`provisional = 1`) の
+  時間の DNSSEC 件数は再起動で部分的に失われる**。確定済み (`provisional = 0`) の
+  時間は安定。allow が永続化されない blocked_only では本質的に不可避。
 
 > `p99_latency_ms` は Phase 2 では常に NULL (Phase 3 で埋める)。`provisional = 1` の
 > 行は進行中の時間で、値はまだ変わりうる。UI ではストライプ表示等で区別すること

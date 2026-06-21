@@ -70,7 +70,16 @@ CREATE TABLE IF NOT EXISTS stats_hourly (
   cached          INTEGER NOT NULL DEFAULT 0,
   avg_latency_ms  REAL,
   p99_latency_ms  REAL,                  -- nullable; Phase 3 fills this in
-  provisional     INTEGER NOT NULL DEFAULT 0  -- 0 = finalized, 1 = in-progress hour
+  provisional     INTEGER NOT NULL DEFAULT 0, -- 0 = finalized, 1 = in-progress hour
+  -- Additive in Phase 4 (still contract v1). Per-dnssec_state query counts for
+  -- the hour. Sourced from an in-memory per-hour tally (NOT SUM'd from queries_*),
+  -- so allow queries dropped under query_log=blocked_only are still counted. On
+  -- existing pre-Phase-4 DBs these are added via `ALTER TABLE ... ADD COLUMN ...
+  -- NOT NULL DEFAULT 0`. See README §4.3 / §4.7.
+  dnssec_secure        INTEGER NOT NULL DEFAULT 0,
+  dnssec_insecure      INTEGER NOT NULL DEFAULT 0,
+  dnssec_bogus         INTEGER NOT NULL DEFAULT 0,
+  dnssec_indeterminate INTEGER NOT NULL DEFAULT 0
 );
 
 -- ---------------------------------------------------------------------------
@@ -90,5 +99,12 @@ CREATE TABLE IF NOT EXISTS stats_hourly_by_engine (
   avg_latency_ms  REAL,
   p99_latency_ms  REAL,                        -- nullable; not yet filled
   provisional     INTEGER NOT NULL DEFAULT 0,  -- 0 = finalized, 1 = in-progress hour
+  -- Additive in Phase 4 (still contract v1). Same dnssec_* counts as stats_hourly,
+  -- attributed entirely to the engine that performed the rollup (the tally is not
+  -- SUM'd from the partition; other engines' rows get 0). See README §4.3 / §4.7.
+  dnssec_secure        INTEGER NOT NULL DEFAULT 0,
+  dnssec_insecure      INTEGER NOT NULL DEFAULT 0,
+  dnssec_bogus         INTEGER NOT NULL DEFAULT 0,
+  dnssec_indeterminate INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (hour, engine)
 );

@@ -1845,6 +1845,20 @@ coalescing のメカニズムは Ractor (中央 Ractor) と Fiber (`Async::Condi
 
 ---
 
+### ADR-041: DNSSEC 保護率の集計は in-memory per-hour タリー (partition から SUM しない)
+
+**背景**: 運用者が「どれだけのクエリが DNSSEC で保護されたか」を後から確認できるよう、`stats_hourly` / `stats_hourly_by_engine` に `dnssec_state` 別件数 (`dnssec_secure` / `dnssec_insecure` / `dnssec_bogus` / `dnssec_indeterminate`) を永続記録したい。だが既定の `query_log=blocked_only` では `decision=allow` 行が `queries_*` に保存されず (ADR-026 / Phase 2 §6.1)、DNSSEC で守る対象 (allow) がまさに欠落するため、partition を SUM する従来の rollup では DNSSEC 件数が常に 0 になる。
+
+**決定**: per-hour の DNSSEC タリーを **DB を所有するスレッド/Ractor と同じ場所** (FiberEngine は writer Thread の `@dnssec_by_hour`、RactorEngine は TelemetryRactor の `dnssec_by_hour`) に in-memory で持ち、rollup 時に `rollup_hour(extra_dnssec:)` へ渡して 4 列へ直接書く。**`queries_*` からは dnssec を一切 SUM しない**。観測は両 listener が row 構築直後・`blocked_only` スキップ判定とは独立に emit し (allow も含め全件)、`ON CONFLICT` で REPLACE (既存 total/blocked/cached と同じ)。closed-hour finalize 後にその hour のタリーを破棄してメモリを bound。DB telemetry 無効時は観測を破棄する (RactorEngine は relay target が無ければ捨て、FiberEngine は `@queue` nil で no-op) ことで無制限増加を防ぐ。`stats_hourly_by_engine` では rollup を実行した engine にタリー全量を帰属 (他 engine 行は 0)、`extra_total` の帰属と同じ近似。
+
+**secure% の分母**: `carbuncle-telemetry` が出す `secure%` の分母 (`evaluated`) は **4 状態すべての和** (`indeterminate` も含む)。検証未到達 (`indeterminate`) を分母から外した比率が要るときは 4 件数から読み手が計算する。`evaluated=0` は `n/a` (JSON `null`)。
+
+**許容した制限**: in-memory タリーは再起動で揮発するため、**進行中 (provisional) hour の DNSSEC 件数は再起動で部分喪失する** (closed hour は確定済みで安定)。allow が永続化されない `blocked_only` では本質的に不可避なので許容する。未知の `dnssec_state` 値は列にマップせず無視し (contract v1 のまま吸収)、必要になれば additive 列追加で別タスク対応。
+
+**関連**: ADR-024 (rollup タイマー / provisional)、ADR-026 (sqlite writer Thread 所有)、ADR-040 (検証と dnssec_state)、`control/schema/README.md` §4.7、`docs/telemetry-schema.md`
+
+---
+
 ## 14. 参考実装 / 仕様
 
 ### RFC

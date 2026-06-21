@@ -29,6 +29,8 @@ Phase 2 freezes contract v1. A future migration that breaks any of the rules in 
 
 `stats_hourly_by_engine` (added in Phase 3, additive — still contract v1) is the per-engine breakdown of `stats_hourly`: `PRIMARY KEY (hour, engine)`, same value columns. UPSERT'd by `TelemetryDB#rollup_hour` alongside `stats_hourly`. Under `query_log=blocked_only`, the allow count not stored in `queries_*` (`rollup_hour`'s `extra_total`) is attributed to the engine that performed the rollup.
 
+Both `stats_hourly` and `stats_hourly_by_engine` also carry four Phase 4 `dnssec_*` columns (additive — still contract v1); see §4.7.
+
 `queries_*` partitions are created lazily by `TelemetryDB#insert_query` the first time a row with a date in that partition arrives. Indexes are created at the same moment.
 
 ---
@@ -96,6 +98,36 @@ Which engine recorded the row (also the `engine` column of `stats_hourly_by_engi
 
 Rows recorded **before** the `engine` column existed are all `ractor` (FiberEngine did not yet exist); see §6 rule 6 for the migration.
 
+### 4.7 `stats_hourly` / `stats_hourly_by_engine` dnssec_* columns (Phase 4, additive)
+
+Four per-hour DNSSEC counts, one column per `dnssec_state`:
+
+| column                 | counts queries whose dnssec_state was |
+|------------------------|---------------------------------------|
+| `dnssec_secure`        | `secure`        |
+| `dnssec_insecure`      | `insecure`      |
+| `dnssec_bogus`         | `bogus`         |
+| `dnssec_indeterminate` | `indeterminate` |
+
+Queries with `dnssec_state = NULL` (DNSSEC layer disabled) are not counted in any
+of the four.
+
+**Source — in-memory tally, not the partition.** Unlike `total`/`blocked`/`cached`
+(which `rollup_hour` aggregates from `queries_*`), these four are written from an
+in-memory per-hour tally kept by the resolver and are **never SUM'd from
+`queries_*`**. This is deliberate: under `query_log=blocked_only` the `allow` rows
+— exactly the queries DNSSEC protects — are not stored in `queries_*`, so a
+partition SUM would report zero. The tally counts every query regardless of the
+`blocked_only` skip, so the four columns are correct in all `query_log` modes.
+
+In `stats_hourly_by_engine`, the whole tally is attributed to the engine that
+performed the rollup (other engines' rows get 0), mirroring `extra_total` (§2).
+
+**Provisional volatility.** The tally is in-memory, so the DNSSEC counts of the
+current in-progress (`provisional = 1`) hour are partially lost across a resolver
+restart. Finalized (`provisional = 0`) hours are stable. This is intrinsic to
+`blocked_only`, where the `allow` rows are never persisted.
+
 ### 4.5 `stats_hourly.provisional`
 
 | value | meaning                                                          |
@@ -131,6 +163,7 @@ A reader pinned to `contract_version = 1` MUST handle these without erroring:
 4. **Partition gaps**: if `telemetry.retention_days` shrinks, old partitions vanish silently. Readers MUST tolerate `queries_20260101` not existing while `queries_20260201` does.
 5. **stats_hourly NULL columns**: `avg_latency_ms` and `p99_latency_ms` may be NULL for hours with zero queries or when the implementation hasn't filled them in (Phase 2 always leaves `p99_latency_ms` NULL — Phase 3 fills it).
 6. **`engine` column / `stats_hourly_by_engine` (Phase 3, additive)**: the `engine` column on `queries_*` and the `stats_hourly_by_engine` table are additive — still contract v1. On a pre-engine DB the column is added via `ALTER TABLE ... ADD COLUMN engine TEXT NOT NULL DEFAULT 'ractor'`, backfilling every existing row to `ractor` (they all predate FiberEngine). Readers that don't care about the engine may ignore the column and the new table.
+7. **`dnssec_*` columns (Phase 4, additive)**: the four `dnssec_secure` / `dnssec_insecure` / `dnssec_bogus` / `dnssec_indeterminate` columns on `stats_hourly` and `stats_hourly_by_engine` are additive — still contract v1. On a pre-Phase-4 DB each missing column is added via `ALTER TABLE ... ADD COLUMN <col> INTEGER NOT NULL DEFAULT 0`, backfilling existing hours to 0. Readers that don't care about DNSSEC may ignore them. See §4.7 for the in-memory-tally source and provisional-volatility caveat.
 
 Breaking any of the above requires bumping `contract_version` and is OUT OF SCOPE for v1.
 
