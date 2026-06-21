@@ -23,6 +23,7 @@ module Carbuncle
             queries_rate_limited
             queries_servfail
             queries_recorded
+            queries_tcp_fallback
             cache_hits
             cache_misses
             cache_size_estimated

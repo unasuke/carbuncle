@@ -46,6 +46,8 @@ module Carbuncle
         def stub_state: (Pure::Wire::Message) -> Pure::Iterative::State
         def run_state_machine: (Pure::Iterative::State) -> Pure::Wire::Message
         def udp_send_recv: (untyped, String, Integer) -> String?
+        def tcp_send_recv: (untyped, String, Integer) -> String?
+        def tcp_read_n: (untyped, Integer, Float) -> String?
         def unwrap_addr: (untyped) -> [IPAddr, Integer]
         def monotonic: () -> Float
         def cache_put_from: (Pure::Iterative::State, Pure::Wire::Message) -> void

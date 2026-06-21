@@ -151,7 +151,10 @@ module Carbuncle
           when :need_random
             [:random_bytes, 18]
           when :need_query
-            [:query_ns, state.pending.fetch(:addr), state.pending.fetch(:packet)]
+            # The 4th element is the transport: :udp by default, :tcp when a prior
+            # UDP response was truncated (TC=1) and we are re-asking the same server
+            # over TCP (RFC 7766). Drivers ignore/default it for backwards compat.
+            [:query_ns, state.pending.fetch(:addr), state.pending.fetch(:packet), state.pending[:transport] || :udp]
           when :done
             [:done, state.final]
           when :failed
@@ -299,6 +302,16 @@ module Carbuncle
           _, outgoing_qtype = outgoing_question(state)
           if q.nil? || q.qname != state.expected_case || q.qtype != outgoing_qtype
             return retry_or_fallback(state, reason: :case_or_question_mismatch)
+          end
+
+          # RFC 7766: a truncated (TC=1) UDP answer is incomplete — re-ask the
+          # SAME server over TCP (same TXID/case, same packet) before acting on its
+          # contents. Critical for DNSSEC, where RRSIG/DNSKEY sets overflow the
+          # 1232-byte UDP buffer; without this the chain sees no RRSIG and falls to
+          # insecure for everything. Applies to every response (referral / answer /
+          # NODATA), not just DNSSEC. Guard against looping when TCP is also TC=1.
+          if msg.header.tc == 1 && state.pending && state.pending[:transport] != :tcp
+            return state.with(pending: state.pending.merge(transport: :tcp).freeze, phase: :need_query)
           end
 
           zone_cut = current_zone_cut(state)

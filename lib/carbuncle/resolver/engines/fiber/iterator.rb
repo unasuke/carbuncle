@@ -193,8 +193,14 @@ module Carbuncle
                 when :query_ns
                   addr = action[1]
                   packet = action[2]
+                  transport = action[3] || :udp
                   upstream_addr = unwrap_addr(addr).first.to_s
-                  bytes = udp_send_recv(addr, packet, limits.upstream_timeout_ms)
+                  bytes = if transport == :tcp
+                    @engine.incr(:queries_tcp_fallback)
+                    tcp_send_recv(addr, packet, limits.upstream_timeout_ms)
+                  else
+                    udp_send_recv(addr, packet, limits.upstream_timeout_ms)
+                  end
                   state = I.apply_response(state, bytes, addr)
                 when :done
                   succeeded = true
@@ -240,6 +246,47 @@ module Carbuncle
             rescue
               nil
             end
+          end
+
+          # TCP fallback for a truncated (TC=1) UDP response (RFC 7766). Sends the
+          # identical query packet over TCP using the DNS-over-TCP 2-byte length
+          # prefix framing (same as the inbound listener) and returns the response
+          # payload bytes (length prefix stripped) for apply_response to decode.
+          # Returns nil on connect/timeout/short-read so the state machine falls
+          # back to the next NS. Runs under the fiber scheduler: Socket.tcp yields
+          # on connect, wait_readable yields on read.
+          def tcp_send_recv(addr, packet, timeout_ms)
+            ip, port = unwrap_addr(addr)
+            deadline = monotonic + (timeout_ms / 1000.0)
+            sock = Socket.tcp(ip.to_s, port, connect_timeout: timeout_ms / 1000.0)
+            sock.write([packet.bytesize].pack("n") + packet)
+            len_bytes = read_n(sock, 2, deadline)
+            return nil unless len_bytes
+            read_n(sock, len_bytes.unpack1("n"), deadline)
+          rescue
+            nil
+          ensure
+            begin
+              sock&.close
+            rescue
+              nil
+            end
+          end
+
+          # Read exactly n bytes before the monotonic deadline, yielding to the
+          # reactor between partial reads. Returns nil on timeout/EOF.
+          def read_n(sock, n, deadline)
+            buf = +""
+            while buf.bytesize < n
+              remaining = deadline - monotonic
+              return nil if remaining <= 0
+              return nil unless sock.wait_readable(remaining)
+              chunk = sock.read_nonblock(n - buf.bytesize, exception: false)
+              return nil if chunk.nil?         # EOF before n bytes
+              next if chunk == :wait_readable  # spurious wakeup; retry
+              buf << chunk
+            end
+            buf
           end
 
           def monotonic

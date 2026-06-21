@@ -280,7 +280,12 @@ module Carbuncle
             when :query_ns
               addr = action[1]
               packet = action[2]
-              bytes = udp_send_recv(addr, packet, @limits.upstream_timeout_ms)
+              transport = action[3] || :udp
+              bytes = if transport == :tcp
+                tcp_send_recv(addr, packet, @limits.upstream_timeout_ms)
+              else
+                udp_send_recv(addr, packet, @limits.upstream_timeout_ms)
+              end
               state = Pure::Iterative.apply_response(state, bytes, addr)
             when :done
               cache_put_from(state, action[1])
@@ -311,6 +316,43 @@ module Carbuncle
               nil
             end
           end
+        end
+
+        # TCP fallback for a truncated (TC=1) UDP response (RFC 7766). Resends the
+        # identical query over TCP with the DNS-over-TCP 2-byte length framing and
+        # returns the response payload (length prefix stripped), or nil on
+        # connect/timeout/short-read so the state machine moves to the next NS.
+        def tcp_send_recv(addr, packet, timeout_ms)
+          ip, port = unwrap_addr(addr)
+          deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + (timeout_ms / 1000.0)
+          sock = TCPSocket.new(ip.to_s, port)
+          sock.write([packet.bytesize].pack("n") + packet)
+          len_bytes = tcp_read_n(sock, 2, deadline)
+          return nil unless len_bytes
+          tcp_read_n(sock, len_bytes.unpack1("n"), deadline)
+        rescue
+          nil
+        ensure
+          begin
+            sock&.close
+          rescue
+            nil
+          end
+        end
+
+        def tcp_read_n(sock, n, deadline)
+          buf = +""
+          while buf.bytesize < n
+            remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+            return nil if remaining <= 0
+            ready, = IO.select([sock], nil, nil, remaining)
+            return nil unless ready
+            chunk = sock.read_nonblock(n - buf.bytesize, exception: false)
+            return nil if chunk.nil?
+            next if chunk == :wait_readable
+            buf << chunk
+          end
+          buf
         end
 
         def unwrap_addr(addr)

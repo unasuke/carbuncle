@@ -283,6 +283,7 @@ module Carbuncle
                   state = Pure::Iterative.apply_random_bytes(state, SecureRandom.bytes(action[1]))
                 when :query_ns
                   addr, packet = action[1], action[2]
+                  transport = action[3] || :udp
                   addr_str = unwrap_addr(addr).first.to_s
                   upstream_addr = addr_str
                   fl_r << [:acquire, addr_str, ::Ractor.current] if fl_r
@@ -296,10 +297,16 @@ module Carbuncle
                       qname_intermediate: qn,
                       qtype: qt,
                       depth: state.depth,
-                      sidequery_budget_remaining: state.sidequery_budget
+                      sidequery_budget_remaining: state.sidequery_budget,
+                      transport: transport
                     }]
                   end
-                  bytes = udp_send_recv(addr, packet, limits.upstream_timeout_ms)
+                  bytes = if transport == :tcp
+                    tel_r << [:increment, :queries_tcp_fallback] if tel_r
+                    tcp_send_recv(addr, packet, limits.upstream_timeout_ms)
+                  else
+                    udp_send_recv(addr, packet, limits.upstream_timeout_ms)
+                  end
                   fl_r << [:release, addr_str] if fl_r
                   acquired_addrs.delete(addr_str)
                   state = Pure::Iterative.apply_response(state, bytes, addr)
@@ -380,6 +387,46 @@ module Carbuncle
             rescue
               nil
             end
+          end
+
+          # TCP fallback for a truncated (TC=1) UDP response (RFC 7766). Resends the
+          # identical query over TCP with the DNS-over-TCP 2-byte length framing and
+          # returns the response payload (length prefix stripped), or nil on
+          # connect/timeout/short-read so the state machine moves to the next NS.
+          # Uses IO.select to bound the whole exchange to timeout_ms.
+          def self.tcp_send_recv(addr, packet, timeout_ms)
+            ip, port = unwrap_addr(addr)
+            deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + (timeout_ms / 1000.0)
+            sock = TCPSocket.new(ip.to_s, port)
+            sock.write([packet.bytesize].pack("n") + packet)
+            len_bytes = tcp_read_n(sock, 2, deadline)
+            return nil unless len_bytes
+            tcp_read_n(sock, len_bytes.unpack1("n"), deadline)
+          rescue
+            nil
+          ensure
+            begin
+              sock&.close
+            rescue
+              nil
+            end
+          end
+
+          # Read exactly n bytes before the monotonic deadline using IO.select.
+          # Returns nil on timeout/EOF.
+          def self.tcp_read_n(sock, n, deadline)
+            buf = +""
+            while buf.bytesize < n
+              remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+              return nil if remaining <= 0
+              ready, = IO.select([sock], nil, nil, remaining)
+              return nil unless ready
+              chunk = sock.read_nonblock(n - buf.bytesize, exception: false)
+              return nil if chunk.nil?
+              next if chunk == :wait_readable
+              buf << chunk
+            end
+            buf
           end
 
           # Positive cache entry for a delegation NS RRset or NS address (A/AAAA)

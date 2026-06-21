@@ -29,6 +29,8 @@ module Carbuncle
           def self?.monotonic: () -> Float
           def self?.unwrap_addr: (untyped) -> [IPAddr, Integer]
           def self?.udp_send_recv: (untyped, String, Integer) -> String?
+          def self?.tcp_send_recv: (untyped, String, Integer) -> String?
+          def self?.tcp_read_n: (untyped, Integer, Float) -> String?
           def self?.build_cache_entry: (Carbuncle::Resolver::Pure::Wire::Message, untyped, Carbuncle::Resolver::Shared::Limits, Float) -> Carbuncle::Resolver::Pure::Cache::Entry?
         end
 
