@@ -19,6 +19,12 @@ Pool Ractor に隔離、FiberEngine / SyncDriver は同期で駆動する。
 DS が認証付きで「存在しない」と示されたら、そのゾーン以下は **insecure**
 (未署名) として扱う。
 
+> **TCP フォールバック必須**: DNSKEY/RRSIG RRset は UDP の EDNS バッファ (1232B) を
+> しばしば超え、権威は TC=1 で切り詰める。上流応答が TC=1 のときは同一クエリを TCP で
+> 再送して完全な応答を取得する (RFC 7766、ADR-042)。これが無いと検証材料 (署名) が
+> 揃わず全件 `insecure` に倒れる。発火回数は control-plane `stats` の
+> `queries_tcp_fallback` で確認できる。
+
 検証結果 (`dnssec_state`):
 
 | state | 意味 | 応答 |

@@ -1859,6 +1859,27 @@ coalescing のメカニズムは Ractor (中央 Ractor) と Fiber (`Async::Condi
 
 ---
 
+### ADR-042: 上流 TC=1 → TCP フォールバック (pure 層で検出・effect で TCP 再送)
+
+**背景**: 上流クエリは EDNS バッファ 1232 を広告するが、DNSSEC 応答 (特に DNSKEY RRset や RRSIG 付き RRset) は 1232 バイトを普通に超える。権威は TC=1 (truncated) で切り詰めた応答を返すが、`Pure::Iterative.apply_response` は `msg.header.tc` を見ておらず、各ドライバの `udp_send_recv` は `recvfrom(4096)` のみで TCP フォールバックが無かった。結果、検証チェーンが `Chain.start` の `no_rrsig → insecure` に全件落ち、DNSSEC 検証が実質機能していなかった (本番で全件 insecure、`dnssec-failed.org` が SERVFAIL にならない)。RFC 1035 §4.2.1 / RFC 7766 は TC=1 応答を TCP で再試行することを要求する。
+
+**決定**: TC 検出を **pure 層 (state machine)** に置き、TCP 送受信は **各ドライバの effect 実行** とする (既存の pure/effect 分離に準拠)。
+
+- `apply_response` が TXID / 質問 / 0x20 検証を通過した応答について `msg.header.tc == 1` のとき、**同一 packet (同一 TXID・同一 expected_case) を同一サーバへ TCP で再送**する状態へ遷移する。`state.pending` に `transport: :tcp` を足して `phase: :need_query` に戻すだけ (TXID/expected_case は不変なので TCP 応答も検証を通る)。
+- `:query_ns` action に第 4 要素 transport (`:udp` 既定 / `:tcp`) を追加。ドライバが振り分ける。
+- ループ防止は `state.pending[:transport] != :tcp`。`apply_random_bytes` が次サーバ用に pending を udp で組み直すため、新クエリでは自動的に udp に戻る。TCP 応答がさらに TC=1 の異常系では二度目はフォールバックせず通常処理 (空なら `retry_or_fallback` で次サーバ)。
+- TCP I/O は inbound listener と同じ DNS-over-TCP 2 byte 長プレフィックス framing を流用。失敗 (接続不可・タイムアウト・短絡 EOF) は `nil` → `retry_or_fallback` で次サーバ (udp)。タイムアウトは `limits.upstream_timeout_ms` を流用。
+- **全応答に適用** (dnssec で gate しない): 大きな非 DNSSEC 応答 (多数 A・大きな NS/TXT) の切り詰めも一様に救済する。DS/DNSKEY の副解決 (`finalize_dnssec` の `resolve_message`) も同じ `:query_ns` を通るため、大きい DNSKEY RRset が TCP で取得でき、これが DNSSEC 検証復旧の実効点。
+- 観測: fiber / ractor は `queries_tcp_fallback` カウンタを TCP 発火時に +1 (control-plane stats / dump に露出)。reference はカウンタ無し。
+
+**根拠**: TC 判定を pure 層に集約することでソケット無しでユニットテスト可能、3 ドライバで重複しない、referral / NODATA / sidequery を含む全応答に一様に効く。
+
+**スコープ外 (別タスク)**: 応答→クライアント方向の TC/truncate (resolver が返す応答を EDNS udp_size 超過時に truncate して tc:1 を立てる処理) は未実装 (`codec.rb` `estimate_size` 未使用、`response_skeleton` tc:0 固定)。本 ADR は上流方向のみ。
+
+**関連**: ADR-040 (DNSSEC 検証 / dnssec_state)、ADR-041 (DNSSEC telemetry)、`pure/iterative/state_machine.rb`、`engines/{fiber,ractor}/iterator.rb`、`reference/sync_driver.rb`
+
+---
+
 ## 14. 参考実装 / 仕様
 
 ### RFC

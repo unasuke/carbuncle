@@ -103,6 +103,10 @@ printf 'auth: Bearer %s\n{"jsonrpc":"2.0","method":"stats","id":1}\n' "$TOKEN" \
   | jq '.result'
 ```
 
+> `stats` の `queries_tcp_fallback` は、上流応答が TC=1 (切り詰め) で TCP へフォール
+> バックした回数 (RFC 7766、ADR-042)。DNSSEC 有効時にこれが増えていれば、大きな
+> DNSKEY/RRSIG を TCP で取得できている証拠 (0 のまま検証が `insecure` 続きなら TCP 到達性を疑う)。
+
 `set_config` (full-replace なので config 全体を渡す):
 
 ```sh
