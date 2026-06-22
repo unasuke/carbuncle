@@ -156,7 +156,11 @@ class StubAuthoritative
       qname_lc == zk || qname_lc.end_with?(".#{zk}")
     end
 
-    if referral_key
+    # A DS query at a delegation point lives in the parent zone (RFC 4035 §2.4)
+    # — so when records contain a DS for the queried name, answer authoritatively
+    # before the referral branch fires. Otherwise referrals win as usual.
+    direct = zone.records.select { |rr| rr.name.downcase == qname_lc && rr_type_matches?(rr, q.qtype) }
+    if referral_key && (q.qtype != W::TYPE[:DS] || direct.empty?)
       info = zone.referrals[referral_key]
       info[:ns].each do |ns_name|
         authority << W::RR::NS.new(name: referral_key, ttl: 3600, nsdname: ns_name)
@@ -167,16 +171,21 @@ class StubAuthoritative
       # referral has aa=0 (not authoritative for the delegated zone)
     else
       aa = 1
-      matching = zone.records.select { |rr| rr.name.downcase == qname_lc && rr_type_matches?(rr, q.qtype) }
-      if !matching.empty?
-        answers.concat(matching)
+      if !direct.empty?
+        answers.concat(direct)
+        # Auto-attach covering RRSIGs so DNSSEC-aware tests don't have to
+        # hand-curate them in every assertion. RRSIGs covering CNAME ride along
+        # too when the answer is a CNAME chain.
+        answers.concat(covering_rrsigs(zone.records, qname_lc, direct))
       elsif owned_name?(zone, qname_lc)
         # Authoritative but no record of this type → NODATA (NOERROR + SOA)
         authority << zone.soa if zone.soa
+        authority.concat(denial_proof(zone.records, qname_lc))
       else
         # Authoritative for this zone but name doesn't exist
         rcode = W::RCODE[:nxdomain]
         authority << zone.soa if zone.soa
+        authority.concat(denial_proof(zone.records, qname_lc))
       end
     end
 
@@ -196,22 +205,41 @@ class StubAuthoritative
     nil
   end
 
+  # CNAME always matches (resolver chases it); otherwise delegate the type
+  # mapping to Wire.rr_type — the single source of truth that also knows
+  # DnssecRR types so the stub can answer DNSKEY/DS/RRSIG/NSEC queries from
+  # signed test zones (ADR-043). RRSIG is auxiliary — it's never the "matching"
+  # answer; cover_rrsigs / denial_proof attach them as side records.
   def rr_type_matches?(rr, qtype)
-    rr_type = case rr
-    when W::RR::A then W::TYPE[:A]
-    when W::RR::AAAA then W::TYPE[:AAAA]
-    when W::RR::CNAME then W::TYPE[:CNAME]
-    when W::RR::NS then W::TYPE[:NS]
-    when W::RR::SOA then W::TYPE[:SOA]
-    when W::RR::MX then W::TYPE[:MX]
-    when W::RR::TXT then W::TYPE[:TXT]
-    when W::RR::SRV then W::TYPE[:SRV]
-    when W::RR::PTR then W::TYPE[:PTR]
-    else 0
-    end
-    # CNAME always matches (resolver chases it)
+    return false if rr.is_a?(W::DnssecRR::RRSIG)
     return true if rr.is_a?(W::RR::CNAME)
-    rr_type == qtype
+    W.rr_type(rr) == qtype
+  end
+
+  # Pick RRSIGs from `records` that cover the types of the matched answer RRs at
+  # the same owner. For a CNAME, also pick the RRSIG covering CNAME so the chain
+  # can follow it securely.
+  def covering_rrsigs(records, qname_lc, answers)
+    covered_types = answers.map { |rr| W.rr_type(rr) }.uniq
+    records.select do |rr|
+      rr.is_a?(W::DnssecRR::RRSIG) &&
+        rr.name.downcase == qname_lc &&
+        covered_types.include?(rr.type_covered)
+    end
+  end
+
+  # NSEC / NSEC3 proof records (and their RRSIGs) used in NXDOMAIN / NODATA
+  # authorities. Real authoritative servers compute these per-query; here we just
+  # forward every NSEC/NSEC3 + matching RRSIG present in the zone, which is
+  # enough for tests to feed denial_rrsets to the validator.
+  def denial_proof(records, _qname_lc)
+    nsec = records.select { |rr| rr.is_a?(W::DnssecRR::NSEC) || rr.is_a?(W::DnssecRR::NSEC3) }
+    return [] if nsec.empty?
+    covered = nsec.map { |rr| W.rr_type(rr) }
+    nsec + records.select do |rr|
+      rr.is_a?(W::DnssecRR::RRSIG) &&
+        (covered.include?(rr.type_covered) || rr.type_covered == W::TYPE[:SOA])
+    end
   end
 
   def owned_name?(zone, qname_lc)

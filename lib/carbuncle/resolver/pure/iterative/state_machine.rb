@@ -145,7 +145,11 @@ module Carbuncle
             internal = !(state.parent.nil? && state.cname_chain.empty?)
             [:cache_lookup, Cache::Key.new(name_lc: state.qname, qtype: state.qtype, qclass: state.qclass), internal]
           when :need_delegation
-            [:delegation_lookup, state.qname]
+            # RFC 4035 §2.4 / §5.2: a zone's DS RRset lives in the PARENT zone,
+            # not the zone itself. Look up the closest delegation for the parent
+            # name so a DS/example. query is sent to the root's NS, not to
+            # example.'s NS (which would NODATA the DS and break the chain).
+            [:delegation_lookup, delegation_qname(state)]
           when :need_clock
             [:now]
           when :need_random
@@ -477,15 +481,23 @@ module Carbuncle
           age = lambda do |rr|
             (remaining && rr.respond_to?(:with) && rr.respond_to?(:ttl)) ? rr.with(ttl: remaining) : rr
           end
+          # entry.rrsig (when set) carries the DNSSEC auxiliary records that the
+          # 2nd-pass validator needs to find on every cache hit (positive: RRSIGs
+          # covering the answer; negative: NSEC/NSEC3 + their RRSIGs alongside
+          # the SOA). Re-emitted with TTL aging so the validator sees the same
+          # shape as a fresh upstream response (ADR-043, cascade 5).
+          rrsigs = (entry.rrsig || []).map { |rr| age.call(rr) }
           if entry.negative
             authority = entry.negative_soa ? [age.call(entry.negative_soa)] : []
+            authority += rrsigs
             # entry.negative is :nxdomain or :nodata; a NODATA must keep NOERROR
             # (only the name's absence is NXDOMAIN). Inferring from rdata.empty?
             # was wrong because both negatives store empty rdata.
             rcode = (entry.negative == :nxdomain) ? Wire::RCODE[:nxdomain] : Wire::RCODE[:noerror]
             build_response(state, rcode: rcode, answers: state.cname_answer_rrs, authority: authority, additional: [])
           else
-            build_response(state, rcode: Wire::RCODE[:noerror], answers: state.cname_answer_rrs + entry.rdata.map { |rr| age.call(rr) }, authority: [], additional: [])
+            answers = state.cname_answer_rrs + entry.rdata.map { |rr| age.call(rr) } + rrsigs
+            build_response(state, rcode: Wire::RCODE[:noerror], answers: answers, authority: [], additional: [])
           end
         end
         private_class_method :build_response_from_cache
@@ -554,37 +566,74 @@ module Carbuncle
         end
         private_class_method :rr_name
 
+        # Delegates to the single source of truth in Wire (pure/wire/rr_type.rb).
+        # Previously had a private case-statement that omitted DnssecRR types and
+        # silently broke DNSSEC resolution end-to-end (see ADR-043).
         def self.rr_type(rr)
-          case rr
-          when Wire::RR::A then Wire::TYPE[:A]
-          when Wire::RR::AAAA then Wire::TYPE[:AAAA]
-          when Wire::RR::NS then Wire::TYPE[:NS]
-          when Wire::RR::CNAME then Wire::TYPE[:CNAME]
-          when Wire::RR::SOA then Wire::TYPE[:SOA]
-          when Wire::RR::PTR then Wire::TYPE[:PTR]
-          when Wire::RR::MX then Wire::TYPE[:MX]
-          when Wire::RR::TXT then Wire::TYPE[:TXT]
-          when Wire::RR::SRV then Wire::TYPE[:SRV]
-          when Wire::RR::Unknown then rr.type
-          else 0
-          end
+          Wire.rr_type(rr)
+        end
+
+        # For DS queries, the delegation we want is the PARENT's, not the child's
+        # (RFC 4035 §2.4 / §5.2 — the DS RRset is published in the parent zone).
+        # Looking up the closest delegation for state.qname instead of its parent
+        # routes DS/example. to example.'s own NS, which correctly NODATAs the
+        # query and breaks the validation chain (ADR-043). For non-DS queries,
+        # or for "." / single-label DS queries (already at the root cut), use
+        # qname as-is.
+        def self.delegation_qname(state)
+          return state.qname unless state.qtype == Wire::TYPE[:DS]
+          return state.qname if state.qname == "." || !state.qname.include?(".")
+          parent = state.qname.sub(/\A[^.]+\./, "")
+          parent.empty? ? "." : parent
         end
         private_class_method :rr_type
 
-        def self.finalize_answer(state, _msg, answers)
-          settle(state, :answer, answers)
+        # When DNSSEC is enabled, also keep the RRSIG(s) covering this qtype (or
+        # CNAME, for chained answers) so the 2nd-pass validator can find them in
+        # response.answers. Without this, build_chain falls to :insecure because
+        # rrset.rrsigs is empty (ADR-043, cascade 1). DNSSEC-off path is byte
+        # identical to before. CNAME multi-hop RRSIG preservation is out of scope
+        # (only the final hop's RRSIG is captured; ADR-043 accepted limitation).
+        def self.finalize_answer(state, msg, answers)
+          if state.dnssec
+            rrsigs = msg.answers.select do |rr|
+              rr.is_a?(Wire::DnssecRR::RRSIG) &&
+                rr.name.downcase == state.qname &&
+                (rr.type_covered == state.qtype || rr.type_covered == Wire::TYPE[:CNAME])
+            end
+            settle(state, :answer, answers + rrsigs)
+          else
+            settle(state, :answer, answers)
+          end
         end
         private_class_method :finalize_answer
 
+        # Negative responses must keep the NSEC/NSEC3 + their RRSIG (and the
+        # SOA's RRSIG) alongside the SOA so the validator can authenticate the
+        # denial (ADR-043, cascade 3). DNSSEC-off path is byte identical to before.
         def self.finalize_nx(state, msg, _zone_cut)
-          settle(state, :nxdomain, msg.authority.select { |rr| rr.is_a?(Wire::RR::SOA) })
+          settle(state, :nxdomain, preserve_denial_authority(state, msg))
         end
         private_class_method :finalize_nx
 
         def self.finalize_nodata(state, msg, _zone_cut)
-          settle(state, :nodata, msg.authority.select { |rr| rr.is_a?(Wire::RR::SOA) })
+          settle(state, :nodata, preserve_denial_authority(state, msg))
         end
         private_class_method :finalize_nodata
+
+        def self.preserve_denial_authority(state, msg)
+          if state.dnssec
+            msg.authority.select do |rr|
+              rr.is_a?(Wire::RR::SOA) ||
+                rr.is_a?(Wire::DnssecRR::NSEC) ||
+                rr.is_a?(Wire::DnssecRR::NSEC3) ||
+                rr.is_a?(Wire::DnssecRR::RRSIG)
+            end
+          else
+            msg.authority.select { |rr| rr.is_a?(Wire::RR::SOA) }
+          end
+        end
+        private_class_method :preserve_denial_authority
 
         # Single chokepoint for terminal outcomes. At the top level it produces the
         # client response (or :failed); inside a sidequery (state.sidequery set) it
