@@ -48,14 +48,43 @@ module Carbuncle
 
         # Apply a validation Result to the resolved response: fail closed with
         # SERVFAIL+EDE on bogus, otherwise set the AD bit (ADR-040). Drivers call
-        # this to produce the client-facing message.
+        # this to produce the client-facing message — last touch before the
+        # listener encodes bytes for the client, so this is also where we strip
+        # DNSSEC auxiliary records for clients that didn't ask for them
+        # (RFC 6840 §5.9: DNSSEC RRs only flow back when the query set DO=1 or
+        # AD=1). Internal flows that need the records — the cache and the
+        # aggressive NSEC cache — both touch `response` before apply runs.
         # @return [Wire::Message]
         def apply(response, client_query, result)
           if result.servfail?
-            Pure::Iterative.response_skeleton(client_query, rcode: W::RCODE[:servfail], ad: 0, edns_options: result.ede_options)
-          else
-            response.with(header: response.header.with(ad: result.ad))
+            return Pure::Iterative.response_skeleton(client_query, rcode: W::RCODE[:servfail], ad: 0, edns_options: result.ede_options)
           end
+          msg = response.with(header: response.header.with(ad: result.ad))
+          return msg if dnssec_visible_to_client?(client_query)
+          strip_dnssec_rrs(msg)
+        end
+
+        # True when the client opted in to DNSSEC records on the response, per
+        # RFC 6840 §5.7/§5.9 (DO bit OR AD bit in the query).
+        def dnssec_visible_to_client?(client_query)
+          do_flag = client_query.edns&.do_flag ? true : false
+          do_flag || client_query.header.ad == 1
+        end
+
+        # Filter `Wire::DnssecRR::*` out of answers / authority / additional and
+        # recompute the section counts. `message.edns` is a separate slot (EDNS
+        # OPT lives there, not in `additional`) so it's untouched.
+        def strip_dnssec_rrs(msg)
+          dnssec = ->(rr) { rr.is_a?(W::DnssecRR::DNSKEY) || rr.is_a?(W::DnssecRR::DS) || rr.is_a?(W::DnssecRR::RRSIG) || rr.is_a?(W::DnssecRR::NSEC) || rr.is_a?(W::DnssecRR::NSEC3) }
+          answers = msg.answers.reject(&dnssec)
+          authority = msg.authority.reject(&dnssec)
+          additional = msg.additional.reject(&dnssec)
+          header = msg.header.with(
+            an_count: answers.length,
+            ns_count: authority.length,
+            ar_count: additional.length + (msg.edns ? 1 : 0)
+          )
+          msg.with(header: header, answers: answers.freeze, authority: authority.freeze, additional: additional.freeze)
         end
 
         # === aggressive NSEC (RFC 8198) helpers ===========================
@@ -185,24 +214,12 @@ module Carbuncle
           end.freeze
         end
 
+        # Delegates to the single source of truth in Wire (pure/wire/rr_type.rb).
+        # Until ADR-043 this was a private copy that diverged from
+        # Pure::Iterative.rr_type — the latter omitted DnssecRR cases and broke
+        # DNSSEC resolution end-to-end while the chain-side copy here was correct.
         def rr_type(rr)
-          case rr
-          when W::RR::A then W::TYPE[:A]
-          when W::RR::AAAA then W::TYPE[:AAAA]
-          when W::RR::NS then W::TYPE[:NS]
-          when W::RR::CNAME then W::TYPE[:CNAME]
-          when W::RR::SOA then W::TYPE[:SOA]
-          when W::RR::PTR then W::TYPE[:PTR]
-          when W::RR::MX then W::TYPE[:MX]
-          when W::RR::TXT then W::TYPE[:TXT]
-          when W::RR::SRV then W::TYPE[:SRV]
-          when W::DnssecRR::DNSKEY then W::TYPE[:DNSKEY]
-          when W::DnssecRR::RRSIG then W::TYPE[:RRSIG]
-          when W::DnssecRR::NSEC then W::TYPE[:NSEC]
-          when W::DnssecRR::NSEC3 then W::TYPE[:NSEC3]
-          when W::DnssecRR::DS then W::TYPE[:DS]
-          when W::RR::Unknown then rr.type
-          end
+          W.rr_type(rr)
         end
       end
     end

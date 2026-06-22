@@ -26,6 +26,8 @@ module Carbuncle
         def self?.denial_rrsets: (untyped) -> Array[untyped]
         def self?.rrsigs_for: (Array[untyped], String, Integer) -> Array[untyped]
         def self?.rr_type: (untyped) -> Integer?
+        def self?.dnssec_visible_to_client?: (untyped) -> bool
+        def self?.strip_dnssec_rrs: (untyped) -> untyped
       end
     end
   end
