@@ -2,6 +2,7 @@
 
 require "carbuncle"
 require "stub_authoritative"
+require "dnssec_signer"
 require "ipaddr"
 require "stringio"
 require "socket"
@@ -101,6 +102,180 @@ module SmartDriverHarness
     )
 
     StubAuthoritative.new(zones: [root, com, example, net, example_net], truncate_udp: truncate_udp)
+  end
+
+  # Signed 2-zone hierarchy for DNSSEC E2E tests (ADR-043, cascade verification).
+  # Produces:
+  #   - root zone with KSK/ZSK, signed apex DNSKEY, NS for example. + DS(example.)
+  #     signed by root ZSK, referral glue to the example. server.
+  #   - example. zone with KSK/ZSK, signed apex DNSKEY, signed
+  #     signed.example. A record, an NSEC denial pair (apex spans → next-name) +
+  #     their RRSIGs so NXDOMAIN for a non-existent name is authenticatable.
+  # The driver is configured with `trust_anchors:` carrying the root KSK in
+  # DS form, the same way production reads /usr/share/dns/root.key.
+  #
+  # @return [Hash] {stub:, root_zone:, example_zone:, signed_ip:} for tests.
+  SignedFixture = Struct.new(:stub, :root_zone, :example_zone, :signed_ip)
+
+  SIGNED_IP = "192.0.2.50"
+
+  def build_signed_stub
+    now = Process.clock_gettime(Process::CLOCK_REALTIME).to_i
+    root_zone = DnssecSigner::Zone.new(".", now: now)
+    example_zone = DnssecSigner::Zone.new("example.", now: now)
+
+    # root zone records: apex DNSKEYs + their RRSIG, plus DS for example. + RRSIG.
+    ds_example = example_zone.ds
+    ds_rrsig = root_zone.zsk_sign(W::TYPE[:DS], [ds_example])
+    apex_root_dnskey_rrsig = root_zone.dnskey_rrset.rrsigs.first
+    root_records = root_zone.dnskeys + [apex_root_dnskey_rrsig, ds_example, ds_rrsig]
+
+    # example. zone records: apex DNSKEYs + RRSIG, signed signed.example. A,
+    # plus an NSEC pair (apex / spanning) with RRSIGs so non-existent names are
+    # provably absent.
+    a_signed = W::RR::A.new(name: "signed.example.", ttl: 60, addr: IPAddr.new(SIGNED_IP).freeze)
+    a_rrsig = example_zone.zsk_sign(W::TYPE[:A], [a_signed])
+    apex_ex_dnskey_rrsig = example_zone.dnskey_rrset.rrsigs.first
+
+    apex_nsec = W::DnssecRR::NSEC.new(name: "example.", ttl: 300,
+      next_domain: "signed.example.",
+      types: [W::TYPE[:SOA], W::TYPE[:NS], W::TYPE[:DNSKEY], W::TYPE[:RRSIG], W::TYPE[:NSEC]].freeze)
+    leaf_nsec = W::DnssecRR::NSEC.new(name: "signed.example.", ttl: 300,
+      next_domain: "example.",
+      types: [W::TYPE[:A], W::TYPE[:RRSIG], W::TYPE[:NSEC]].freeze)
+    apex_nsec_rrsig = example_zone.zsk_sign(W::TYPE[:NSEC], [apex_nsec])
+    leaf_nsec_rrsig = example_zone.zsk_sign(W::TYPE[:NSEC], [leaf_nsec])
+    soa_example_signed = W::RR::SOA.new(name: "example.", ttl: 300, mname: "ns.example.",
+      rname: "admin.example.", serial: 1, refresh: 3600, retry: 600,
+      expire: 1_209_600, minimum: 300)
+    soa_rrsig = example_zone.zsk_sign(W::TYPE[:SOA], [soa_example_signed])
+    example_records = example_zone.dnskeys + [apex_ex_dnskey_rrsig,
+      a_signed, a_rrsig, apex_nsec, apex_nsec_rrsig, leaf_nsec, leaf_nsec_rrsig,
+      soa_rrsig]
+
+    soa_root_signed = W::RR::SOA.new(name: ".", ttl: 3600, mname: "a.root-servers.test.",
+      rname: "admin.root.", serial: 1, refresh: 3600, retry: 600, expire: 1209600, minimum: 300)
+    root = StubAuthoritative::Zone.new(
+      name: ".", records: root_records, soa: soa_root_signed,
+      referrals: {"example." => {ns: ["ns.example."], glue: [{name: "ns.example.", addr: "127.0.0.1"}]}}
+    )
+    example = StubAuthoritative::Zone.new(
+      name: "example.", records: example_records, soa: soa_example_signed, referrals: {}
+    )
+
+    SignedFixture.new(StubAuthoritative.new(zones: [root, example]), root_zone, example_zone, SIGNED_IP)
+  end
+
+  # Build (but do not start) a SyncDriver wired to the signed stub. trust_anchors
+  # carries the root KSK as a DS (matches how production reads
+  # /usr/share/dns/root.key).
+  def build_signed_driver(fixture, policy: nil, cache: nil)
+    stub = fixture.stub
+    root_port = stub.ports["."][:udp]
+    auth_port = stub.ports["example."][:udp]
+    anchors = Carbuncle::Resolver::Pure::DNSSEC::TrustAnchor::Anchors.new(
+      by_zone: {"." => {dnskeys: [fixture.root_zone.ksk_dnskey].freeze, ds: [].freeze}}.freeze
+    )
+
+    root_hints = [
+      Carbuncle::Resolver::Pure::Iterative::NSCandidate.new(
+        name: "a.root-servers.test.",
+        addr: R::CLI::AddrPort.new(IPAddr.new("127.0.0.1").freeze, root_port),
+        ttl: 3600, zone_cut: "."
+      )
+    ]
+
+    SignedDriver.new(
+      listen: "127.0.0.1:0",
+      root_hints: root_hints,
+      limits: S::LIMITS_V0,
+      policy_snapshot: policy || P.load(sources: [], allowlist: nil, block_mode: :nxdomain),
+      cache: cache || C::LRU.new(capacity: 100),
+      logger: S::JsonLogger.new(io: StringIO.new, level: :error),
+      trust_anchors: anchors,
+      stub: stub,
+      root_port: root_port,
+      auth_port: auth_port
+    )
+  end
+
+  # Like SmartDriver but for the 2-zone signed harness. NS routing is simpler:
+  # `a.root-servers.test.` → root_port, `ns.example.` → auth_port.
+  class SignedDriver < R::SyncDriver
+    def initialize(stub:, root_port:, auth_port:, **kwargs)
+      super(**kwargs)
+      @stub = stub
+      @port_for_ns = {
+        "a.root-servers.test." => root_port,
+        "ns.example." => auth_port
+      }
+      @upstream_count = 0
+    end
+
+    attr_reader :upstream_count
+
+    private
+
+    def run_state_machine(state)
+      deadline = monotonic + (@limits.total_resolve_timeout_ms / 1000.0)
+      loop do
+        if monotonic > deadline
+          return Carbuncle::Resolver::Pure::Iterative.fail_response(state, :servfail)
+        end
+        action = Carbuncle::Resolver::Pure::Iterative.next_action(state)
+        case action.first
+        when :cache_lookup
+          entry = @cache.get(action[1], now: monotonic)
+          state = Carbuncle::Resolver::Pure::Iterative.apply_cache_hit(state, entry, monotonic)
+        when :delegation_lookup
+          deleg = Carbuncle::Resolver::Pure::Cache.closest_delegation(
+            @cache, qname: action[1], qclass: Carbuncle::Resolver::Pure::Wire::CLASS_IN, now: monotonic
+          )
+          state = Carbuncle::Resolver::Pure::Iterative.apply_delegation(state, deleg)
+        when :cache_put
+          send :cache_ns_rrset, action[1], action[2]
+          state = Carbuncle::Resolver::Pure::Iterative.apply_cache_put_done(state)
+        when :now
+          state = Carbuncle::Resolver::Pure::Iterative.apply_clock(state, monotonic)
+        when :random_bytes
+          state = Carbuncle::Resolver::Pure::Iterative.apply_random_bytes(state, SecureRandom.bytes(action[1]))
+        when :query_ns
+          addr = action[1]
+          packet = action[2]
+          candidate = state.current_ns_candidates.find { |c| c.addr == addr }
+          ns_name = candidate&.name
+          port = @port_for_ns[ns_name] || (addr.respond_to?(:port) ? addr.port : 53)
+          @upstream_count += 1
+          bytes = udp_send_recv_to_port(addr, port, packet, @limits.upstream_timeout_ms)
+          state = Carbuncle::Resolver::Pure::Iterative.apply_response(state, bytes, addr)
+        when :done
+          send :cache_put_from, state, action[1]
+          return action[1]
+        when :fail
+          return Carbuncle::Resolver::Pure::Iterative.fail_response(state, action[1])
+        end
+      end
+    end
+
+    def udp_send_recv_to_port(addr, port, packet, timeout_ms)
+      ip = addr.respond_to?(:ip) ? addr.ip : addr
+      sock = UDPSocket.new(ip.ipv6? ? Socket::AF_INET6 : Socket::AF_INET)
+      begin
+        sock.send(packet, 0, ip.to_s, port)
+        ready, = IO.select([sock], nil, nil, timeout_ms / 1000.0)
+        return nil unless ready
+        data, = sock.recvfrom(4096)
+        data
+      rescue
+        nil
+      ensure
+        begin
+          sock.close
+        rescue
+          nil
+        end
+      end
+    end
   end
 
   # Build (but do not start) a SmartDriver wired to the stub's ephemeral ports.

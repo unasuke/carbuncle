@@ -36,6 +36,38 @@ class TestWireCodec < Minitest::Test
     assert_roundtrip(msg)
   end
 
+  def test_dnssec_records_roundtrip
+    # The iterative resolver must preserve RRSIG + NSEC bytes through assemble →
+    # encode → decode for the validator to find them on cache hits (ADR-043).
+    # This locks the codec's behaviour in place.
+    rrsig = W::DnssecRR::RRSIG.new(
+      name: "example.", ttl: 60, type_covered: W::TYPE[:A], algorithm: 13,
+      labels: 1, original_ttl: 60,
+      expiration: 2_000_000_000, inception: 1_000_000_000,
+      key_tag: 12345, signer_name: "example.", signature: "\x42".b * 64
+    )
+    nsec = W::DnssecRR::NSEC.new(
+      name: "example.", ttl: 300, next_domain: "signed.example.",
+      types: [W::TYPE[:SOA], W::TYPE[:NS], W::TYPE[:RRSIG], W::TYPE[:NSEC]].freeze
+    )
+    a = W::RR::A.new(name: "x.example.", ttl: 60, addr: IPAddr.new("192.0.2.55").freeze)
+    msg = make_msg(answers: [a, rrsig], authority: [nsec])
+    decoded = W.decode(W.encode(msg))
+
+    decoded_rrsig = decoded.answers.find { |rr| rr.is_a?(W::DnssecRR::RRSIG) }
+    refute_nil decoded_rrsig, "RRSIG must survive encode→decode"
+    assert_equal W::TYPE[:A], decoded_rrsig.type_covered
+    assert_equal 12345, decoded_rrsig.key_tag
+    assert_equal "example.", decoded_rrsig.signer_name
+
+    decoded_nsec = decoded.authority.find { |rr| rr.is_a?(W::DnssecRR::NSEC) }
+    refute_nil decoded_nsec, "NSEC must survive encode→decode"
+    assert_equal "signed.example.", decoded_nsec.next_domain
+    assert_includes decoded_nsec.types, W::TYPE[:SOA]
+
+    assert_roundtrip(msg)
+  end
+
   def test_tc_bit_roundtrips
     # The TC (truncation) flag must survive encode/decode — the iterative resolver
     # relies on msg.header.tc to trigger TCP fallback (RFC 7766, ADR-042).

@@ -1880,6 +1880,37 @@ coalescing のメカニズムは Ractor (中央 Ractor) と Fiber (`Async::Condi
 
 ---
 
+### ADR-043: 反復解決の DNSSEC レコード保持 + DS は親ゾーンから取得
+
+**背景**: 本番で `dnssec.trust_anchor` 設定済み + Knot ライクな上流があっても、`carbuncle-telemetry` が全クエリを `insecure` と報告し、`dnssec-failed.org` が SERVFAIL にならない。手動 E2E と純粋層調査の結果、**1 つのバグ類型（`Pure::Iterative.rr_type` の DnssecRR 欠落）+ `finalize_*` のハードフィルタ + DS クエリの誤ルーティング**が、6 つのカスケード失敗を起こしていた:
+
+1. **正答 RRSIG 剥奪**: `apply_response` の `matching = msg.answers.select { rr_type==qtype }` が RRSIG (rr_type→0 ≠ qtype) を除外 → `finalize_answer` が RRSIG 無し応答を組み立て → `DnssecValidation.build_chain` の `rrset.rrsigs.empty? → :insecure` で全件 insecure。
+2. **DS/DNSKEY 副解決失敗**: `finalize_dnssec` の `resolve_message` lambda が同じ `apply_response` を通り、サブクエリ qtype=43 (DS) / 48 (DNSKEY) と DnssecRR::DS/DNSKEY の rr_type=0 のミスマッチで `:empty_response` → 最終 `:fail :servfail` → Chain は `Fetch(nil, nil)` を受け bogus 判定。
+3. **NXDOMAIN/NODATA NSEC 剥奪**: `finalize_nx/nodata` の `msg.authority.select { SOA }` が NSEC/NSEC3/RRSIG を破棄 → `denial_rrsets` 空 → `build_chain` 否認分岐も `:insecure`。
+4. **Aggressive NSEC 飢餓**: `dv.aggressive_insert` が（剥奪済みの）iterator 応答から `denial_rrsets` を読み常に空 → RFC 8198 キャッシュが永久に空。
+5. **キャッシュ書き込み/読み込み**: `CacheWrite.answer_entry` が `response.answers` のみ rdata に格納し `rrsig: nil` ハードコード、`build_response_from_cache` も `entry.rrsig` 未使用 → 上 5 つを直しても hit で再剥奪。
+6. **クライアント出力**: 修正後は state.final に RRSIG が乗るが、コーデックは全 RR を盲目的にエンコードし DO bit フィルタが存在しない → 非 DO クライアントに DNSSEC バイトが漏れ RFC 6840 §5.9 違反。
+
+加えて、production 上で本修正だけでは検証が成立しないことが手動 E2E で判明: **DS クエリが子ゾーン (delegation 先) に送られていた**。RFC 4035 §2.4 / §5.2 に従って親ゾーンに送る必要があるが、`Pure::Iterative` がそれを意識していなかった (代わりに `Cache.closest_delegation(qname)` が子の delegation を返していた)。
+
+**決定**:
+- **`Wire.rr_type(rr)` を `pure/wire/rr_type.rb` に共有化** (全 `Wire::RR::*` + `Wire::DnssecRR::*` + `RR::Unknown` を網羅)。`Pure::Iterative.rr_type` と `DnssecValidation.rr_type` は delegate。テストスタブ (`StubAuthoritative#rr_type_matches?`) もこの共有実装を使う (rr_type 重複 4 箇所目を根絶)。
+- **`finalize_answer/nx/nodata` を `state.dnssec` ゲートで外科的保持** — DNSSEC ON のときだけ RRSIG (type_covered ∈ {qtype, CNAME}) と否認 NSEC/NSEC3 + RRSIG を残す。OFF は今日のバイト同一動作。
+- **DS クエリの親ゾーン経路**: `next_action :need_delegation` で qtype==DS の場合、parent name (leftmost label を除いた suffix) で `[:delegation_lookup, parent]` を発行。これで DS / example. の delegation lookup は `.` (または上位の cached delegation) を返し、クエリは親 NS に届く。
+- **`Cache::Entry.rrsig` フィールドの意味を再定義** (現状未使用) — DNSSEC 補助レコードの配列 (positive では Array<RRSIG>、negative では NSEC/NSEC3/RRSIG 混在)。`cache_write.answer_entry` が positive で RRSIG を、negative で NSEC/NSEC3/RRSIG を rrsig に隔離 (rdata は今日通り「型付き RR」のみ)。`build_response_from_cache` が rrsig を復元して 2nd パス検証が cache hit でも成立。`dnssec_state` は `:indeterminate` のままで、cache hit 毎に再検証 (CPU のみ・ネットワーク不要)。
+- **`DnssecValidation.apply` を DO bit フィルタの単一チョークポイント**にする。`client_query.edns&.do_flag` も `header.ad == 1` も無いとき、answers/authority/additional から `Wire::DnssecRR::*` を strip し header の an/ns/ar count を recompute (EDNS OPT は別フィールドなので不変)。CD=1 でも DO=1 なら RRSIG 通過 (RFC 6840 §5.9: CD は検証を切るが可視性は DO で制御)。
+- **DNSSEC 副解決 (DS/DNSKEY) は QNAME minimization を無効化**して呼ぶ。サブクエリは「(name, type) の権威応答が欲しい」という性質なので、QMin の中間 NS プローブは目的に反する。fiber/ractor の `run_state_machine` に `qname_minimization:` パラメータを追加し、resolve_message lambda から `false` を渡す (SyncDriver の resolve_internal は既にこれ)。
+
+**許容した制限**:
+- RRSIG `expiration` での `entry.ttl` cap 未対応 (実出り時に別タスク)。
+- CNAME 複数ホップの per-hop RRSIG 保持なし: `finalize_answer` は `name == state.qname` (= 最終ホップの owner) の RRSIG だけ拾う。Chain は最終回答を検証する設計のため実害は限定的。state 拡張 + `follow_cname` 改修が要るため別タスク。
+- `dnssec_state` の `:secure`/`:insecure` キャッシュ最適化なし (現状 hit 毎再検証で正しさは確保)。
+- FiberEngine の QMin と多段 delegation の signed stub との相互作用は本タスク範囲外 (E2E テストは skip; SyncDriver E2E でカバー)。
+
+**関連**: ADR-040 (DNSSEC 検証 / AD ビット)、ADR-041 (DNSSEC telemetry)、ADR-042 (TC=1→TCP フォールバック)、`Pure::Iterative.apply_response` / `delegation_qname`、`Shared::DnssecValidation`、`Shared::CacheWrite`、`Pure::Cache::Entry`、`test/support/dnssec_signer.rb`、`test/support/smart_driver.rb#build_signed_stub`。
+
+---
+
 ## 14. 参考実装 / 仕様
 
 ### RFC

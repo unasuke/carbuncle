@@ -92,7 +92,11 @@ module Carbuncle
             result = dv.validate(
               response: response, client_query: query, trust_anchors: @engine.trust_anchors,
               now: now, limits: limits,
-              resolve_message: ->(name, qtype) { run_state_machine(dnssec_subquery(name, qtype), dnssec: true).first },
+              # DNSSEC sub-resolutions ask for a specific (name, type) pair (DS,
+              # DNSKEY) — QMin's intermediate NS probes are wrong here. The
+              # reference SyncDriver already sets qmin=false for resolve_internal;
+              # do the same for fiber to keep the chain working in production.
+              resolve_message: ->(name, qtype) { run_state_machine(dnssec_subquery(name, qtype), dnssec: true, qname_minimization: false).first },
               verify: ->(canonical, rrsig, keys) { Carbuncle::Resolver::Pure::DNSSEC.validate_rrset(canonical, rrsig, keys, now, limits: limits) }
             )
             if result.dnssec_state == :secure && (rcode == W::RCODE[:nxdomain] || negative_noerror?(response))
@@ -127,10 +131,10 @@ module Carbuncle
               answers: [].freeze, authority: [].freeze, additional: [].freeze, edns: nil)
           end
 
-          def run_state_machine(query, dnssec: false)
+          def run_state_machine(query, dnssec: false, qname_minimization: true)
             limits = @engine.limits
             state = I.initial(
-              query: query, limits: limits, root_hints: @engine.root_hints, qname_minimization: true, dnssec: dnssec
+              query: query, limits: limits, root_hints: @engine.root_hints, qname_minimization: qname_minimization, dnssec: dnssec
             )
             deadline = monotonic + (limits.total_resolve_timeout_ms / 1000.0)
             cache = @engine.cache

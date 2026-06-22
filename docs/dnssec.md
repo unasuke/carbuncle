@@ -25,6 +25,14 @@ DS が認証付きで「存在しない」と示されたら、そのゾーン�
 > 揃わず全件 `insecure` に倒れる。発火回数は control-plane `stats` の
 > `queries_tcp_fallback` で確認できる。
 
+> **RRSIG/NSEC のクライアント可視性は DO ビットで制御**: resolver は内部で RRSIG /
+> NSEC / NSEC3 を保持し、2nd パス検証と cache 再構築に使う。クライアントへの応答では
+> RFC 6840 §5.7/§5.9 に従い、クエリが `DO=1` または `AD=1` を持つときのみ DNSSEC
+> 補助レコードを返す。`DO=0` クエリには通常の RR と SOA だけ返り、`ad` ビットも
+> 立たない。CD=1 は検証を切るだけで可視性は同じ DO 規則 (CD=1+DO=1 で RRSIG 通過、
+> CD=1+DO=0 で strip)。検証は cache hit でも再実行される (CPU のみ、ネットワーク
+> 不要) ので、初回ミスと同じ AD が必ず立つ (ADR-043)。
+
 検証結果 (`dnssec_state`):
 
 | state | 意味 | 応答 |

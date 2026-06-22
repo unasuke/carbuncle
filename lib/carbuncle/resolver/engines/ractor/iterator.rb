@@ -141,8 +141,12 @@ module Carbuncle
                 receive_for(%i[secure bogus])
               end
             end
+            # DNSSEC sub-resolutions (DS / DNSKEY) want an authoritative
+            # answer at a specific (name, type) — QMin's intermediate NS
+            # probes would derail them. The reference SyncDriver sets
+            # qmin=false here; mirror that.
             resolve_message = lambda do |name, qtype|
-              run_state_machine(dnssec_subquery(name, qtype), snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, dnssec: true).first
+              run_state_machine(dnssec_subquery(name, qtype), snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, dnssec: true, qname_minimization: false).first
             end
             dv = Carbuncle::Resolver::Shared::DnssecValidation
             result = dv.validate(
@@ -181,12 +185,12 @@ module Carbuncle
               answers: [].freeze, authority: [].freeze, additional: [].freeze, edns: nil)
           end
 
-          def self.run_state_machine(query, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, dnssec: false)
+          def self.run_state_machine(query, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, dnssec: false, qname_minimization: true)
             state = Pure::Iterative.initial(
               query: query,
               limits: limits,
               root_hints: root_hints,
-              qname_minimization: true,
+              qname_minimization: qname_minimization,
               dnssec: dnssec
             )
             deadline = monotonic + (limits.total_resolve_timeout_ms / 1000.0)

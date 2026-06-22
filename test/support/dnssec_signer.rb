@@ -14,11 +14,15 @@ class DnssecSigner
   ALGO = 13
 
   # A signed zone: KSK signs the apex DNSKEY RRset, ZSK signs everything else.
+  # Pass `now:` (default NOW = 2023-11-14) when test signatures need to be valid
+  # at real wall-clock time, e.g. for E2E tests that go through the chain
+  # validator which checks RRSIG inception/expiration against the real clock.
   class Zone
     attr_reader :name, :ksk_dnskey, :zsk_dnskey, :dnskey_rrset
 
-    def initialize(name)
+    def initialize(name, now: NOW)
       @name = name
+      @now = now
       @ksk_priv = OpenSSL::PKey::EC.generate("prime256v1")
       @zsk_priv = OpenSSL::PKey::EC.generate("prime256v1")
       @ksk_dnskey = DnssecSigner.dnskey(name, 257, @ksk_priv)
@@ -31,20 +35,39 @@ class DnssecSigner
     # Apex DNSKEY RRset signed by the KSK.
     def build_dnskey_rrset
       rrs = dnskeys
-      rrsig = DnssecSigner.sign(rrs, W::TYPE[:DNSKEY], @name, @ksk_priv, @ksk_dnskey)
+      rrsig = DnssecSigner.sign(rrs, W::TYPE[:DNSKEY], @name, @ksk_priv, @ksk_dnskey, now: @now)
       Carbuncle::Resolver::Pure::DNSSEC::Chain::RRSet.new(owner: @name, type: W::TYPE[:DNSKEY], rrs: rrs.freeze, rrsigs: [rrsig].freeze)
     end
 
     # Sign an arbitrary RRset with the ZSK.
-    def sign_rrset(owner, type, rrs, now: NOW)
+    def sign_rrset(owner, type, rrs, now: @now)
       rrsig = DnssecSigner.sign(rrs, type, @name, @zsk_priv, @zsk_dnskey, now: now)
       Carbuncle::Resolver::Pure::DNSSEC::Chain::RRSet.new(owner: owner, type: type, rrs: rrs.freeze, rrsigs: [rrsig].freeze)
+    end
+
+    # Sign raw RRs and return just the RRSIG. Used by test harnesses that put
+    # raw RRs (rather than Chain::RRSet) into StubAuthoritative zones.
+    def zsk_sign(type_covered, rrs, now: @now)
+      DnssecSigner.sign(rrs, type_covered, @name, @zsk_priv, @zsk_dnskey, now: now)
+    end
+
+    def ksk_sign(type_covered, rrs, now: @now)
+      DnssecSigner.sign(rrs, type_covered, @name, @ksk_priv, @ksk_dnskey, now: now)
     end
 
     # DS record (SHA-256) for this zone's KSK, to be published in the parent.
     def ds(digest_type: 2)
       digest = DNSSEC.ds_digest(@ksk_dnskey, digest_type)
       D::DS.new(name: @name, ttl: 3600, key_tag: D.key_tag(@ksk_dnskey), algorithm: ALGO, digest_type: digest_type, digest: digest)
+    end
+
+    # Presentation-format DNSKEY (KSK) suitable for writing to a tempfile and
+    # loading via Pure::DNSSEC::TrustAnchor.load_file in FiberEngine /
+    # SyncDriver tests that read trust_anchor from a path.
+    def trust_anchor_presentation
+      require "base64"
+      b64 = Base64.strict_encode64(@ksk_dnskey.public_key)
+      "#{@name} 3600 IN DNSKEY #{@ksk_dnskey.flags} #{@ksk_dnskey.protocol} #{@ksk_dnskey.algorithm} #{b64}\n"
     end
   end
 
