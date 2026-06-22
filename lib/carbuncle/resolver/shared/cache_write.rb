@@ -63,6 +63,14 @@ module Carbuncle
             soa = response.authority.find { |rr| rr.is_a?(Pure::Wire::RR::SOA) }
             ttls = [limits.negative_max_ttl]
             ttls << soa.minimum << soa.ttl if soa
+            # Capture NSEC/NSEC3 + RRSIG proof records so a cache hit can
+            # reconstruct a response the 2nd-pass DNSSEC validator can verify.
+            # Without these the chain falls to :insecure (ADR-043, cascade 5).
+            dnssec_aux = response.authority.select do |rr|
+              rr.is_a?(Pure::Wire::DnssecRR::NSEC) ||
+                rr.is_a?(Pure::Wire::DnssecRR::NSEC3) ||
+                rr.is_a?(Pure::Wire::DnssecRR::RRSIG)
+            end
             Pure::Cache::Entry.new(
               owner: question.qname,
               type: question.qtype,
@@ -70,20 +78,27 @@ module Carbuncle
               ttl: ttls.min,
               inserted_at: now,
               dnssec_state: :indeterminate,
-              rrsig: nil,
+              rrsig: dnssec_aux.empty? ? nil : dnssec_aux.freeze,
               negative: (rcode == Pure::Wire::RCODE[:nxdomain]) ? :nxdomain : :nodata,
               negative_soa: soa
             )
           elsif rcode == Pure::Wire::RCODE[:noerror] && !response.answers.empty?
+            # Split DNSSEC RRSIG out of the plain RRset so rdata keeps the
+            # historical "typed answer RRs only" shape, while rrsig carries the
+            # covering signatures for revalidation on cache hit (ADR-043).
+            # DNSKEY/DS answers (when the client queried for them) remain in
+            # rdata via Wire.rr_type — they are the "typed" answer in that case.
+            plain = response.answers.reject { |rr| rr.is_a?(Pure::Wire::DnssecRR::RRSIG) }
+            rrsigs = response.answers.select { |rr| rr.is_a?(Pure::Wire::DnssecRR::RRSIG) }
             ttl = [response.answers.map(&:ttl).min, limits.positive_max_ttl].min
             Pure::Cache::Entry.new(
               owner: question.qname,
               type: question.qtype,
-              rdata: response.answers,
+              rdata: plain.freeze,
               ttl: ttl,
               inserted_at: now,
               dnssec_state: :indeterminate,
-              rrsig: nil,
+              rrsig: rrsigs.empty? ? nil : rrsigs.freeze,
               negative: false,
               negative_soa: nil
             )
