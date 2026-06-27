@@ -2,6 +2,9 @@
 
 require "securerandom"
 require "socket"
+require "openssl"
+require "async"
+require "async/semaphore"
 
 module Carbuncle
   module Resolver
@@ -27,9 +30,19 @@ module Carbuncle
           I = Carbuncle::Resolver::Pure::Iterative
           C = Carbuncle::Resolver::Pure::Cache
           CW = Carbuncle::Resolver::Shared::CacheWrite
+          FWD = Carbuncle::Resolver::Pure::Forwarding
+          FP = Carbuncle::Resolver::Shared::ForwarderPool
+          TLS = Carbuncle::Resolver::Shared::Tls
 
           def initialize(engine:)
             @engine = engine
+            # Phase 5 DoT connection pool (per (address, port)); shared across the
+            # per-connection query fibers, guarded by an Async::Semaphore so at
+            # most dot_max_conns_per_upstream connections exist and each carries
+            # one in-flight query at a time (no pipelining in v1). ADR-045.
+            @dot_sems = {}      # key => Async::Semaphore
+            @dot_idle = {}      # key => Array<[ssl, last_used_monotonic]>
+            @dot_contexts = {}  # key => OpenSSL::SSL::SSLContext (built once)
           end
 
           # @param query [Pure::Wire::Message] decoded client query
@@ -63,7 +76,11 @@ module Carbuncle
               return [W.encode(synth), meta]
             end
 
-            response, ext_meta = run_state_machine(query, dnssec: @engine.dnssec_enabled?)
+            response, ext_meta = if @engine.forwarding?
+              run_forwarder(query)
+            else
+              run_state_machine(query, dnssec: @engine.dnssec_enabled?)
+            end
             meta.merge!(ext_meta) if ext_meta.is_a?(Hash)
             if @engine.dnssec_enabled?
               response, dnssec_state = finalize_dnssec(query, response)
@@ -96,7 +113,10 @@ module Carbuncle
               # DNSKEY) — QMin's intermediate NS probes are wrong here. The
               # reference SyncDriver already sets qmin=false for resolve_internal;
               # do the same for fiber to keep the chain working in production.
-              resolve_message: ->(name, qtype) { run_state_machine(dnssec_subquery(name, qtype), dnssec: true, qname_minimization: false).first },
+              resolve_message: lambda { |name, qtype|
+                sub = dnssec_subquery(name, qtype)
+                (@engine.forwarding? ? run_forwarder(sub) : run_state_machine(sub, dnssec: true, qname_minimization: false)).first
+              },
               verify: ->(canonical, rrsig, keys) { Carbuncle::Resolver::Pure::DNSSEC.validate_rrset(canonical, rrsig, keys, now, limits: limits) }
             )
             if result.dnssec_state == :secure && (rcode == W::RCODE[:nxdomain] || negative_noerror?(response))
@@ -223,6 +243,201 @@ module Carbuncle
               # client key (timeout / servfail / exception).
               cache.fail(key) unless succeeded
             end
+          end
+
+          # Phase 5 DoT (ADR-044) forwarding-mode resolution. Coalesces on the
+          # client key via Fiber::Cache (same primitive as run_state_machine),
+          # forwards on a miss via ForwarderPool over the pooled DoT transport,
+          # relays + caches the answer. Returns [response, {cache:, upstream:}]
+          # — the same contract as run_state_machine.
+          def run_forwarder(query)
+            q = query.questions.first
+            key = C::Key.new(name_lc: q.qname.downcase, qtype: q.qtype, qclass: q.qclass)
+            cache = @engine.cache
+            result = cache.lookup(key, now: monotonic)
+            case result.first
+            when :hit
+              @engine.incr(:cache_hits)
+              return [FWD.response_from_entry(query, result[1], monotonic), {cache: "hit", upstream: nil}]
+            when :wait
+              drained = result[1].wait
+              if drained.first == :resolved
+                @engine.incr(:cache_hits)
+                return [FWD.response_from_entry(query, drained[1], monotonic), {cache: "coalesced", upstream: nil}]
+              end
+              @engine.incr(:queries_servfail)
+              return [I.fail_response_for_query(query, :servfail), {cache: "miss", upstream: nil}]
+            end
+
+            # :iterate — this fiber is the leader; resolve then drain waiters.
+            succeeded = false
+            begin
+              @engine.incr(:cache_misses)
+              fp = FP.resolve(
+                forwarders: @engine.forwarders, client_query: query, dnssec: @engine.dnssec_enabled?,
+                send_recv: ->(fwd, packet) { tls_send_recv(fwd, packet, @engine.limits.upstream_timeout_ms) }
+              )
+              if fp.nil?
+                @engine.incr(:queries_servfail)
+                return [I.fail_response_for_query(query, :servfail), {cache: "miss", upstream: nil}]
+              end
+              msg, fwd = fp
+              upstream_addr = fwd.address
+              @engine.incr(:queries_forwarded)
+              forward_query_event(query, fwd)
+              relayed = FWD.relay_response(msg, query)
+              entry = CW.answer_entry(question: q, response: relayed, limits: @engine.limits, now: monotonic)
+              cache.resolve(key, entry)
+              succeeded = true
+              [relayed, {cache: "miss", upstream: upstream_addr}]
+            ensure
+              cache.fail(key) unless succeeded
+            end
+          end
+
+          def forward_query_event(query, forwarder)
+            q = query.questions.first
+            payload = {forwarder_addr: forwarder.address, qtype: q.qtype, transport: :tls, profile: forwarder.profile}
+            payload[:qname] = q.qname if @engine.query_log == :full
+            @engine.log(:debug, "iterator.forward_query", **payload)
+          end
+
+          # Send `packet` to a DoT forwarder over a pooled TLS connection and
+          # return the framed response payload (length prefix stripped), or nil on
+          # any failure so ForwarderPool moves to the next forwarder. One in-flight
+          # query per connection; up to dot_max_conns_per_upstream connections per
+          # (address, port), guarded by an Async::Semaphore. ADR-045.
+          def tls_send_recv(forwarder, packet, timeout_ms)
+            key = dot_key(forwarder)
+            sem = (@dot_sems[key] ||= Async::Semaphore.new(@engine.limits.dot_max_conns_per_upstream))
+            sem.acquire do
+              ssl = take_idle(key) || dot_open(forwarder, timeout_ms)
+              next nil if ssl.nil?
+              keep = false
+              begin
+                bytes = dot_query(ssl, packet, timeout_ms)
+                keep = !bytes.nil?
+                bytes
+              rescue
+                nil
+              ensure
+                keep ? stash_idle(key, ssl) : close_ssl(ssl)
+              end
+            end
+          end
+
+          def dot_key(forwarder)
+            [forwarder.address, forwarder.port]
+          end
+
+          def dot_context(forwarder)
+            @dot_contexts[dot_key(forwarder)] ||= TLS.build_client_context(
+              profile: forwarder.profile, auth_name: forwarder.auth_name,
+              spki_pins: forwarder.spki_pins, ca_file: forwarder.ca_file
+            )
+          end
+
+          # Take a live, non-expired idle connection for `key`, discarding any that
+          # are closed or past dot_idle_timeout_ms.
+          def take_idle(key)
+            list = @dot_idle[key]
+            return nil if list.nil? || list.empty?
+            idle_ms = @engine.limits.dot_idle_timeout_ms
+            now = monotonic
+            while (pair = list.shift)
+              ssl, last = pair
+              if ssl_dead?(ssl) || (now - last) * 1000.0 > idle_ms
+                close_ssl(ssl)
+                next
+              end
+              return ssl
+            end
+            nil
+          end
+
+          def stash_idle(key, ssl)
+            return close_ssl(ssl) if ssl_dead?(ssl)
+            (@dot_idle[key] ||= []) << [ssl, monotonic]
+          end
+
+          def ssl_dead?(ssl)
+            ssl.nil? || (ssl.respond_to?(:closed?) && ssl.closed?)
+          end
+
+          def close_ssl(ssl)
+            ssl&.close
+          rescue
+            nil
+          end
+
+          # Open + handshake a DoT connection cooperatively (connect_nonblock loop
+          # yields to the reactor). Returns the verified SSLSocket or nil.
+          def dot_open(forwarder, timeout_ms)
+            deadline = monotonic + (timeout_ms / 1000.0)
+            ctx = dot_context(forwarder)
+            sock = Socket.tcp(forwarder.address, forwarder.port, connect_timeout: timeout_ms / 1000.0)
+            ssl = OpenSSL::SSL::SSLSocket.new(sock, ctx)
+            ssl.sync_close = true
+            ssl.hostname = forwarder.auth_name if forwarder.auth_name
+            begin
+              ssl.connect_nonblock
+            rescue IO::WaitReadable
+              r = deadline - monotonic
+              return close_and_nil(ssl, sock) if r <= 0 || !sock.wait_readable(r)
+              retry
+            rescue IO::WaitWritable
+              r = deadline - monotonic
+              return close_and_nil(ssl, sock) if r <= 0 || !sock.wait_writable(r)
+              retry
+            end
+            TLS.verify_peer!(ssl, profile: forwarder.profile, auth_name: forwarder.auth_name, spki_pins: forwarder.spki_pins)
+            ssl
+          rescue
+            close_and_nil(ssl, sock)
+          end
+
+          def close_and_nil(ssl, sock)
+            if ssl
+              close_ssl(ssl)
+            elsif sock
+              begin
+                sock.close
+              rescue
+                nil
+              end
+            end
+            nil
+          end
+
+          def dot_query(ssl, packet, timeout_ms)
+            deadline = monotonic + (timeout_ms / 1000.0)
+            ssl.write([packet.bytesize].pack("n") + packet)
+            len = ssl_read_n(ssl, 2, deadline)
+            return nil unless len
+            ssl_read_n(ssl, len.unpack1("n"), deadline)
+          end
+
+          # Cooperative exact-n read from an SSLSocket: yields to the reactor via
+          # the underlying IO between partial reads. Returns nil on EOF/timeout.
+          def ssl_read_n(ssl, n, deadline)
+            buf = +""
+            io = ssl.to_io
+            while buf.bytesize < n
+              chunk = ssl.read_nonblock(n - buf.bytesize, exception: false)
+              case chunk
+              when nil
+                return nil
+              when :wait_readable
+                r = deadline - monotonic
+                return nil if r <= 0 || !io.wait_readable(r)
+              when :wait_writable
+                r = deadline - monotonic
+                return nil if r <= 0 || !io.wait_writable(r)
+              else
+                buf << chunk
+              end
+            end
+            buf
           end
 
           def unwrap_addr(addr)

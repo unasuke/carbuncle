@@ -97,6 +97,7 @@ module Carbuncle
             listeners_by_id = {}
             @ractors[:listeners] = listeners_by_id
 
+            dot_forwarders = forwarders
             iterators = Array.new(iterator_count) do |i|
               Carbuncle::Resolver::Engines::Ractor::Iterator.spawn(
                 id: i,
@@ -108,7 +109,8 @@ module Carbuncle
                 initial_snapshot: initial_snapshot,
                 wl_capacity: wl_cache_size,
                 validators: validators.ractors,
-                trust_anchors: trust_anchors
+                trust_anchors: trust_anchors,
+                forwarders: dot_forwarders
               )
             end
             @ractors[:iterators] = iterators
@@ -132,7 +134,9 @@ module Carbuncle
                   telemetry: telemetry,
                   rate_limit_qps: limits.per_client_qps,
                   rate_limit_burst: limits.per_client_burst,
-                  query_log: query_log
+                  query_log: query_log,
+                  tls: spec[:tls], # Phase 5 DoT: {cert_path:, key_path:} for :dot, else nil
+                  handshake_timeout_ms: limits.dot_listener_handshake_timeout_ms
                 )
                 listeners_by_id[listener_id] = l
                 iterators.each { |r| r << [:register_listener, listener_id, l] }
@@ -388,6 +392,14 @@ module Carbuncle
 
           def root_hints
             @config.root_hints
+          end
+
+          # Phase 5 DoT (ADR-044). Ordered DoT upstreams when forwarding mode is
+          # on, else []. Config::Forwarder Data objects are frozen/shareable so
+          # they can be handed to each Iterator Ractor.
+          def forwarders
+            up = @config.respond_to?(:upstream) ? @config.upstream : nil
+            up&.forwarding? ? up.forwarders : [].freeze
           end
 
           # DNSSEC bootstrap trust anchors (Phase 4), or nil when disabled. The

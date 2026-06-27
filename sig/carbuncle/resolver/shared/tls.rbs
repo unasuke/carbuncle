@@ -1,0 +1,14 @@
+module Carbuncle
+  module Resolver
+    module Shared
+      module Tls
+        def self.build_client_context: (profile: Symbol, ?auth_name: String?, ?spki_pins: Array[String], ?ca_file: String?) -> untyped
+        def self.build_server_context: (cert_path: String, key_path: String) -> untyped
+        def self.verify_peer!: (untyped ssl, profile: Symbol, ?auth_name: String?, ?spki_pins: Array[String]) -> void
+        def self.verify_spki: (untyped peer_cert, Array[String] pins) -> bool
+        def self.build_cert_store: (String? ca_file) -> untyped
+        def self.disable_renegotiation: (untyped ctx) -> void
+      end
+    end
+  end
+end

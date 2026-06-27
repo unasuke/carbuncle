@@ -29,6 +29,7 @@ module Carbuncle
         attr_reader policy_allowlist: Hash[Symbol, untyped]?
         attr_reader policy_block_mode: Symbol?
         attr_reader dnssec: Dnssec
+        attr_reader upstream: Upstream
 
         class Dnssec < Data
           attr_reader trust_anchor: String?
@@ -36,6 +37,23 @@ module Carbuncle
           attr_reader enabled: bool
           def self.new: (trust_anchor: String?, managed_keys_path: String?, enabled: bool) -> Dnssec
           def enabled?: () -> bool
+        end
+
+        class Upstream < Data
+          attr_reader mode: Symbol
+          attr_reader forwarders: Array[Forwarder]
+          def self.new: (mode: Symbol, forwarders: Array[Forwarder]) -> Upstream
+          def forwarding?: () -> bool
+        end
+
+        class Forwarder < Data
+          attr_reader address: String
+          attr_reader port: Integer
+          attr_reader auth_name: String?
+          attr_reader spki_pins: Array[String]
+          attr_reader profile: Symbol
+          attr_reader ca_file: String?
+          def self.new: (address: String, port: Integer, auth_name: String?, spki_pins: Array[String], profile: Symbol, ca_file: String?) -> Forwarder
         end
 
         def initialize: (
@@ -59,7 +77,8 @@ module Carbuncle
           ?policy_sources: Array[Hash[Symbol, untyped]]?,
           ?policy_allowlist: Hash[Symbol, untyped]?,
           ?policy_block_mode: Symbol?,
-          ?dnssec: Dnssec?
+          ?dnssec: Dnssec?,
+          ?upstream: Upstream?
         ) -> void
 
         class ValidationError < StandardError
@@ -71,6 +90,9 @@ module Carbuncle
         def self.validate!: (Hash[Symbol, untyped]) -> Hash[Symbol, untyped]
         def self.build: (Hash[Symbol, untyped], ?overrides: Hash[Symbol, untyped]) -> Config
         def self.build_dnssec: (Hash[Symbol, untyped], Hash[Symbol, untyped]) -> Dnssec
+        def self.build_upstream: (Hash[Symbol, untyped], Hash[Symbol, untyped]) -> Upstream
+        def self.build_forwarder: (untyped, Integer, Array[Hash[Symbol, String]]) -> Forwarder?
+        def self.build_dot_tls: (Hash[Symbol, untyped]?) -> Hash[Symbol, String]
         def self.build_listen_specs: (Hash[Symbol, untyped], Hash[Symbol, untyped]) -> Array[Hash[Symbol, untyped]]
         def self.parse_listen_entry: (Symbol, String) -> Array[Hash[Symbol, untyped]]
         def self.build_limits: (Hash[Symbol, untyped], Hash[Symbol, untyped]) -> Carbuncle::Resolver::Shared::Limits

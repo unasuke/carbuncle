@@ -2,6 +2,7 @@
 
 require "securerandom"
 require "socket"
+require "openssl"
 
 module Carbuncle
   module Resolver
@@ -25,8 +26,8 @@ module Carbuncle
         #   to Listener  ResolveReply
         module Iterator
           # @return [::Ractor]
-          def self.spawn(id:, limits:, root_hints:, cache:, fetch_limiter:, telemetry:, initial_snapshot:, wl_capacity: 1000, validators: [].freeze, trust_anchors: nil)
-            ::Ractor.new(id, limits, root_hints, cache, fetch_limiter, telemetry, initial_snapshot, wl_capacity, validators, trust_anchors, name: "iterator-#{id}") do |iter_id, lim, hints, cache_r, fl_r, tel_r, snap, wl_cap, validator_ractors, anchors|
+          def self.spawn(id:, limits:, root_hints:, cache:, fetch_limiter:, telemetry:, initial_snapshot:, wl_capacity: 1000, validators: [].freeze, trust_anchors: nil, forwarders: [].freeze)
+            ::Ractor.new(id, limits, root_hints, cache, fetch_limiter, telemetry, initial_snapshot, wl_capacity, validators, trust_anchors, forwarders, name: "iterator-#{id}") do |iter_id, lim, hints, cache_r, fl_r, tel_r, snap, wl_cap, validator_ractors, anchors, fwds|
               snapshot = snap
               wl_cache = Carbuncle::Resolver::Engines::Ractor::WorkerLocalCache.new(capacity: wl_cap)
               # RFC 8198 aggressive negative cache, worker-local like wl_cache
@@ -42,7 +43,7 @@ module Carbuncle
                 break if msg == :stop
                 case msg
                 when Carbuncle::Resolver::Engines::Ractor::Messages::ResolveRequest
-                  reply_bytes, meta = ::Carbuncle::Resolver::Engines::Ractor::Iterator.handle_request(msg, snapshot, wl_cache, lim, hints, cache_r, fl_r, tel_r, validator_ractors, anchors, agg_cache)
+                  reply_bytes, meta = ::Carbuncle::Resolver::Engines::Ractor::Iterator.handle_request(msg, snapshot, wl_cache, lim, hints, cache_r, fl_r, tel_r, validator_ractors, anchors, agg_cache, fwds)
                   listener = listener_pool[msg.listener_id]
                   if listener
                     listener << Carbuncle::Resolver::Engines::Ractor::Messages::ResolveReply.new(
@@ -76,7 +77,7 @@ module Carbuncle
           # @return [Array(String, Hash)] (encoded response bytes, meta Hash)
           #   meta carries decision / cache / dnssec_state / upstream / rcode
           #   for the Listener to build the telemetry row.
-          def self.handle_request(req, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, validators = [].freeze, trust_anchors = nil, agg_cache = nil)
+          def self.handle_request(req, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, validators = [].freeze, trust_anchors = nil, agg_cache = nil, forwarders = [].freeze)
             tel_r << [:increment, :queries_received] if tel_r
             meta = {decision: "allow", cache: "miss", dnssec_state: nil, upstream: nil, rcode: 0}
             query = req.query
@@ -106,10 +107,15 @@ module Carbuncle
               meta[:rcode] = synth.header.rcode
               return [Pure::Wire.encode(synth), meta]
             end
-            response, ext_meta = run_state_machine(query, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, dnssec: dnssec_on)
+            forwarding = !forwarders.empty?
+            response, ext_meta = if forwarding
+              run_forwarder(query, wl_cache, limits, cache_r, tel_r, forwarders, dnssec_on)
+            else
+              run_state_machine(query, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, dnssec: dnssec_on)
+            end
             meta.merge!(ext_meta) if ext_meta.is_a?(Hash)
             if dnssec_on
-              response, dnssec_state = finalize_dnssec(query, response, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, validators, trust_anchors, agg_cache)
+              response, dnssec_state = finalize_dnssec(query, response, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, validators, trust_anchors, agg_cache, forwarders)
               meta[:dnssec_state] = dnssec_state.to_s if dnssec_state
             end
             meta[:rcode] = response.header.rcode if response.respond_to?(:header)
@@ -126,7 +132,7 @@ module Carbuncle
           # the Validator Pool for time isolation (design doc §9.3.6); DS/DNSKEY
           # fetches are internal DO=1 sub-resolutions on this Iterator.
           # @return [Array(Wire::Message, Symbol)] (response, dnssec_state)
-          def self.finalize_dnssec(query, response, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, validators, trust_anchors, agg_cache = nil)
+          def self.finalize_dnssec(query, response, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, validators, trust_anchors, agg_cache = nil, forwarders = [].freeze)
             rcode = response.header.rcode
             return [response, nil] unless rcode == Pure::Wire::RCODE[:noerror] || rcode == Pure::Wire::RCODE[:nxdomain]
             now = Process.clock_gettime(Process::CLOCK_REALTIME).to_i
@@ -145,8 +151,14 @@ module Carbuncle
             # answer at a specific (name, type) — QMin's intermediate NS
             # probes would derail them. The reference SyncDriver sets
             # qmin=false here; mirror that.
+            forwarding = !forwarders.empty?
             resolve_message = lambda do |name, qtype|
-              run_state_machine(dnssec_subquery(name, qtype), snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, dnssec: true, qname_minimization: false).first
+              sub = dnssec_subquery(name, qtype)
+              if forwarding
+                run_forwarder(sub, wl_cache, limits, cache_r, tel_r, forwarders, true).first
+              else
+                run_state_machine(sub, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, dnssec: true, qname_minimization: false).first
+              end
             end
             dv = Carbuncle::Resolver::Shared::DnssecValidation
             result = dv.validate(
@@ -338,6 +350,127 @@ module Carbuncle
               end
               cache_r << [:iterate_failed, key] if !succeeded && !cache_r.nil?
             end
+          end
+
+          # Phase 5 DoT (ADR-044) forwarding-mode resolution for the RactorEngine.
+          # Coalesces on the client key via the CacheRactor (same :get/:put/
+          # :iterate_failed protocol as run_state_machine), forwards on a miss over
+          # the DoT transport (fresh connection per query in v1), relays + caches
+          # the answer. Returns [response, {cache:, upstream:}].
+          def self.run_forwarder(query, wl_cache, limits, cache_r, tel_r, forwarders, dnssec)
+            q = query.questions.first
+            key = Pure::Cache::Key.new(name_lc: q.qname.downcase, qtype: q.qtype, qclass: q.qclass)
+            now = monotonic
+
+            cache_r << [:get, key, ::Ractor.current]
+            msg = receive_for(%i[cache_hit wait iterate])
+            case msg.first
+            when :cache_hit
+              tel_r << [:increment, :cache_hits] if tel_r
+              wl_cache.put(key, msg[2])
+              return [Pure::Forwarding.response_from_entry(query, msg[2], now), {cache: "hit", upstream: nil}]
+            when :wait
+              drained = receive_for(%i[resolved iterate_failed])
+              if drained.first == :resolved
+                tel_r << [:increment, :cache_hits] if tel_r
+                wl_cache.put(key, drained[2])
+                return [Pure::Forwarding.response_from_entry(query, drained[2], monotonic), {cache: "coalesced", upstream: nil}]
+              end
+              tel_r << [:increment, :queries_servfail] if tel_r
+              return [Pure::Iterative.fail_response_for_query(query, :servfail), {cache: "miss", upstream: nil}]
+            when :iterate
+              tel_r << [:increment, :cache_misses] if tel_r
+            end
+
+            # leader: forward, then drain coalescing waiters via :put (cacheable)
+            # or :iterate_failed (uncacheable / failure).
+            drained = false
+            begin
+              fp = Carbuncle::Resolver::Shared::ForwarderPool.resolve(
+                forwarders: forwarders, client_query: query, dnssec: dnssec,
+                send_recv: ->(fwd, packet) { tls_send_recv(fwd, packet, limits.upstream_timeout_ms) }
+              )
+              if fp.nil?
+                tel_r << [:increment, :queries_servfail] if tel_r
+                return [Pure::Iterative.fail_response_for_query(query, :servfail), {cache: "miss", upstream: nil}]
+              end
+              upstream_msg, fwd = fp
+              tel_r << [:increment, :queries_forwarded] if tel_r
+              relayed = Pure::Forwarding.relay_response(upstream_msg, query)
+              entry = Carbuncle::Resolver::Shared::CacheWrite.answer_entry(question: q, response: relayed, limits: limits, now: monotonic)
+              if entry
+                wl_cache.put(key, entry)
+                cache_r << [:put, key, entry]
+              else
+                cache_r << [:iterate_failed, key]
+              end
+              drained = true
+              [relayed, {cache: "miss", upstream: fwd.address}]
+            ensure
+              cache_r << [:iterate_failed, key] if !drained && !cache_r.nil?
+            end
+          end
+
+          # Send `packet` to a DoT forwarder and return the framed response payload
+          # (length prefix stripped), or nil on connect/TLS/timeout/short-read.
+          # Fresh connection per query in v1 (per-Iterator-Ractor pooling is a
+          # fast-follow). The SSLContext is built inside this Ractor. ADR-045.
+          def self.tls_send_recv(forwarder, packet, timeout_ms)
+            deadline = monotonic + (timeout_ms / 1000.0)
+            ctx = Carbuncle::Resolver::Shared::Tls.build_client_context(
+              profile: forwarder.profile, auth_name: forwarder.auth_name,
+              spki_pins: forwarder.spki_pins, ca_file: forwarder.ca_file
+            )
+            sock = Socket.tcp(forwarder.address, forwarder.port, connect_timeout: timeout_ms / 1000.0)
+            ssl = OpenSSL::SSL::SSLSocket.new(sock, ctx)
+            ssl.sync_close = true
+            ssl.hostname = forwarder.auth_name if forwarder.auth_name
+            io = ssl.to_io
+            begin
+              ssl.connect_nonblock
+            rescue IO::WaitReadable
+              r = deadline - monotonic
+              return nil if r <= 0 || !IO.select([io], nil, nil, r)
+              retry
+            rescue IO::WaitWritable
+              r = deadline - monotonic
+              return nil if r <= 0 || !IO.select(nil, [io], nil, r)
+              retry
+            end
+            Carbuncle::Resolver::Shared::Tls.verify_peer!(ssl, profile: forwarder.profile, auth_name: forwarder.auth_name, spki_pins: forwarder.spki_pins)
+            ssl.write([packet.bytesize].pack("n") + packet)
+            len = tls_read_n(ssl, 2, deadline)
+            return nil unless len
+            tls_read_n(ssl, len.unpack1("n"), deadline)
+          rescue
+            nil
+          ensure
+            begin
+              ssl&.close
+            rescue
+              nil
+            end
+          end
+
+          def self.tls_read_n(ssl, n, deadline)
+            buf = +""
+            io = ssl.to_io
+            while buf.bytesize < n
+              chunk = ssl.read_nonblock(n - buf.bytesize, exception: false)
+              case chunk
+              when nil
+                return nil
+              when :wait_readable
+                r = deadline - monotonic
+                return nil if r <= 0 || !IO.select([io], nil, nil, r)
+              when :wait_writable
+                r = deadline - monotonic
+                return nil if r <= 0 || !IO.select(nil, [io], nil, r)
+              else
+                buf << chunk
+              end
+            end
+            buf
           end
 
           def self.monotonic

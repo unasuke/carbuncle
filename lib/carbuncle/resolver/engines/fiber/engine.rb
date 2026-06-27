@@ -64,7 +64,8 @@ module Carbuncle
 
             Async do |task|
               @sockets.each do |(spec, sock, lid)|
-                listener = Listener.new(engine: self, id: lid, transport: spec[:transport], socket: sock)
+                tls_ctx = (spec[:transport] == :dot) ? dot_server_context(spec[:tls]) : nil
+                listener = Listener.new(engine: self, id: lid, transport: spec[:transport], socket: sock, tls_context: tls_ctx)
                 task.async { listener.run(task) }
               end
               task.async { @control.run(task) } if @control
@@ -139,6 +140,15 @@ module Carbuncle
             @trust_anchors ||= Carbuncle::Resolver::Pure::DNSSEC::TrustAnchor.load_file(@config.dnssec.trust_anchor)
           end
 
+          # Phase 5 DoT (ADR-044). Forwarding mode + the ordered upstream list.
+          def forwarding?
+            @config.respond_to?(:upstream) && @config.upstream&.forwarding? || false
+          end
+
+          def forwarders
+            forwarding? ? @config.upstream.forwarders : [].freeze
+          end
+
           # RFC 8198 aggressive negative cache (Phase 4); nil when DNSSEC off.
           def aggressive_cache
             return nil unless dnssec_enabled?
@@ -196,8 +206,19 @@ module Carbuncle
               s.bind(host, port)
               s
             else
+              # :tcp and :dot both bind a TCPServer; :dot wraps accepted conns in
+              # TLS in the listener (ADR-047).
               TCPServer.new(host, port)
             end
+          end
+
+          # Phase 5 DoT (ADR-047). Build the inbound DoT server SSLContext once at
+          # startup from the single shared listen.tls block (cert/key paths). Cert
+          # rotation requires a restart.
+          def dot_server_context(tls)
+            @dot_server_context ||= Carbuncle::Resolver::Shared::Tls.build_server_context(
+              cert_path: tls[:cert_path], key_path: tls[:key_path]
+            )
           end
 
           def should_refresh?

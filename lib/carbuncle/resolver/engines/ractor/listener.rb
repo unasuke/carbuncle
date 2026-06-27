@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "socket"
+require "openssl"
 
 module Carbuncle
   module Resolver
@@ -19,14 +20,21 @@ module Carbuncle
         # 100ms, then on socket-close the recv path raises IOError which the
         # outer `begin/rescue` converts into a clean exit.
         module Listener
-          def self.spawn(id:, transport:, host:, port:, iterators:, telemetry:, rate_limit_qps:, rate_limit_burst:, bucket_capacity: 10_000, query_log: :blocked_only, engine_name: Carbuncle::Resolver::Engines::Ractor::Engine::NAME)
+          def self.spawn(id:, transport:, host:, port:, iterators:, telemetry:, rate_limit_qps:, rate_limit_burst:, bucket_capacity: 10_000, query_log: :blocked_only, engine_name: Carbuncle::Resolver::Engines::Ractor::Engine::NAME, tls: nil, handshake_timeout_ms: 3000)
+            # Phase 5 DoT (ADR-047): for :dot listeners the TLS cert/key paths are
+            # passed as shareable strings and the SSLContext is built inside the
+            # Ractor (SSLContext is not Ractor-shareable).
+            cert_path = tls && tls[:cert_path]
+            key_path = tls && tls[:key_path]
             ::Ractor.new(
               id, transport, host, port, iterators, telemetry,
               rate_limit_qps, rate_limit_burst, bucket_capacity, query_log.to_sym, engine_name,
+              cert_path, key_path, handshake_timeout_ms,
               name: "listener-#{transport}-#{id}"
-            ) do |my_id, t, addr, p, iters, tel, qps, burst, bucket_cap, qlog, eng_name|
+            ) do |my_id, t, addr, p, iters, tel, qps, burst, bucket_cap, qlog, eng_name, cpath, kpath, hs_timeout_ms|
               begin
                 sock = Carbuncle::Resolver::Engines::Ractor::Listener.build_socket(t, addr, p)
+                dot_ctx = (t == :dot) ? Carbuncle::Resolver::Shared::Tls.build_server_context(cert_path: cpath, key_path: kpath) : nil
               rescue => e
                 warn "[listener-#{t}-#{my_id}] startup FAILED: #{e.class}: #{e.message}"
                 raise
@@ -51,6 +59,27 @@ module Carbuncle
                   if t == :udp
                     packet, from = sock.recvfrom(65535)
                     client_addr = from[3]
+                  elsif t == :dot
+                    # DoT (ADR-047): accept, TLS handshake (bounded by
+                    # hs_timeout_ms), then read the framed query over the SSLSocket.
+                    # `conn` becomes the SSLSocket so send_back / the ensure-close
+                    # below treat it like the TCP stream.
+                    raw, peer = sock.accept_nonblock(exception: false)
+                    if raw == :wait_readable || raw.nil?
+                      next
+                    end
+                    client_addr = peer.ip_address
+                    conn = Carbuncle::Resolver::Engines::Ractor::Listener.tls_accept(raw, dot_ctx, hs_timeout_ms)
+                    if conn.nil?
+                      begin
+                        raw.close
+                      rescue
+                        nil
+                      end
+                      next
+                    end
+                    packet = Carbuncle::Resolver::Engines::Ractor::Listener.read_framed(conn, hs_timeout_ms)
+                    next if packet.nil?
                   else
                     conn, peer = sock.accept_nonblock(exception: false)
                     if conn == :wait_readable || conn.nil?
@@ -185,7 +214,7 @@ module Carbuncle
                   end
                 end
               ensure
-                if t == :tcp
+                if t == :tcp || t == :dot
                   begin
                     conn&.close
                   rescue
@@ -229,6 +258,77 @@ module Carbuncle
 
           def self.addr_family(host)
             host.include?(":") ? ::Socket::AF_INET6 : ::Socket::AF_INET
+          end
+
+          # Phase 5 DoT (ADR-047). Wrap an accepted connection in TLS and complete
+          # the handshake under a deadline (non-blocking accept loop so a slow
+          # handshake can't hang the serial listener indefinitely). Returns the
+          # SSLSocket, or nil on timeout / TLS error (caller drops the connection).
+          def self.tls_accept(conn, ctx, timeout_ms)
+            ssl = OpenSSL::SSL::SSLSocket.new(conn, ctx)
+            ssl.sync_close = true
+            deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + (timeout_ms / 1000.0)
+            begin
+              ssl.accept_nonblock
+              ssl
+            rescue IO::WaitReadable
+              r = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+              if r > 0 && IO.select([conn], nil, nil, r)
+                retry
+              else
+                close_quiet(ssl)
+              end
+            rescue IO::WaitWritable
+              r = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+              if r > 0 && IO.select(nil, [conn], nil, r)
+                retry
+              else
+                close_quiet(ssl)
+              end
+            rescue OpenSSL::SSL::SSLError, SystemCallError
+              close_quiet(ssl)
+            end
+          end
+
+          # Close an IO, swallowing errors, and return nil.
+          def self.close_quiet(io)
+            io.close
+          rescue
+            nil
+          end
+
+          # Read one length-framed DNS query from an SSLSocket (non-blocking,
+          # bounded by timeout_ms). Returns the payload or nil.
+          def self.read_framed(ssl, timeout_ms)
+            deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + (timeout_ms / 1000.0)
+            len = ssl_read_n(ssl, 2, deadline)
+            return nil unless len
+            plen = len.unpack1("n")
+            return nil if plen > 65_535
+            ssl_read_n(ssl, plen, deadline)
+          end
+
+          def self.ssl_read_n(ssl, n, deadline)
+            io = ssl.to_io
+            buf = +""
+            while buf.bytesize < n
+              chunk = ssl.read_nonblock(n - buf.bytesize, exception: false)
+              case chunk
+              when nil
+                return nil
+              when :wait_readable
+                r = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+                return nil if r <= 0 || !IO.select([io], nil, nil, r)
+              when :wait_writable
+                r = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+                return nil if r <= 0 || !IO.select(nil, [io], nil, r)
+              else
+                buf << chunk
+              end
+            end
+            buf
+          rescue OpenSSL::SSL::SSLError, IOError, SystemCallError
+            nil
           end
 
           def self.send_back(transport, sock, conn, from, bytes)

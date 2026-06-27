@@ -1053,6 +1053,7 @@ Ractor 構成では、暴走した Iterator / Validator Ractor を Supervisor �
 - **wire パースを `Resolv::DNS::Message` に委譲する効果**: 最も攻撃者入力に晒される wire codec を、枯れた標準添付ライブラリに委ねることで、自前パーサのバグ表面積を減らせる (ADR-005)。**ただし** `resolv` の CVE は本プロジェクトの CVE になる。Ruby 本体のセキュリティアドバイザリを継続追跡し、速やかに更新する運用が前提 (9.3.8)。
 - **自前補完部分は自前の攻撃面**: `resolv` がカバーしない EDNS0/OPT・DNSSEC RR パースは自前実装であり、ここは fuzzing 必須 (11.5)。
 - **C 拡張が memory-unsafe surface を再導入する**: `openssl`、`sqlite3`、そして Phase 5 の QUIC/nghttp3 関連は C 拡張であり、Ruby の安全性の外側。特に **DoH/DoQ (Phase 5) は TLS スタック・HTTP/2/3 状態機械という、それ自体が CVE 履歴の長いコンポーネント** を攻撃面に加える。Phase 5 着手時にこの攻撃面拡大を改めて評価する。
+- **DoT (Phase 5、ADR-044〜048) の攻撃面評価 (再評価済み)**: DoT は OpenSSL の TLS レコード/ハンドシェイク層のみを追加し、HTTP/2/3・QUIC 状態機械を持たない — Phase 5 transport 中もっとも攻撃面が小さい。緩和: TLS≥1.2・renegotiation 無効化 (`Shared::Tls`)、上流は operator 設定のみで Strict 検証 + SPKI ピン、リスナの slow-handshake DoS は `dot_listener_handshake_timeout_ms` で打ち切り Fiber は per-connection fiber で accept ループを保護、`dot_max_concurrent_handshakes`/`dot_max_connections` で同時接続上限、上り pool は `dot_max_conns_per_upstream`/`dot_idle_timeout_ms`、フォワーディングは平文へ落とさず全滅で SERVFAIL。運用追跡は `docs/security-tracking.md`。DoH/DoQ は本評価の対象外 (採用時に再評価)。
 
 #### 9.3.6 DNSSEC 検証の健全性
 
@@ -1908,6 +1909,48 @@ coalescing のメカニズムは Ractor (中央 Ractor) と Fiber (`Async::Condi
 - FiberEngine の QMin と多段 delegation の signed stub との相互作用は本タスク範囲外 (E2E テストは skip; SyncDriver E2E でカバー)。
 
 **関連**: ADR-040 (DNSSEC 検証 / AD ビット)、ADR-041 (DNSSEC telemetry)、ADR-042 (TC=1→TCP フォールバック)、`Pure::Iterative.apply_response` / `delegation_qname`、`Shared::DnssecValidation`、`Shared::CacheWrite`、`Pure::Cache::Entry`、`test/support/dnssec_signer.rb`、`test/support/smart_driver.rb#build_signed_stub`。
+
+### ADR-044: フォワーディングモード導入 (iterative と共存する opt-in / Phase 5 DoT)
+
+**背景**: 既存リゾルバは純粋反復解決のみで `upstream:` 設定キーは未実装。Phase 5 の DoT (RFC 7858) は upstream 経路の盗聴に対するプライバシー対策が目的で、その実用形態は権威への ADoT (実デプロイ皆無) ではなく設定上流への転送 (stub→recursive over TLS)。よって carbuncle に転送モードを新設する必要がある。
+
+**決定**: `upstream.mode: forwarding` を opt-in で追加 (既定 `iterative`)。フォワーディングは `Pure::Iterative` の state machine を**経由しない** — 委譲ウォーク (zone cut / QMin / glue / sidequery) 専用の state machine に退化クエリを通すのは不適切なため。各 Iterator の `handle`/`handle_request` の層構造 (1 formerr → 2 policy → 3 aggressive NSEC → 4 解決 → 5 finalize_dnssec → 6 encode) のうち **step 4 のみ** を `run_forwarder` に差し替え、policy/cache/DNSSEC/telemetry のラッパは共有。クライアントキーの cache 参照 + coalescing は step 4 の内部にあるため、`run_forwarder` は各エンジンの cache coalescing プリミティブ (Fiber::Cache の lookup/resolve/fail、CacheRactor の :get/:put/:iterate_failed) を run_state_machine と共有して実装。`Shared::ForwarderPool` が上流の順次試行 + フォールバックを担う。`Pure::Forwarding.build_query`/`parse_response`/`relay_response`/`response_from_entry` が純粋なパケット組み立て・照合・応答再構築を担当。応答ヘッダは id=client・qr=1・ra=1・aa=0・ad=0 (ON 時は finalize が AD 設定) で上流の rcode/セクションを伝送。
+
+**関連**: `Pure::Forwarding`、`Shared::ForwarderPool`、各エンジンの `run_forwarder`、`Shared::Config::Upstream`/`Forwarder`、ADR-045〜048。
+
+### ADR-045: DoT トランスポートと接続再利用 (RFC 7858 §3.4)
+
+**背景**: DoT は DNS-over-TCP と同じ 2 byte 長フレーミングを TLS 上に流す。毎クエリ新規 TLS ハンドシェイクは高コストで、RFC 7858 §3.4 は接続再利用を推奨。一方 `SSLSocket`/`SSLContext` は Ractor 跨ぎ共有できない。
+
+**決定**: `tls_send_recv(forwarder, packet, timeout_ms)` を TCP 経路の派生として実装 (フレーミング・read_n 流用、`Shared::Tls` でコンテキスト生成)。接続プールは **Fiber は engine 単位** ((address,port) 毎に `Async::Semaphore` で `dot_max_conns_per_upstream` 接続・1 接続 1 in-flight・idle 失効、pipelining なし)、**Ractor は v1 では毎クエリ新規接続** (Iterator-Ractor ローカルプールは fast-follow)。`SSLContext`/`SSLSocket` は各エンジンの正しい隔離コンテキスト内 (Fiber は Engine、Ractor は spawn ブロック/Iterator 内) で生成。idle timeout / per-upstream 接続上限を `Shared::Limits` の `dot_*` フィールドに追加。
+
+**許容した制限**: Ractor 接続プールと SSLContext キャッシュは fast-follow (v1 は毎クエリ新規)。TLS pipelining は未対応。
+
+**関連**: `Shared::Tls`、各エンジンの `tls_send_recv`、`Shared::Limits` の `dot_handshake_timeout_ms`/`dot_idle_timeout_ms`/`dot_max_conns_per_upstream` 他。**Ractor 注意点**: `OpenSSL::Digest::SHA256.digest` は非共有 Proc で子 Ractor で raise するため `Shared::Tls.verify_spki` は `OpenSSL::Digest.new("SHA256")` を使う (`X509::Certificate#public_key`/`to_der`・SSL handshake・`verify_certificate_identity` は Ractor 安全)。
+
+### ADR-046: DoT 上流の TLS 認証プロファイル (Strict / Opportunistic)
+
+**背景**: RFC 7858 §4.2 は authentication domain name (SNI + 証明書検証) と SPKI pinset の 2 種の認証を規定。盗聴対策が目的なので TLS 失敗時の平文フォールバックは不可。
+
+**決定**: 既定 **Strict**。`auth_name` のみ → PKIX チェーン検証 (`VERIFY_PEER`) + ホスト名一致、CA はシステムストア + forwarder 毎任意 `ca_file`。`spki_pins` のみ → SPKI (SubjectPublicKeyInfo DER の SHA-256 を base64) pin 一致のみ (self-signed 上流可)。両方指定 → **AND**。`opportunistic` → `VERIFY_NONE` 暗号化のみ。TLS 最低 1.2 (1.3 優先、上限未設定)、renegotiation 無効化、SNI=auth_name。**失敗時は平文に落とさず次の forwarder → 全滅で SERVFAIL**。各 forwarder は IP リテラル address 必須・port 既定 853・strict は auth_name か spki_pins 必須。ForwarderPool のフォールバックは接続/TLS/timeout/不正応答のみで、上流が返した SERVFAIL/REFUSED/NXDOMAIN は有効応答として返す。各 forwarder は 1 回試行 (リトライなし)・ステートレス (毎クエリ forwarders[0] から)。
+
+**関連**: `Shared::Tls.build_client_context`/`verify_peer!`/`verify_spki`、`Shared::ForwarderPool`、`Shared::Config::Forwarder`。
+
+### ADR-047: DoT リスナ (inbound、TLS-on-accept)
+
+**背景**: スタブクライアントから 853/TLS でクエリを受ける需要。既存 TCP リスナの TLS ラップだが、Ractor (直列) と Fiber (接続ごと fiber) でリスナ構造が非対称。
+
+**決定**: `listen.dot` (host:port 配列) + `listen.tls.{cert_path,key_path}` (全 dot リスナ共通の単一ブロック) を追加し transport `:dot` として既存パイプラインに接続。サーバ証明書は**起動時に一度ロード** (更新は再起動、control-plane hot-reload は将来課題)。ALPN `"dot"` を広告するが必須にしない、mTLS なし。**Fiber** は per-connection fiber 内で `SSLSocket#accept` (cooperative、slow handshake が accept ループを止めない)。**Ractor** は spawn ブロック内で `SSLContext` 生成し accept 後に非ブロッキング handshake (deadline 付き)、`conn` を SSLSocket に差し替えて既存 send_back/close を流用。`dot_listener_handshake_timeout_ms`・`dot_max_concurrent_handshakes`・`dot_max_connections` で slow-handshake DoS を緩和 (§9.3.5 再評価)。リスナは 1 接続 1 クエリ (既存 TCP と同様、pipelining なし)。
+
+**関連**: 各エンジンの listener、`Shared::Tls.build_server_context`、`Shared::Config` の `build_dot_tls`/`build_listen_specs`。
+
+### ADR-048: フォワーディング時 DNSSEC は CD=1 上流取得 + ローカル検証
+
+**背景**: 転送でも fail-closed のローカル DNSSEC 検証 (Phase 4 の資産) を維持したい。
+
+**決定**: dnssec ON (trust anchor あり) のとき上流へ `DO=1, CD=1` で問い合わせ (上流の検証を抑止し RRSIG を受領)、`Shared::DnssecValidation` で既存 Phase 4 検証を実行。`cd_passthrough?` は client の CD を見るため upstream CD=1 でも client CD=0 ならローカル検証が走る。DS/DNSKEY サブ解決 (`resolve_message` ラムダ) も `run_forwarder` に統一 (cache されかつ coalescing、一貫性とプライバシー)。dnssec OFF のときは DO/CD を client から passthrough し AD はクリア。bogus → SERVFAIL (fail-closed) は `DnssecValidation` が自動。`relay_response` は RRSIG を保持し、非 DO クライアント向けの strip は既存 `DnssecValidation.apply` が担う。
+
+**関連**: ADR-040 (AD/CD/DO)、ADR-043 (DNSSEC レコード保持)、`Shared::DnssecValidation`、各エンジンの `finalize_dnssec`、`Pure::Forwarding.build_query`/`relay_response`。
 
 ---
 

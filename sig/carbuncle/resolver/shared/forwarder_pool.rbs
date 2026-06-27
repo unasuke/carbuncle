@@ -1,0 +1,9 @@
+module Carbuncle
+  module Resolver
+    module Shared
+      module ForwarderPool
+        def self.resolve: (forwarders: Array[untyped], client_query: untyped, dnssec: bool, send_recv: untyped) -> untyped
+      end
+    end
+  end
+end

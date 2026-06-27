@@ -9,7 +9,7 @@
 #
 #   * root hints  -> --root-hints /etc/carbuncle/named.root
 #       Required for iterative resolution; without it every query returns
-#       SERVFAIL. The YAML `upstream` block is ignored by Config today.
+#       SERVFAIL. NOT needed in forwarding mode (see the `upstream` block below).
 #       Fetch the file: curl -fsSL https://www.internic.net/domain/named.root \
 #         -o /etc/carbuncle/named.root
 #
@@ -29,6 +29,23 @@ listen:
   # e.g. "192.168.1.2:53" if you do not want to listen on every interface.
   udp: ["0.0.0.0:53"]
   tcp: ["0.0.0.0:53"]
+  # DNS-over-TLS listener (Phase 5, RFC 7858). Uncomment to accept DoT clients
+  # on 853. `tls` is a single block shared by every `dot` entry; cert/key are
+  # loaded once at startup (restart to pick up renewed certs). See docs/dot.md.
+  # dot: ["0.0.0.0:853"]
+  # tls:
+  #   cert_path: /etc/carbuncle/dot.crt
+  #   key_path: /etc/carbuncle/dot.key
+
+# DNS-over-TLS forwarding (Phase 5, RFC 7858). Uncomment to forward all queries
+# to upstream DoT resolvers over TLS instead of resolving iteratively (root
+# hints are then unnecessary). DNSSEC is still validated locally when
+# `dnssec.trust_anchor` is set. See docs/dot.md for auth profiles / SPKI pins.
+# upstream:
+#   mode: forwarding            # iterative(default) | forwarding
+#   forwarders:
+#     - {address: 1.1.1.1, port: 853, auth_name: cloudflare-dns.com, profile: strict}
+#     - {address: 9.9.9.9, port: 853, auth_name: dns.quad9.net, profile: strict}
 
 cache:
   max_entries: 100000      # central LRU size; drop to ~50000 on a 2 GB Pi

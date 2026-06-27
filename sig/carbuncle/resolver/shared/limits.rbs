@@ -20,6 +20,12 @@ module Carbuncle
         attr_reader per_ns_inflight: Integer
         attr_reader upstream_timeout_ms: Integer
         attr_reader total_resolve_timeout_ms: Integer
+        attr_reader dot_handshake_timeout_ms: Integer
+        attr_reader dot_idle_timeout_ms: Integer
+        attr_reader dot_max_conns_per_upstream: Integer
+        attr_reader dot_listener_handshake_timeout_ms: Integer
+        attr_reader dot_max_concurrent_handshakes: Integer
+        attr_reader dot_max_connections: Integer
 
         def self.new: (
           max_depth: Integer,
@@ -39,7 +45,13 @@ module Carbuncle
           per_client_burst: Integer,
           per_ns_inflight: Integer,
           upstream_timeout_ms: Integer,
-          total_resolve_timeout_ms: Integer
+          total_resolve_timeout_ms: Integer,
+          dot_handshake_timeout_ms: Integer,
+          dot_idle_timeout_ms: Integer,
+          dot_max_conns_per_upstream: Integer,
+          dot_listener_handshake_timeout_ms: Integer,
+          dot_max_concurrent_handshakes: Integer,
+          dot_max_connections: Integer
         ) -> Limits
       end
 

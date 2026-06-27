@@ -79,6 +79,22 @@ Ruby 本体側の advisory に含まれることが多いので Ruby 本体と�
 C 拡張の CVE は影響が大きいので priority/high の閾値を CVSS 5.0 に下げる
 (設計判断は採用時の ADR で確定)。
 
+**DoT (RFC 7858) 採用済み (ADR-044〜048)。** 攻撃面と緩和 (design doc §9.3.5 の再評価):
+
+- **OpenSSL の TLS スタック (C)**: CVE 履歴が長い。TLS≥1.2・renegotiation 無効化。
+  DoT は HTTP/2/3・QUIC 状態機械を持たず Phase 5 transport 中もっとも攻撃面が小さい。
+  Ruby 同梱 `openssl` gem と libssl の advisory を上記「標準添付ライブラリ」枠で追跡。
+- **peer 証明書パース (上り)**: 上流は operator 設定のみ (攻撃者が選べない)。Strict は
+  チェーン+ホスト名検証、SPKI ピンで信頼を絞る。
+- **リスナ slow-handshake DoS (下り)**: `dot_listener_handshake_timeout_ms` で
+  ハンドシェイクを打ち切り、Fiber は per-connection fiber で accept ループを止めない。
+  `dot_max_concurrent_handshakes` / `dot_max_connections` で同時接続を上限。
+- **接続枯渇 (上り pool)**: `dot_max_conns_per_upstream` + `dot_idle_timeout_ms`。
+- **平文ダウングレード**: フォワーディングは TLS 失敗時に平文へ落とさず次の上流→
+  全滅で SERVFAIL。
+
+DoH/DoQ (HTTP/2/3・QUIC) は未採用。採用時に本節を再評価し priority 閾値を下げる。
+
 ## CI 連携 (任意 / Phase 0 完了基準外)
 
 `.github/workflows/main.yml` に以下のステップを追加できる:

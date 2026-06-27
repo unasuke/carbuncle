@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "socket"
+require "openssl"
 
 module Carbuncle
   module Resolver
@@ -28,11 +29,12 @@ module Carbuncle
 
           POLL_INTERVAL = 0.5
 
-          def initialize(engine:, id:, transport:, socket:, bucket_capacity: 10_000)
+          def initialize(engine:, id:, transport:, socket:, tls_context: nil, bucket_capacity: 10_000)
             @engine = engine
             @id = id
             @transport = transport
             @socket = socket
+            @tls_context = tls_context # Phase 5 DoT: server SSLContext for :dot
             @bucket_capacity = bucket_capacity
             @buckets = {} # client_addr String => Shared::TokenBucket
           end
@@ -46,8 +48,11 @@ module Carbuncle
               rescue IOError, Errno::EBADF
                 break
               end
-              if @transport == :udp
+              case @transport
+              when :udp
                 accept_udp(task)
+              when :dot
+                accept_dot(task)
               else
                 accept_tcp(task)
               end
@@ -121,6 +126,93 @@ module Carbuncle
 
           def write_tcp(conn, bytes)
             conn.write([bytes.bytesize].pack("n") + bytes)
+          end
+
+          # Phase 5 DoT (ADR-047). Accept a connection and service it (TLS
+          # handshake + framed query) in its own fiber, so a slow handshake never
+          # stalls the accept loop.
+          def accept_dot(task)
+            conn = @socket.accept_nonblock(exception: false)
+            return if conn == :wait_readable || conn.nil?
+            recv_at = monotonic
+            task.async { respond_dot(conn, recv_at) }
+          end
+
+          def respond_dot(conn, recv_at)
+            ssl = OpenSSL::SSL::SSLSocket.new(conn, @tls_context)
+            ssl.sync_close = true
+            return unless tls_accept(ssl)
+            client_addr = begin
+              conn.peeraddr[3]
+            rescue
+              nil
+            end
+            deadline = monotonic + (@engine.limits.dot_listener_handshake_timeout_ms / 1000.0)
+            len_bytes = ssl_read_n(ssl, 2, deadline)
+            return if len_bytes.nil?
+            plen = len_bytes.unpack1("n")
+            return if plen > 65_535
+            packet = ssl_read_n(ssl, plen, deadline)
+            return if packet.nil?
+            return unless rate_ok?(client_addr, packet) { |refused| ssl_write_framed(ssl, refused) }
+            query = decode(packet)
+            return if query.nil?
+            bytes, meta = @engine.iterator.handle(query)
+            ssl_write_framed(ssl, bytes)
+            after_send(query, meta, client_addr, recv_at, :dot)
+          rescue IOError, Errno::EBADF, OpenSSL::SSL::SSLError
+            nil
+          ensure
+            begin
+              ssl&.close
+            rescue
+              nil
+            end
+          end
+
+          # Cooperative TLS handshake bounded by dot_listener_handshake_timeout_ms;
+          # returns false on timeout / TLS error (the connection is dropped).
+          def tls_accept(ssl)
+            deadline = monotonic + (@engine.limits.dot_listener_handshake_timeout_ms / 1000.0)
+            io = ssl.to_io
+            begin
+              ssl.accept_nonblock
+              true
+            rescue IO::WaitReadable
+              r = deadline - monotonic
+              (r > 0 && io.wait_readable(r)) ? retry : false
+            rescue IO::WaitWritable
+              r = deadline - monotonic
+              (r > 0 && io.wait_writable(r)) ? retry : false
+            rescue OpenSSL::SSL::SSLError, SystemCallError
+              false
+            end
+          end
+
+          def ssl_write_framed(ssl, bytes)
+            ssl.write([bytes.bytesize].pack("n") + bytes)
+          end
+
+          # Cooperative exact-n read from an SSLSocket (yields to the reactor).
+          def ssl_read_n(ssl, n, deadline)
+            buf = +""
+            io = ssl.to_io
+            while buf.bytesize < n
+              chunk = ssl.read_nonblock(n - buf.bytesize, exception: false)
+              case chunk
+              when nil
+                return nil
+              when :wait_readable
+                r = deadline - monotonic
+                return nil if r <= 0 || !io.wait_readable(r)
+              when :wait_writable
+                r = deadline - monotonic
+                return nil if r <= 0 || !io.wait_writable(r)
+              else
+                buf << chunk
+              end
+            end
+            buf
           end
 
           # Per-client TokenBucket rate limit. Returns true when allowed; on

@@ -2,6 +2,7 @@
 
 require "socket"
 require "securerandom"
+require "openssl"
 
 module Carbuncle
   module Resolver
@@ -22,7 +23,10 @@ module Carbuncle
         # @param trust_anchors [Pure::DNSSEC::TrustAnchor::Anchors, nil] when
         #   present (and non-empty), DNSSEC validation runs as a 2nd pass and
         #   upstream queries carry DO=1 (Phase 4 / ADR-036).
-        def initialize(listen:, root_hints:, limits:, policy_snapshot:, cache:, logger:, block_mode: :nxdomain, upstream_port_map: nil, trust_anchors: nil)
+        # @param upstream [Shared::Config::Upstream, nil] forwarding config; when
+        #   mode is :forwarding, queries are forwarded over DoT instead of being
+        #   resolved iteratively (Phase 5 / ADR-044).
+        def initialize(listen:, root_hints:, limits:, policy_snapshot:, cache:, logger:, block_mode: :nxdomain, upstream_port_map: nil, trust_anchors: nil, upstream: nil)
           host, port = listen.split(":")
           @listen_host = host
           @listen_port = Integer(port)
@@ -34,6 +38,7 @@ module Carbuncle
           @block_mode = block_mode
           @upstream_port_map = upstream_port_map
           @trust_anchors = trust_anchors
+          @upstream = upstream
           @aggressive = trust_anchors ? Pure::DNSSEC::AggressiveCache.new(capacity: 10_000) : nil
           @stop = false
           @udp_sock = nil
@@ -85,13 +90,21 @@ module Carbuncle
           if dnssec_enabled? && (synthesized = aggressive_consult(query))
             return synthesized
           end
-          state = Pure::Iterative.initial(
-            query: query, limits: @limits, root_hints: @root_hints,
-            qname_minimization: qname_minimization, dnssec: dnssec_enabled?
-          )
-          response = run_state_machine(state)
+          response =
+            if forwarding?
+              run_forwarder(query)
+            else
+              run_state_machine(Pure::Iterative.initial(
+                query: query, limits: @limits, root_hints: @root_hints,
+                qname_minimization: qname_minimization, dnssec: dnssec_enabled?
+              ))
+            end
           return response unless dnssec_enabled?
           finalize_dnssec(query, response)
+        end
+
+        def forwarding?
+          @upstream&.forwarding? || false
         end
 
         # RFC 8198: on a real cache miss, try to synthesise NXDOMAIN/NODATA from
@@ -145,6 +158,9 @@ module Carbuncle
         # the same state machine but never re-enters the DNSSEC 2nd pass.
         def resolve_internal(qname, qtype)
           q = build_internal_query(qname, qtype)
+          # In forwarding mode DS/DNSKEY sub-resolutions are forwarded too (cached
+          # + consistent with the answer path); otherwise iterate. ADR-048.
+          return run_forwarder(q) if forwarding?
           state = Pure::Iterative.initial(
             query: q, limits: @limits, root_hints: @root_hints,
             qname_minimization: false, dnssec: true
@@ -296,6 +312,80 @@ module Carbuncle
               raise "unknown effect: #{action.first.inspect}"
             end
           end
+        end
+
+        # Phase 5 DoT (ADR-044). Forwarding-mode resolution: serve from cache, else
+        # forward to the configured DoT upstreams (ordered fail-over via
+        # ForwarderPool), relay the answer to the client, and cache it. Fresh TLS
+        # connection per query (the reference driver does not pool). On total
+        # upstream failure -> SERVFAIL (no plaintext fallback).
+        def run_forwarder(query)
+          q = query.questions.first
+          key = Pure::Cache::Key.new(name_lc: q.qname.downcase, qtype: q.qtype, qclass: q.qclass)
+          if (entry = @cache.get(key, now: monotonic))
+            return Pure::Forwarding.response_from_entry(query, entry, monotonic)
+          end
+          result = Shared::ForwarderPool.resolve(
+            forwarders: @upstream.forwarders, client_query: query, dnssec: dnssec_enabled?,
+            send_recv: ->(fwd, packet) { tls_send_recv(fwd, packet, @limits.upstream_timeout_ms) }
+          )
+          return Pure::Iterative.fail_response_for_query(query, :servfail) if result.nil?
+          msg, = result
+          relayed = Pure::Forwarding.relay_response(msg, query)
+          entry = Shared::CacheWrite.answer_entry(question: q, response: relayed, limits: @limits, now: monotonic)
+          @cache.put(key, entry) if entry
+          relayed
+        end
+
+        # Send `packet` to a DoT forwarder and return the framed response payload
+        # (length prefix stripped), or nil on connect/TLS/timeout/short-read so
+        # ForwarderPool moves to the next forwarder.
+        def tls_send_recv(forwarder, packet, timeout_ms)
+          deadline = monotonic + (timeout_ms / 1000.0)
+          ctx = Shared::Tls.build_client_context(
+            profile: forwarder.profile, auth_name: forwarder.auth_name,
+            spki_pins: forwarder.spki_pins, ca_file: forwarder.ca_file
+          )
+          sock = Socket.tcp(forwarder.address, forwarder.port, connect_timeout: timeout_ms / 1000.0)
+          ssl = OpenSSL::SSL::SSLSocket.new(sock, ctx)
+          ssl.sync_close = true
+          ssl.hostname = forwarder.auth_name if forwarder.auth_name
+          ssl.connect
+          Shared::Tls.verify_peer!(ssl, profile: forwarder.profile, auth_name: forwarder.auth_name, spki_pins: forwarder.spki_pins)
+          ssl.write([packet.bytesize].pack("n") + packet)
+          len = tls_read_n(ssl, 2, deadline)
+          return nil unless len
+          tls_read_n(ssl, len.unpack1("n"), deadline)
+        rescue
+          nil
+        ensure
+          begin
+            ssl&.close
+          rescue
+            nil
+          end
+        end
+
+        def tls_read_n(ssl, n, deadline)
+          buf = +""
+          io = ssl.to_io
+          while buf.bytesize < n
+            chunk = ssl.read_nonblock(n - buf.bytesize, exception: false)
+            if chunk.nil?
+              return nil # EOF
+            elsif chunk == :wait_readable
+              remaining = deadline - monotonic
+              return nil if remaining <= 0
+              return nil unless IO.select([io], nil, nil, remaining)
+            elsif chunk == :wait_writable
+              remaining = deadline - monotonic
+              return nil if remaining <= 0
+              return nil unless IO.select(nil, [io], nil, remaining)
+            else
+              buf << chunk
+            end
+          end
+          buf
         end
 
         def udp_send_recv(addr, packet, timeout_ms)

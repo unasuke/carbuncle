@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "yaml"
+require "ipaddr"
 
 module Carbuncle
   module Resolver
@@ -26,7 +27,7 @@ module Carbuncle
           :cache_max_entries, :refresh_interval, :log_level, :control_socket,
           :engine, :telemetry_db_path, :telemetry_retention_days, :query_log,
           :control_token_file, :policy_sources, :policy_allowlist, :policy_block_mode,
-          :dnssec
+          :dnssec, :upstream
 
         # DNSSEC validation is enabled only when `dnssec.trust_anchor` is set
         # (Phase 4 / ADR-036). managed_keys_path holds the RFC 5011 read-write
@@ -35,12 +36,24 @@ module Carbuncle
           def enabled? = enabled
         end
 
+        # Phase 5 DoT (ADR-044). Upstream forwarding config. mode :iterative
+        # (default) keeps the recursive resolver; :forwarding sends queries to the
+        # ordered `forwarders` over DoT. Data objects are frozen -> Ractor-shareable.
+        Upstream = Data.define(:mode, :forwarders) do
+          def forwarding? = mode == :forwarding
+        end
+
+        # A single DoT upstream (ADR-046). `address` is an IP literal; `profile`
+        # is :strict (PKIX+hostname and/or SPKI pin) or :opportunistic. spki_pins
+        # are base64 SHA-256 SubjectPublicKeyInfo strings.
+        Forwarder = Data.define(:address, :port, :auth_name, :spki_pins, :profile, :ca_file)
+
         def initialize(raw, listen_specs:, limits:, initial_snapshot:, root_hints:,
           iterator_count:, workers_per_listener:, worker_local_size:,
           cache_max_entries:, refresh_interval:, log_level:, control_socket:, engine:,
           telemetry_db_path: nil, telemetry_retention_days: 30, query_log: :blocked_only,
           control_token_file: nil, policy_sources: nil, policy_allowlist: nil,
-          policy_block_mode: nil, dnssec: nil)
+          policy_block_mode: nil, dnssec: nil, upstream: nil)
           @raw = raw
           @listen_specs = listen_specs.freeze
           @limits = limits
@@ -65,6 +78,7 @@ module Carbuncle
           @policy_allowlist = policy_allowlist
           @policy_block_mode = policy_block_mode
           @dnssec = dnssec || Dnssec.new(trust_anchor: nil, managed_keys_path: nil, enabled: false)
+          @upstream = upstream || Upstream.new(mode: :iterative, forwarders: [].freeze)
         end
 
         class ValidationError < StandardError
@@ -160,8 +174,71 @@ module Carbuncle
             policy_sources: policy_inputs[:sources],
             policy_allowlist: policy_inputs[:allowlist],
             policy_block_mode: policy_inputs[:block_mode],
-            dnssec: build_dnssec(hash[:dnssec] || {}, overrides)
+            dnssec: build_dnssec(hash[:dnssec] || {}, overrides),
+            upstream: build_upstream(hash[:upstream] || {}, overrides)
           )
+        end
+
+        # Phase 5 DoT (ADR-044). Build the upstream forwarding config. mode
+        # defaults to :iterative (recursive). When :forwarding, `forwarders` must
+        # be a non-empty list of DoT upstreams; each is validated (IP literal
+        # address, port default 853, profile strict|opportunistic, and a strict
+        # profile requires auth_name or spki_pins). In forwarding mode any
+        # configured root hints are ignored by the engine.
+        def self.build_upstream(upstream_block, _overrides)
+          mode = (upstream_block[:mode] || "iterative").to_sym
+          errors = []
+          unless %i[iterative forwarding].include?(mode)
+            errors << {path: "upstream.mode", message: "must be one of [\"iterative\", \"forwarding\"]"}
+          end
+
+          forwarders = []
+          if mode == :forwarding
+            raw = upstream_block[:forwarders]
+            if !raw.is_a?(Array) || raw.empty?
+              errors << {path: "upstream.forwarders", message: "forwarding mode requires a non-empty list"}
+            else
+              raw.each_with_index { |fwd, i| forwarders << build_forwarder(fwd, i, errors) }
+            end
+          end
+
+          raise ValidationError.new(errors) unless errors.empty?
+          Upstream.new(mode: mode, forwarders: forwarders.compact.freeze)
+        end
+
+        def self.build_forwarder(fwd, i, errors)
+          unless fwd.is_a?(Hash)
+            errors << {path: "upstream.forwarders[#{i}]", message: "must be a mapping"}
+            return nil
+          end
+          address = fwd[:address]&.to_s
+          if address.nil? || address.empty?
+            errors << {path: "upstream.forwarders[#{i}].address", message: "required"}
+          else
+            begin
+              IPAddr.new(address)
+            rescue IPAddr::Error
+              errors << {path: "upstream.forwarders[#{i}].address", message: "must be an IP literal (hostnames not allowed): #{address}"}
+            end
+          end
+          port = fwd[:port] || 853
+          errors << {path: "upstream.forwarders[#{i}].port", message: "must be an integer"} unless port.is_a?(Integer)
+          profile = (fwd[:profile] || "strict").to_sym
+          unless %i[strict opportunistic].include?(profile)
+            errors << {path: "upstream.forwarders[#{i}].profile", message: "must be one of [\"strict\", \"opportunistic\"]"}
+          end
+          auth_name = fwd[:auth_name]&.to_s
+          auth_name = nil if auth_name&.empty?
+          spki_pins = Array(fwd[:spki_pins]).map(&:to_s).freeze
+          ca_file = fwd[:ca_file]&.to_s
+          ca_file = nil if ca_file&.empty?
+          if profile == :strict && auth_name.nil? && spki_pins.empty?
+            errors << {path: "upstream.forwarders[#{i}]", message: "strict profile requires auth_name or spki_pins"}
+          end
+          if ca_file && !File.exist?(ca_file)
+            errors << {path: "upstream.forwarders[#{i}].ca_file", message: "file not found: #{ca_file}"}
+          end
+          Forwarder.new(address: address, port: port, auth_name: auth_name, spki_pins: spki_pins, profile: profile, ca_file: ca_file)
         end
 
         # Build the DNSSEC config. Validation is OFF unless `dnssec.trust_anchor`
@@ -196,7 +273,38 @@ module Carbuncle
           specs = []
           Array(listen_block[:udp] || []).each { |entry| specs.concat(parse_listen_entry(:udp, entry)) }
           Array(listen_block[:tcp] || []).each { |entry| specs.concat(parse_listen_entry(:tcp, entry)) }
+          # Phase 5 DoT (ADR-047): :dot listeners. The TLS cert/key live in a
+          # single `listen.tls` block shared by every :dot listener; attach it to
+          # each spec so the engine can build the server SSLContext.
+          dot_entries = Array(listen_block[:dot] || [])
+          unless dot_entries.empty?
+            tls = build_dot_tls(listen_block[:tls])
+            dot_entries.each do |entry|
+              parse_listen_entry(:dot, entry).each { |s| specs << s.merge(tls: tls) }
+            end
+          end
           specs.empty? ? [{transport: :udp, host: "127.0.0.1", port: 5353}, {transport: :tcp, host: "127.0.0.1", port: 5353}] : specs
+        end
+
+        # Phase 5 DoT (ADR-047). Validate the single shared `listen.tls` block.
+        # Required (with existing files) whenever any `listen.dot` entry is set.
+        def self.build_dot_tls(tls_block)
+          tls_block ||= {}
+          errors = []
+          cert = tls_block[:cert_path]&.to_s
+          key = tls_block[:key_path]&.to_s
+          if cert.nil? || cert.empty?
+            errors << {path: "listen.tls.cert_path", message: "required when listen.dot is set"}
+          elsif !File.exist?(cert)
+            errors << {path: "listen.tls.cert_path", message: "file not found: #{cert}"}
+          end
+          if key.nil? || key.empty?
+            errors << {path: "listen.tls.key_path", message: "required when listen.dot is set"}
+          elsif !File.exist?(key)
+            errors << {path: "listen.tls.key_path", message: "file not found: #{key}"}
+          end
+          raise ValidationError.new(errors) unless errors.empty?
+          {cert_path: cert, key_path: key}
         end
 
         def self.parse_listen_entry(transport, entry)

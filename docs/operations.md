@@ -148,6 +148,13 @@ WantedBy=multi-user.target
 ポイント:
 - **port 53 を bind するなら** `ExecStart` の listen を 53 にし、`CAP_NET_BIND_SERVICE`
   でそれだけを許可 (root では動かさない)。dev では 5353 を使うので capability 不要。
+- **DoT リスナ (853、Phase 5 / RFC 7858)** を有効にする場合も 853 は特権ポートなので
+  同じく `CAP_NET_BIND_SERVICE` で足りる (`AmbientCapabilities` に追加は不要、既に許可済)。
+  cert/key は `carbuncle` ユーザが読める必要がある — 例:
+  `install -o carbuncle -g carbuncle -m 600 dot.key /etc/carbuncle/dot.key` と
+  `... -m644 dot.crt /etc/carbuncle/dot.crt`。`ReadOnlyPaths=/etc/carbuncle` 配下で可。
+  証明書は起動時に一度だけ読むので、更新したら `systemctl restart carbuncle-resolver`。
+  設定例は `docs/dot.md` / `docs/resolver.example.yaml`。
 - `SystemCallFilter=@system-service` で syscall を絞る。bind / sqlite3 が EPERM で
   落ちないことは P2-S2 spike (`spikes/phase2/p2_s2.md`、Phase 2 残作業) で auditctl 検証
   して `SystemCallFilter` を補完する想定。サンドボックスを足して落ちたら、まず

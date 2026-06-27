@@ -21,7 +21,14 @@ module Carbuncle
         :per_client_burst,
         :per_ns_inflight,
         :upstream_timeout_ms,
-        :total_resolve_timeout_ms
+        :total_resolve_timeout_ms,
+        # Phase 5 DoT (RFC 7858). All overridable via the `limits:` YAML block.
+        :dot_handshake_timeout_ms,
+        :dot_idle_timeout_ms,
+        :dot_max_conns_per_upstream,
+        :dot_listener_handshake_timeout_ms,
+        :dot_max_concurrent_handshakes,
+        :dot_max_connections
       )
 
       LIMITS_V0 = Limits.new(
@@ -48,7 +55,14 @@ module Carbuncle
         # 5s cut them off before :done, so the answer was never cached and they
         # stayed permanently unresolvable. Raised to 15s as a stopgap until
         # delegation/NS caching lands (see .claude/plans/delegation-cache.md).
-        total_resolve_timeout_ms: 15000
+        total_resolve_timeout_ms: 15000,
+        # Phase 5 DoT (RFC 7858) defaults.
+        dot_handshake_timeout_ms: 3000,         # upstream TLS handshake bound
+        dot_idle_timeout_ms: 15000,             # pooled connection idle expiry (Fiber)
+        dot_max_conns_per_upstream: 2,          # pool cap per (address, port)
+        dot_listener_handshake_timeout_ms: 3000, # inbound handshake deadline
+        dot_max_concurrent_handshakes: 64,      # in-progress inbound handshakes per listener
+        dot_max_connections: 512                # established inbound DoT conns per listener
       ).freeze
     end
   end
