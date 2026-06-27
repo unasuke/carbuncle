@@ -352,7 +352,7 @@ bundle exec exe/carbuncle-telemetry --db /var/lib/carbuncle/stats.db \
 
 Phase 2 の完了基準には「家庭内 LAN で secondary DNS として 7 日連続稼働、再起動 0、
 SERVFAIL < 0.1%、SQLite < 1 GB」が含まれる (spec §2.5)。観測ログ・incident・最終
-SQLite サイズ実測は `docs/phase2-dogfood.md` に記録する (運用後に確定)。
+SQLite サイズ実測は `運用ログ (非公開)` に記録する (運用後に確定)。
 
 ---
 

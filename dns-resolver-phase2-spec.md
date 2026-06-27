@@ -24,7 +24,7 @@ design doc §10 Phase 2 を細分化:
 | G5. control/openapi.yaml 初版 | IPC + telemetry スキーマを openapi.yaml で凍結し contract_version=1 を発行 | `control/openapi.yaml` + `control/schema/v1.sql` が存在し、test/control/ で実装との一致を検証 |
 | G6. systemd unit + サンドボックス | `deploy/systemd/carbuncle-resolver.service` + 専用 UID `carbuncle` + capability drop (CAP_NET_BIND_SERVICE のみ) + ProtectSystem/ProtectHome/PrivateTmp/NoNewPrivileges | unit ファイル同梱、README に手動セットアップ手順 |
 | G7. resolver 単体の docker image | resolver の Dockerfile を整備し、`compose.yml` で立ち上げ可能 (Phase 2 では resolver のみ。carbuncle-web 同梱は Phase 2.5) | `docker compose up resolver` で動く |
-| G8. **家庭内 secondary DNS として 1 週間運用** | resolver をルータの secondary DNS に登録し、再起動 0 回 / 7 日連続稼働 / SERVFAIL < 0.1% | dogfooding ログを `docs/phase2-dogfood.md` に記録 |
+| G8. **家庭内 secondary DNS として 1 週間運用** | resolver をルータの secondary DNS に登録し、再起動 0 回 / 7 日連続稼働 / SERVFAIL < 0.1% | dogfooding ログを `運用ログ (非公開)` に記録 |
 
 「最初の実用マイルストーン」が完了の核。`carbuncle-web` の Web UI 初版作成は **Phase 2.5 マイルストーン**で別 spec を起こす (Q11 確定)。Phase 1 後続作業 (conformance / Knot / Steep strict / P1-S1〜S5 / ADR-016〜022) は **Phase 1.5 spec** で先行クローズ (Q10 確定)。
 
@@ -38,12 +38,12 @@ design doc §10 Phase 2 を細分化:
 2. `bundle exec rake standard` clean
 3. `bundle exec rake steep` clean (**Phase 1.5 で strict 化を試行 → 249 errors を観測、Phase 1.5 後続 4 PR に再延期**。Phase 2 中は **lenient + `:information` 降格を維持**。Phase 1.5 spec §6.8 / `Steepfile` 冒頭 docstring 参照)
 4. `bundle exec rake control:smoke` が 6 メソッドすべて 200 相当の正常応答を返す
-5. **手動運用 (Q13 / Q27 確定)**: 家庭内 LAN で resolver を secondary DNS に設定 → 7 日間連続稼働、再起動 0 回、SERVFAIL 率 < 0.1%、**SQLite ファイルサイズ < 1 GB** (30 日 retention 適用後の予測値、実測値は `docs/phase2-dogfood.md` に記録)
+5. **手動運用 (Q13 / Q27 確定)**: 家庭内 LAN で resolver を secondary DNS に設定 → 7 日間連続稼働、再起動 0 回、SERVFAIL 率 < 0.1%、**SQLite ファイルサイズ < 1 GB** (30 日 retention 適用後の予測値、実測値は `運用ログ (非公開)` に記録)
 6. `deploy/systemd/carbuncle-resolver.service` で systemd 起動 + `journalctl -u carbuncle-resolver` で JSON ログ確認
 7. `control/openapi.yaml` と `control/schema/v1.sql` が確定し、`contract_version = 1` が meta テーブルと engine_info に出る
 8. P2-S1 (sqlite3 Ractor) / P2-S2 (systemd サンドボックス) スパイクのレポートが揃う
 9. design doc に Phase 2 で起こすべき ADR (ADR-023〜026) が反映されている
-10. `docs/phase2-dogfood.md` に dogfood ログ + 起こった incident と対応が記録される
+10. `運用ログ (非公開)` に dogfood ログ + 起こった incident と対応が記録される
 
 完了基準に **載せない** もの:
 - Phase 1.5 spec の項目 (conformance / Knot / Steep strict / P1-S1〜S5 / ADR-016〜022) — Phase 2 着手の **前提条件**
@@ -69,7 +69,7 @@ design doc §10 Phase 2 を細分化:
 - `compose.yml` (resolver 単体起動。carbuncle-web は Phase 2.5 で追加)
 - resolver の Dockerfile (debian-slim ベース、Q9 確定)
 - スパイク P2-S1 (sqlite3 Ractor 互換性) + P2-S2 (systemd サンドボックス syscall フィルタ)
-- 7 日間家庭内 dogfooding + `docs/phase2-dogfood.md`
+- 7 日間家庭内 dogfooding + `運用ログ (非公開)`
 
 ### out-of-scope
 
@@ -140,7 +140,7 @@ design doc §10 Phase 2 を細分化:
 | `docs/telemetry-schema.md` | telemetry SQLite の使い方、列挙値、SQLite クエリ例、retention/partition の注意 |
 | `docs/control-plane.md` | IPC エンドポイントの使い方、token の場所、socat / Ruby ベースの呼び出し例 |
 | `docs/operations.md` | systemd unit インストール手順、`carbuncle` ユーザ作成、ログ確認、トラブルシュート |
-| `docs/phase2-dogfood.md` | 7 日 dogfooding 中の incident と対応の記録 (完了時に最終版) |
+| `運用ログ (非公開)` | 7 日 dogfooding 中の incident と対応の記録 (完了時に最終版) |
 
 #### RBS (`sig/`)
 
@@ -693,7 +693,7 @@ design doc §10 は Phase 2 を「1〜2 週間」と見積もる。Phase 1.5 が
 |----|----------|
 | 1 | P2-S1 (sqlite3 Ractor) 先行 → TelemetryDB 実装 + partition + retention + provisional rollup + query.* event |
 | 2 | Control Plane 残 3 メソッド + token 認証 + `control/openapi.yaml` + `control/schema/v1.sql` 凍結 + Dockerfile + `compose.yml` |
-| 3 | systemd unit + **P2-S2 spike (auditctl で NG syscall 抽出 → SystemCallFilter 補完)** + 家庭内 dogfooding 開始 (実装作業と並行で 7 日連続稼働を観測) + `docs/phase2-dogfood.md` |
+| 3 | systemd unit + **P2-S2 spike (auditctl で NG syscall 抽出 → SystemCallFilter 補完)** + 家庭内 dogfooding 開始 (実装作業と並行で 7 日連続稼働を観測) + `運用ログ (非公開)` |
 
 dogfooding 期間中に incident が出たら隔週 Phase 2 を伸ばす。Phase 2 完了後すぐに **Phase 2.5 spec** (carbuncle-web 初版) を起案 → 着手。
 
@@ -762,7 +762,7 @@ deploy / exe:
 - [x] `docs/telemetry-schema.md` — telemetry 有効化 / ファイル構成 / read-only 読み出し / 運用クエリ集 / retention / backup。列挙値・互換性は `control/schema/README.md` を正典として参照 (重複なし)
 - [x] `docs/control-plane.md` — エンドポイント / Bearer token 認証 / 6 メソッド概要 / socat + Ruby 呼び出し例 / set_config hot-reload / エラーコード / トラブルシュート。スキーマは `control/openapi.yaml` を正典として参照
 - [x] `docs/operations.md` — Docker compose / systemd unit (sysusers + tmpfiles + service) / 設定ファイル / ログ確認 (journald + jq) / 動作確認 / トラブルシュート。**systemd unit ファイル自体は未 commit のため先行ドキュメント化 (状態注記あり)**
-- [ ] `docs/phase2-dogfood.md` — 7 日 dogfooding ログ、incident、最終 SQLite サイズ実測
+- [ ] `運用ログ (非公開)` — 7 日 dogfooding ログ、incident、最終 SQLite サイズ実測
 
 ADR (design doc 更新):
 - [x] ADR-023 (retention sweep = Telemetry Ractor 内 Thread) — Q1 (2026-05-24)
@@ -780,7 +780,7 @@ ADR (design doc 更新):
 - [x] §2.7 contract_version=1 が meta + engine_info に出る (Shared::Contract::VERSION = 1、TelemetryDB が meta テーブルに、ControlPlaneRactor が engine_info JSON-RPC レスポンスに含める)
 - [ ] §2.8 P2-S1 / P2-S2 スパイクレポート
 - [x] §2.9 ADR-023〜026 design doc 反映 (design doc §13 に ADR-023 / ADR-024 / ADR-025 / ADR-026 を確認)
-- [ ] §2.10 `docs/phase2-dogfood.md` 完成
+- [ ] §2.10 `運用ログ (非公開)` 完成
 
 ### Updates
 
@@ -799,12 +799,12 @@ ADR (design doc 更新):
 - **2026-05-28** **G2 query.* events 完了** (plan `.claude/plans/fluffy-sniffing-candy.md`): Listener に `emit_query_event(tel, name, level, **payload)` helper を追加し、4 event を emit。`query.received` (debug、decode 成功後 + Iterator dispatch 手前、qname は `query_log == :full` のときのみ §9.3.9)、`query.rate_limited` (info、rate_limit hit 直後、payload は client_addr のみ qname なし)、`query.resolved` (info、allow decision、`query_log == :blocked_only` のとき skip)、`query.blocked` (info、`block_*` + `refused` decision を集約、cache/latency_ms は payload に含めない)。emit 順序は response 送信 → query.* event → record_query。**`decision: "refused"` (FORMERR/SERVFAIL) は query.blocked に集約**、`Wire::DecodeError` は Phase 1 通り silently drop (event なし)、rate_limit hit 時は decode 前なので query.received は出さない。Gating は cache.* と同じ案 A。`test/engines/ractor/test_listener_events.rb` 6 ケース (spy Ractor + 各 test 直書きダミー Iterator + UDPSocket)、`test_telemetry_query_events.rb` に `query.blocked` event が SQLite row を増やさない regression 1 ケース追加。Phase 2 spec §6.2 表本体は当初設計の凍結記録として不変更。`rake test` 145 runs / 443 assertions / 0 failures、`rake standard` clean、`rake steep` 0 errors。**iterator.upstream_query / fetch_limiter.* event のみ Phase 2 後続 PR に延期**。
 - **2026-05-30** **G2 iterator.upstream_query event 完了** (plan `.claude/plans/amber-drifting-heron.md`): Iterator の `run_state_machine` `:query_ns` 分岐、fetch slot acquire 後・`udp_send_recv` 直前に inline emit を追加。payload は §6.2 表通り 5 key (`ns_addr` は IP のみ・port なし / `qname_intermediate` は `Pure::Iterative.outgoing_question(state)` 由来の clean lowercase / `qtype` は outgoing 値 = QMin 中間段 NS / 最終段は client qtype / `depth` `sidequery_budget_remaining` は state そのまま)。粒度は「送信試行ごと」(timeout / txid mismatch で失敗する hop も emit、addr-less candidate と total_resolve_timeout 超過は emit なし)。qname privacy ガードなし (§6.2 表に注記なし、debug 限定で production JSON ログ・SQLite 共に出ない)。Gating は案 A、production コード変更は iterator.rb 1 箇所のみ (Engine は既に `Iterator.spawn(telemetry:)` で配線済み、RBS は `run_state_machine` が未記載 + `outgoing_question` 型付け済みで無変更、openapi.yaml は telemetry event 非記載で無変更)。`test/engines/ractor/test_iterator_events.rb` 4 ケース (intermediate qtype=NS payload / final qtype=A 成功 + A answer / dead候補`127.0.0.2:65535` + `upstream_timeout_ms: 200` で budget `[32, 31]` 減 + ns_addr `["127.0.0.2", "127.0.0.1"]` 識別 / telemetry nil でクラッシュしない)。spy receiver Ractor + main を listener として register する方式。SQLite 非汚染の regression テストは追加なし (query.* で同経路を実証済み + `:event` は構造上 `:db_write` に到達不能)。`rake test` 149 runs / 465 assertions / 0 failures / 1 skip (既存 Knot)、`rake standard` clean、`rake steep` 0 errors。**残るは fetch_limiter.* (queued / released) のみ**、FetchLimiter Ractor に telemetry 引数追加が必要なため別 PR に延期。
 - **2026-05-31** **G2 fetch_limiter.* event 完了 → G2 (Telemetry イベント拡充) 全完了** (plan `.claude/plans/merry-crafting-newell.md`): FetchLimiter に `spawn(limit:, telemetry: nil)` を追加し block へ `tel` を受け渡し、inline emit 2 箇所を追加。`fetch_limiter.queued` (debug) は `:acquire` で slot 満杯のため待ち行列入りした直後に emit、payload は `{ns_addr, queue_depth_at_event}` (`queue_depth_at_event` = requester 追加後の `waiters[addr].size`、per-addr 待ち行列長)。`fetch_limiter.released` (debug) は `:release` 分岐の先頭で**無条件** emit (`counts[addr]` が 0 でも待機者ゼロでも 1 回、payload `{ns_addr}`)。**`ns_addr` は IP のみ (port なし)** — FetchLimiter が受け取る addr は iterator.rb の `unwrap_addr(addr).first.to_s` = `addr.ip.to_s` であり port を含まないため (iterator.upstream_query の ns_addr と同一値)。**Iterator の ensure 例外パス (`iterator.rb` ensure) が投げる :release も released を emit** するが、正常フローでは `acquired_addrs.delete` 済みで二重 release は起きず、FetchLimiter 側では出所を区別しない。Gating は案 A (JsonLogger filter のみ、debug は production info で drop)、§6.2 表本体は凍結のまま (clarification は本ログのみ)。production コード変更は `fetch_limiter.rb` (emit + docstring + `@param`) と `engine.rb` (`FetchLimiter.spawn(telemetry:)` 配線) の 2 箇所、RBS は `fetch_limiter` 型定義が元々無く無変更、openapi.yaml は telemetry event 非記載で無変更。`test/engines/ractor/test_fetch_limiter_events.rb` 4 ケース (queued depth 1→2 増加 + 即時付与で queued 非発火の負 assertion / release 待機者ありで released / release 待機者なし counts 1→0 でも released / telemetry nil 非クラッシュ)、spy receiver Ractor + `Ractor.current` requester + `[:granted]` 明示 drain。SQLite 非汚染 regression は `:event` が構造上 `:db_write`/`:record_query` に到達不能なため追加なし。`rake test` 153 runs / 474 assertions / 0 failures / 1 skip (既存 Knot)、`rake standard` clean、`rake steep` 0 errors。
-- **2026-06-05** **`docs/phase2-dogfood.md` scaffold 作成**: `phase1-perf.md` の TODO プレースホルダー方式で、運用環境 / セットアップ / 完了基準表 (§2.5 の 4 基準: 7 日連続 / 再起動 0 / SERVFAIL < 0.1% / SQLite < 1 GB と測定コマンド) / 日次観測ログ (Day 1〜7 表) / incident ログ (P2-S2 syscall 知見の受け皿) / 最終 SQLite サイズ実測 / 観察 / Phase 2.5・3 申し送り の枠を用意。冒頭に「運用前 (scaffold)」注記。**実データは dogfooding 開始〜終了で埋める**ため §12 doc チェックリストと §2.5 / §2.10 は `[ ]` のまま。コード作業はこれで完了、以降は実機 dogfooding フェーズ。
+- **2026-06-05** **`運用ログ (非公開)` scaffold 作成**: `phase1-perf.md` の TODO プレースホルダー方式で、運用環境 / セットアップ / 完了基準表 (§2.5 の 4 基準: 7 日連続 / 再起動 0 / SERVFAIL < 0.1% / SQLite < 1 GB と測定コマンド) / 日次観測ログ (Day 1〜7 表) / incident ログ (P2-S2 syscall 知見の受け皿) / 最終 SQLite サイズ実測 / 観察 / Phase 2.5・3 申し送り の枠を用意。冒頭に「運用前 (scaffold)」注記。**実データは dogfooding 開始〜終了で埋める**ため §12 doc チェックリストと §2.5 / §2.10 は `[ ]` のまま。コード作業はこれで完了、以降は実機 dogfooding フェーズ。
 - **2026-06-05** **`rake control:smoke` 作成 (§2.4)**: `test/control/smoke_runner.rb` (`ControlSmokeRunner.run!`、`e2e:dig` ランナーの module_function + abort パターン踏襲) と Rakefile の `control:smoke` namespace task を追加。Engine 全体ではなく ControlPlaneRactor を **単体 spawn** (policy_gate / cache / telemetry を nil — 各ハンドラは nil-safe で success payload を返す) し、throwaway UDS (`Dir.tmpdir`) + 自動生成 token で 6 メソッド (engine_info / stats / get_config / reload_policy / flush_cache / set_config) を Bearer auth 経由で叩いて全て `result` を返すことを検証。ディスパッチャが 1 接続 1 リクエスト (応答後 conn.close) のため各メソッドで再接続。加えて不正 token で `-32001 unauthorized` が返ることも確認。set_config は CONFIG_SNAPSHOT をそのまま送り deep-diff 空 → `accepted, applied: []`。`e2e:dig` / `conformance:knot` 同様 default task には含めない (socket/Ractor を張るため別 task)。`rake control:smoke` green、`rake standard` clean。
-- **2026-06-05** **spec bookkeeping 掃除**: §12 テストチェックリストの重複 `[ ]` 4 行 (`test_telemetry_query_events` / `test_openapi_contract` / `test_set_config` / `test_token_auth` — いずれも上部で `[x]` 済み) を削除し、未記録だった `test/shared/test_config.rb` を追加。§2.9 (ADR-023〜026 design doc 反映) は design doc §13 に 4 件すべて存在することを確認し `[x]` 化。コード変更なし。残る未完は実機系 (§2.5 dogfooding / §2.6 systemd+journalctl / §2.8 P2-S2 spike / §2.10 phase2-dogfood.md)、optional の `test/integration/test_systemd_unit.rb`、最終ゲート §2.1〜2.4 のみ。
+- **2026-06-05** **spec bookkeeping 掃除**: §12 テストチェックリストの重複 `[ ]` 4 行 (`test_telemetry_query_events` / `test_openapi_contract` / `test_set_config` / `test_token_auth` — いずれも上部で `[x]` 済み) を削除し、未記録だった `test/shared/test_config.rb` を追加。§2.9 (ADR-023〜026 design doc 反映) は design doc §13 に 4 件すべて存在することを確認し `[x]` 化。コード変更なし。残る未完は実機系 (§2.5 dogfooding / §2.6 systemd+journalctl / §2.8 P2-S2 spike / §2.10 運用ログ (非公開))、optional の `test/integration/test_systemd_unit.rb`、最終ゲート §2.1〜2.4 のみ。
 - **2026-06-05** **`exe/carbuncle-resolver --write-token PATH` 追加**: spec §112 の「起動時 token を所定パスに書き出す」を、書き出し先 (`control_token_file`) の override として実装。CLI フラグ → `overrides[:control_token_file]` → `Config.build` → `Engine#start` の `generate_and_write_control_token` が既に config.control_token_file へ mode 0640 で書く既存経路に流すだけ (Engine 側は無変更)。YAML `control.token_file` より優先。exe は steep 非対象・既存テストなしのため、依存する override 契約を `test/shared/test_config.rb` 4 ケース (default nil / YAML / override 優先 / override 単独) で新規担保。フラグ登録は `--help` で目視確認 (exit 0)。`docs/control-plane.md` §2 と `docs/operations.md` §4 に追記。`rake test` 157 runs / 478 assertions / 0 failures / 1 skip、`rake standard` clean、`rake steep` 0 errors。**deploy/exe ブロック完了** (残るは実機検証 §2.6 / P2-S2 spike / dogfood)。
 - **2026-06-04** **systemd unit 3 ファイル作成**: `deploy/systemd/carbuncle-resolver.service` / `.sysusers` / `.tmpfiles` を spec §6.5 の凍結内容で作成。`.service` は capability drop (`CAP_NET_BIND_SERVICE` のみ) + サンドボックス (`ProtectSystem=strict` / `SystemCallFilter=@system-service` / `RestrictAddressFamilies` 等) + `RuntimeDirectory`/`StateDirectory`。`.sysusers` は `carbuncle` システムユーザ、`.tmpfiles` は `/run/carbuncle` (0750、group `carbuncle-web` で web から socket/token を読める、group が無ければ `carbuncle` に変える旨をコメント)。`systemd-analyze verify` はディレクティブ妥当性 OK (dev 環境ではバイナリ未インストールの警告のみ)。`docs/operations.md` の「未 commit」状態注記を「同梱済み」に更新。残 deploy/exe は `exe/carbuncle-resolver --write-token PATH` のみ、実機検証 (§2.6) と P2-S2 サンドボックス syscall 検証は別途。
-- **2026-06-03** **運用ドキュメント 3 本作成**: `docs/telemetry-schema.md` (telemetry SQLite 運用ガイド — 有効化条件 `telemetry.db_path` / WAL サイドカー / read-only 読み出し / 運用クエリ集 / retention sweep / backup)、`docs/control-plane.md` (control plane 運用ガイド — UDS socket + Bearer token 認証フロー / 6 メソッド概要 / socat + Ruby 呼び出し例 / set_config の hot-reload vs restart_required / エラーコード / トラブルシュート)、`docs/operations.md` (デプロイ運用ガイド — Docker compose / systemd unit 3 種 / 設定ファイル / journald + jq ログ確認 / 動作確認 / トラブルシュート)。3 本とも **重複を避け**、列挙値・後方互換は `control/schema/README.md`、IPC スキーマは `control/openapi.yaml` を正典として参照する構成。`operations.md` は `deploy/systemd/*` unit ファイルが未 commit のため spec §6.5 の凍結内容を先行ドキュメント化し、冒頭に状態注記を付与。既存 `docs/` (ractor-engine.md / phase1-perf.md / security-tracking.md) と相互リンク。残ドキュメントは `docs/phase2-dogfood.md` (7 日運用後に実データで確定) のみ。
+- **2026-06-03** **運用ドキュメント 3 本作成**: `docs/telemetry-schema.md` (telemetry SQLite 運用ガイド — 有効化条件 `telemetry.db_path` / WAL サイドカー / read-only 読み出し / 運用クエリ集 / retention sweep / backup)、`docs/control-plane.md` (control plane 運用ガイド — UDS socket + Bearer token 認証フロー / 6 メソッド概要 / socat + Ruby 呼び出し例 / set_config の hot-reload vs restart_required / エラーコード / トラブルシュート)、`docs/operations.md` (デプロイ運用ガイド — Docker compose / systemd unit 3 種 / 設定ファイル / journald + jq ログ確認 / 動作確認 / トラブルシュート)。3 本とも **重複を避け**、列挙値・後方互換は `control/schema/README.md`、IPC スキーマは `control/openapi.yaml` を正典として参照する構成。`operations.md` は `deploy/systemd/*` unit ファイルが未 commit のため spec §6.5 の凍結内容を先行ドキュメント化し、冒頭に状態注記を付与。既存 `docs/` (ractor-engine.md / phase1-perf.md / security-tracking.md) と相互リンク。残ドキュメントは `運用ログ (非公開)` (7 日運用後に実データで確定) のみ。
 - **2026-06-06** **P2-S2 spike 着手 (足場)**: `spikes/phase2/p2_s2.md` (レポート scaffold) + `scripts/p2_s2_syscall_audit.sh` を作成。`p2_s1.md` の体裁に倣い、検証環境 / 対象ユニットの sandbox 指定 / ワークロード別の要求 syscall 群と `@system-service` 充足見込み表 / Pi 実機手順 (ハード化ユニット起動 → 全経路ワークロード発火 → SECCOMP 拒否回収) / 結果表 (TODO) / 判定を用意。**実機未実施** (実 systemd + audit subsystem を要するため Pi で回す)。要注意点を 2 つ明記: (1) **`MemoryDenyWriteExecute=yes` は Ruby YJIT と両立しない** (W→X ページ書換が EPERM)、+PRISM のみで YJIT 無効を実機で確認すること、(2) **`clone3`** が古い systemd の `@system-service` セットに含まれず Ractor の pthread 生成が EPERM になりうる最優先確認点。スクリプトは auditd (`ausearch`/`ausyscall`、spec が指す auditctl 経路) と auditd 無し環境の `journalctl -k` SECCOMP 監査の両経路をフォールバックで試し、拒否 syscall 番号を名前解決して出力。`bash -n` 構文 OK。SECCOMP 拒否があれば追加 `SystemCallFilter=` 行で最小補完 → 0 件まで反復し、結果と最終フィルタを表に記入する運用。
 
 ---

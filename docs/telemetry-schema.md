@@ -216,7 +216,7 @@ secure% = dnssec_secure / (dnssec_secure + dnssec_insecure + dnssec_bogus + dnss
   `meta` は削除されない。
 - `telemetry.retention_days` を縮めると、次の sweep で古い partition が黙って消える。
   リーダーは partition の欠落を許容すること。
-- 30 日 retention での想定 SQLite サイズは < 1 GB (実測値は `docs/phase2-dogfood.md`
+- 30 日 retention での想定 SQLite サイズは < 1 GB (実測値は `運用ログ (非公開)`
   に記録予定)。これを大きく超える場合は `query_log` が `full` になっていないか、
   retention が長すぎないかを疑う。
 
