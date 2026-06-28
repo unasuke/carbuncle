@@ -1,7 +1,8 @@
 # Phase 1.5 spec §6.3 — Knot DNS authoritative fixture for conformance tests.
-# Tag is pinned per ADR-019 candidate / Q17 (cznic/knot:3.4.4). Renovate
-# /Dependabot auto-PRs are intentionally NOT configured; bumps go through a
-# manual PR after reviewing upstream changelog.
+# Tag tracks the 3.4 line per ADR-019 candidate / Q17 (cznic/knot:3.4 — the
+# upstream `3.4` floating minor tag; cznic/knot has no 3.4.4 patch tag). Renovate
+# /Dependabot auto-PRs are intentionally NOT configured; minor-line bumps go
+# through a manual PR after reviewing upstream changelog.
 #
 # The container hosts three zones (root / com. / example.com.) on a single
 # listener (port 53053 outside, 53 inside). The same compose graph drives both
@@ -10,7 +11,7 @@
 # enabled in Phase 4 (see knot.conf comment).
 services:
   knot:
-    image: cznic/knot:3.4.4
+    image: cznic/knot:3.4
     command: ["knotd", "-c", "/etc/knot/knot.conf"]
     volumes:
       - ./knot.conf:/etc/knot/knot.conf:ro

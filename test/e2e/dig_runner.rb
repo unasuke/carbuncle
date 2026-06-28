@@ -175,7 +175,15 @@ module E2EDigRunner
         case action.first
         when :cache_lookup
           entry = @cache.get(action[1], now: monotonic)
-          state = Carbuncle::Resolver::Pure::Iterative.apply_cache_hit(state, entry)
+          state = Carbuncle::Resolver::Pure::Iterative.apply_cache_hit(state, entry, monotonic)
+        when :delegation_lookup
+          deleg = Carbuncle::Resolver::Pure::Cache.closest_delegation(
+            @cache, qname: action[1], qclass: Carbuncle::Resolver::Pure::Wire::CLASS_IN, now: monotonic
+          )
+          state = Carbuncle::Resolver::Pure::Iterative.apply_delegation(state, deleg)
+        when :cache_put
+          send :cache_ns_rrset, action[1], action[2]
+          state = Carbuncle::Resolver::Pure::Iterative.apply_cache_put_done(state)
         when :now
           state = Carbuncle::Resolver::Pure::Iterative.apply_clock(state, monotonic)
         when :random_bytes
