@@ -849,9 +849,16 @@ module Carbuncle
           if remaining < 0
             return settle(state, :fail, :servfail)
           end
-          # Mark current NS as tried; if more candidates remain, retry; else fail.
-          current = state.current_ns_candidates.find { |c| c.addr == state.inflight_addr }
-          new_tried = current ? (state.tried_ns + [current]).freeze : state.tried_ns
+          # Mark EVERY candidate sharing the just-queried address as tried — not
+          # just the first match. Multiple NS names in one delegation commonly
+          # resolve to the same IP (e.g. ns / ns2.namedserver.net share an
+          # address). Matching only the first candidate by addr can mark a
+          # different (already-tried) candidate than the one actually queried,
+          # leaving the in-flight candidate untried; pick_candidate then reselects
+          # the same failing IP forever and never advances to the remaining
+          # glueless NS names, ending in a total-timeout SERVFAIL.
+          same_addr = state.inflight_addr ? state.current_ns_candidates.select { |c| c.addr == state.inflight_addr } : []
+          new_tried = same_addr.empty? ? state.tried_ns : (state.tried_ns + same_addr).freeze
           if state.current_ns_candidates.any? { |c| !new_tried.include?(c) }
             state.with(
               tried_ns: new_tried,

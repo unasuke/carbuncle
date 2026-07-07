@@ -138,4 +138,38 @@ class TestIterativeSidequery < Minitest::Test
     assert_equal :failed, state.phase
     assert_equal :servfail, state.final
   end
+
+  # Regression (www.at-elise.com): a delegation's NS names commonly resolve to
+  # overlapping addresses (ns / ns2 sharing an IP). A REFUSED (or timeout) from
+  # that shared IP must mark EVERY candidate holding it as tried and advance to
+  # the next distinct server — not reselect the same IP forever until the total
+  # resolve deadline SERVFAILs. Two names at X (one REFUSED) + one at Y must fail
+  # over to Y and succeed.
+  def resolved_ns(name, addr, zone)
+    I::NSCandidate.new(name: name, addr: IPAddr.new(addr).freeze, ttl: 3600, zone_cut: zone)
+  end
+
+  def test_shared_address_refused_fails_over_to_distinct_server
+    zone = "example.com."
+    candidates = [
+      resolved_ns("ns.example.net.", "192.0.2.10", zone),
+      resolved_ns("ns2.example.net.", "192.0.2.10", zone), # same IP as ns.
+      resolved_ns("ns6.example.jp.", "192.0.2.20", zone)   # the one that works
+    ]
+    state = primed("www.example.com.", candidates: candidates)
+    assert_equal "192.0.2.10", state.inflight_addr.to_s, "first query goes to the shared IP"
+
+    # REFUSED from the shared IP.
+    state = apply(state, mkmsg(state, rcode: W::RCODE[:refused]))
+    refute_equal :failed, state.phase, "one REFUSED must not fail the whole resolution"
+    state = reprime(state, 2.0)
+    assert_equal "192.0.2.20", state.inflight_addr.to_s,
+      "must advance to the distinct server, not loop on the shared IP"
+
+    # The working server answers.
+    a = W::RR::A.new(name: "www.example.com.", ttl: 300, addr: IPAddr.new("198.51.100.7").freeze)
+    state = apply(state, mkmsg(state, answers: [a], aa: 1))
+    assert_equal :done, state.phase
+    assert_equal "198.51.100.7", state.final.answers.first.addr.to_s
+  end
 end
