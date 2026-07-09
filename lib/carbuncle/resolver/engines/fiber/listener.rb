@@ -141,12 +141,8 @@ module Carbuncle
           def respond_dot(conn, recv_at)
             ssl = OpenSSL::SSL::SSLSocket.new(conn, @tls_context)
             ssl.sync_close = true
-            return unless tls_accept(ssl)
-            client_addr = begin
-              conn.peeraddr[3]
-            rescue
-              nil
-            end
+            client_addr = peer_addr(conn)
+            return unless tls_accept(ssl, client_addr)
             deadline = monotonic + (@engine.limits.dot_listener_handshake_timeout_ms / 1000.0)
             len_bytes = ssl_read_n(ssl, 2, deadline)
             return if len_bytes.nil?
@@ -172,21 +168,56 @@ module Carbuncle
 
           # Cooperative TLS handshake bounded by dot_listener_handshake_timeout_ms;
           # returns false on timeout / TLS error (the connection is dropped).
-          def tls_accept(ssl)
+          # Emits listener.dot_handshake_ok/fail so inbound TLS problems (cert
+          # rollout mismatches, unsupported client versions, scanners) are visible
+          # instead of silently dropped. ADR-047 observability.
+          def tls_accept(ssl, client_addr = nil)
             deadline = monotonic + (@engine.limits.dot_listener_handshake_timeout_ms / 1000.0)
             io = ssl.to_io
             begin
               ssl.accept_nonblock
+              dot_listener_handshake_ok_event(client_addr, ssl)
               true
             rescue IO::WaitReadable
               r = deadline - monotonic
-              (r > 0 && io.wait_readable(r)) ? retry : false
+              if r > 0 && io.wait_readable(r)
+                retry
+              else
+                dot_listener_handshake_fail_event(client_addr, "timeout", nil)
+                false
+              end
             rescue IO::WaitWritable
               r = deadline - monotonic
-              (r > 0 && io.wait_writable(r)) ? retry : false
-            rescue OpenSSL::SSL::SSLError, SystemCallError
+              if r > 0 && io.wait_writable(r)
+                retry
+              else
+                dot_listener_handshake_fail_event(client_addr, "timeout", nil)
+                false
+              end
+            rescue OpenSSL::SSL::SSLError, SystemCallError => e
+              dot_listener_handshake_fail_event(client_addr, "tls_error", e)
               false
             end
+          end
+
+          def dot_listener_handshake_ok_event(client_addr, ssl)
+            @engine.log(:debug, "listener.dot_handshake_ok",
+              client_addr: client_addr, tls_version: ssl.ssl_version, cipher: ssl.cipher&.first)
+          end
+
+          def dot_listener_handshake_fail_event(client_addr, reason, error)
+            payload = {client_addr: client_addr, reason: reason}
+            if error
+              payload[:error_class] = error.class.name
+              payload[:message] = error.message
+            end
+            @engine.log(:info, "listener.dot_handshake_fail", **payload)
+          end
+
+          def peer_addr(conn)
+            conn.peeraddr[3]
+          rescue
+            nil
           end
 
           def ssl_write_framed(ssl, bytes)

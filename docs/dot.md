@@ -116,9 +116,64 @@ dig @127.0.0.1 +dnssec internetsociety.org   # 署名ゾーンは AD
 kdig +tls @127.0.0.1 example.com     # または dig +tls
 ```
 
+## 観測（構造化ログイベント）
+
+DoT のハンドシェイク／転送は失敗しても平文フォールバックせず、`send_recv` が
+`nil` を返して次の forwarder に進む（下りは接続をそのまま切る）。素の実装では
+この失敗が完全に握り潰され、本番で「なぜ forwarding が劣化したか」が見えない。
+そこで両エンジン共通で、失敗の瞬間に JSON ログイベントを出す。両エンジンとも
+`logging.level` でフィルタされる（`ok` 系は `debug`、失敗系は `warn`/`info`）。
+
+### 上り（フォワーディング）
+
+| event | level | 発火条件 | 主要 payload |
+|-------|-------|----------|--------------|
+| `iterator.dot_handshake_ok` | debug | TLS ハンドシェイク＋peer 検証成功 | `forwarder_addr` `port` `tls_version` `cipher` `profile` |
+| `iterator.dot_handshake_fail` | warn | 接続/ハンドシェイク/検証の失敗 | `forwarder_addr` `port` `profile` `reason` `error_class` `message` |
+| `iterator.dot_query_fail` | warn | ハンドシェイク後の read/write 失敗（接続断・短絡・timeout） | `forwarder_addr` `port` `reason` `error_class` |
+| `iterator.dot_all_failed` | warn | 全 forwarder が transport 失敗 → クライアントに SERVFAIL | `forwarders_tried` |
+
+`reason` の値: `connect`（TCP 接続失敗）/ `handshake_timeout` / `handshake`（TLS
+ハンドシェイク例外）/ `verify`（ホスト名・SPKI pin 検証失敗）。pin/auth_name の
+設定ミスは `reason=verify` として出るので、`iterator.dot_handshake_fail` を見れば
+到達性の問題（`connect`/`handshake_timeout`）と検証の問題（`verify`）を切り分けられる。
+`dot_query_fail` / `dot_all_failed` に qname は含めない（上流視点のイベント・PII なし）。
+
+### 下り（DoT リスナ）
+
+| event | level | 発火条件 | 主要 payload |
+|-------|-------|----------|--------------|
+| `listener.dot_handshake_ok` | debug | inbound TLS ハンドシェイク成功 | `client_addr` `tls_version` `cipher` |
+| `listener.dot_handshake_fail` | info | inbound ハンドシェイク timeout / TLS エラー | `client_addr` `reason` `error_class` `message` |
+
+`reason`: `timeout`（`dot_listener_handshake_timeout_ms` 超過）/ `tls_error`
+（証明書ロールアウトの不整合・非対応クライアントバージョン・平文スキャナ等）。
+`info` なのはスキャナ由来のノイズを `warn` に混ぜないため。
+
+### tail の例
+
+```sh
+# 上流 DoT の失敗だけ追う（reason で切り分け）
+journalctl -u carbuncle-resolver -f -o cat \
+  | jq -c 'select(.event|startswith("iterator.dot_"))'
+
+# inbound ハンドシェイク失敗のクライアント別集計（証明書更新直後の切り分け）
+journalctl -u carbuncle-resolver --since "-1h" -o cat \
+  | jq -r 'select(.event=="listener.dot_handshake_fail") | .payload.client_addr' \
+  | sort | uniq -c | sort -rn
+```
+
+`debug` の `*_handshake_ok` はネゴった `tls_version`/`cipher` を含むので、
+`logging.level: debug` に一時的に上げれば「実際にどの TLS バージョンで繋がって
+いるか」を確認できる。長期トレンド（時間別カウンタ）はこのイベント層の上に別途
+積む予定（現状は未実装）。
+
 ## トラブルシュート
 
 - **全クエリ SERVFAIL**: 上流到達性・`auth_name`/`spki_pins`/`ca_file` の検証失敗を疑う。
-  `logging.level: debug` で `iterator.forward_query` イベントを確認。
+  `iterator.dot_handshake_fail`（`warn`、常時出力）の `reason` で到達性（`connect`/
+  `handshake_timeout`）と検証（`verify`）を切り分ける。全滅時は `iterator.dot_all_failed`。
+  上記「観測」節を参照。
 - **DoT リスナに繋がらない**: cert/key のパス・権限、853 番の listen/開放を確認。
+  クライアント側の TLS 失敗は `listener.dot_handshake_fail`（`info`）に出る。
 - **証明書更新が反映されない**: サービス再起動が必要（起動時ロードのため）。

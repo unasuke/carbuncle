@@ -388,10 +388,11 @@ module Carbuncle
             begin
               fp = Carbuncle::Resolver::Shared::ForwarderPool.resolve(
                 forwarders: forwarders, client_query: query, dnssec: dnssec,
-                send_recv: ->(fwd, packet) { tls_send_recv(fwd, packet, limits.upstream_timeout_ms) }
+                send_recv: ->(fwd, packet) { tls_send_recv(fwd, packet, limits.upstream_timeout_ms, tel_r) }
               )
               if fp.nil?
                 tel_r << [:increment, :queries_servfail] if tel_r
+                dot_all_failed_event(tel_r, forwarders)
                 return [Pure::Iterative.fail_response_for_query(query, :servfail), {cache: "miss", upstream: nil}]
               end
               upstream_msg, fwd = fp
@@ -415,13 +416,18 @@ module Carbuncle
           # (length prefix stripped), or nil on connect/TLS/timeout/short-read.
           # Fresh connection per query in v1 (per-Iterator-Ractor pooling is a
           # fast-follow). The SSLContext is built inside this Ractor. ADR-045.
-          def self.tls_send_recv(forwarder, packet, timeout_ms)
+          def self.tls_send_recv(forwarder, packet, timeout_ms, tel_r = nil)
             deadline = monotonic + (timeout_ms / 1000.0)
             ctx = Carbuncle::Resolver::Shared::Tls.build_client_context(
               profile: forwarder.profile, auth_name: forwarder.auth_name,
               spki_pins: forwarder.spki_pins, ca_file: forwarder.ca_file
             )
-            sock = Socket.tcp(forwarder.address, forwarder.port, connect_timeout: timeout_ms / 1000.0)
+            sock = begin
+              Socket.tcp(forwarder.address, forwarder.port, connect_timeout: timeout_ms / 1000.0)
+            rescue => e
+              dot_handshake_fail_event(tel_r, forwarder, "connect", e)
+              return nil
+            end
             ssl = OpenSSL::SSL::SSLSocket.new(sock, ctx)
             ssl.sync_close = true
             ssl.hostname = forwarder.auth_name if forwarder.auth_name
@@ -430,26 +436,92 @@ module Carbuncle
               ssl.connect_nonblock
             rescue IO::WaitReadable
               r = deadline - monotonic
-              return nil if r <= 0 || !IO.select([io], nil, nil, r)
+              return dot_handshake_timeout(tel_r, forwarder, ssl) if r <= 0 || !IO.select([io], nil, nil, r)
               retry
             rescue IO::WaitWritable
               r = deadline - monotonic
-              return nil if r <= 0 || !IO.select(nil, [io], nil, r)
+              return dot_handshake_timeout(tel_r, forwarder, ssl) if r <= 0 || !IO.select(nil, [io], nil, r)
               retry
+            rescue => e
+              dot_handshake_fail_event(tel_r, forwarder, "handshake", e)
+              return close_ssl_nil(ssl)
             end
-            Carbuncle::Resolver::Shared::Tls.verify_peer!(ssl, profile: forwarder.profile, auth_name: forwarder.auth_name, spki_pins: forwarder.spki_pins)
-            ssl.write([packet.bytesize].pack("n") + packet)
-            len = tls_read_n(ssl, 2, deadline)
-            return nil unless len
-            tls_read_n(ssl, len.unpack1("n"), deadline)
+            begin
+              Carbuncle::Resolver::Shared::Tls.verify_peer!(ssl, profile: forwarder.profile, auth_name: forwarder.auth_name, spki_pins: forwarder.spki_pins)
+            rescue => e
+              dot_handshake_fail_event(tel_r, forwarder, "verify", e)
+              return close_ssl_nil(ssl)
+            end
+            dot_handshake_ok_event(tel_r, forwarder, ssl)
+            begin
+              ssl.write([packet.bytesize].pack("n") + packet)
+              len = tls_read_n(ssl, 2, deadline)
+              if len.nil?
+                dot_query_fail_event(tel_r, forwarder, nil)
+                return nil
+              end
+              resp = tls_read_n(ssl, len.unpack1("n"), deadline)
+              dot_query_fail_event(tel_r, forwarder, nil) if resp.nil?
+              resp
+            rescue => e
+              dot_query_fail_event(tel_r, forwarder, e)
+              nil
+            ensure
+              begin
+                ssl&.close
+              rescue
+                nil
+              end
+            end
+          end
+
+          # Close the SSLSocket (sync_close closes the underlying TCP too) and
+          # return nil, for the early-return handshake-failure paths.
+          def self.close_ssl_nil(ssl)
+            ssl&.close
           rescue
             nil
-          ensure
-            begin
-              ssl&.close
-            rescue
-              nil
+          end
+
+          def self.dot_handshake_timeout(tel_r, forwarder, ssl)
+            dot_handshake_fail_event(tel_r, forwarder, "handshake_timeout", nil)
+            close_ssl_nil(ssl)
+          end
+
+          # Phase 5 DoT observability. The up-path transport otherwise swallows
+          # every failure into a bare nil, so a dead / misconfigured upstream is
+          # invisible in production. These ship a structured event to the
+          # TelemetryRactor at the moment of failure; success is debug-only.
+          def self.dot_handshake_ok_event(tel_r, forwarder, ssl)
+            return unless tel_r
+            tel_r << [:event, :debug, "iterator.dot_handshake_ok", {
+              forwarder_addr: forwarder.address, port: forwarder.port,
+              tls_version: ssl.ssl_version, cipher: ssl.cipher&.first, profile: forwarder.profile
+            }]
+          end
+
+          def self.dot_handshake_fail_event(tel_r, forwarder, reason, error)
+            return unless tel_r
+            payload = {forwarder_addr: forwarder.address, port: forwarder.port, profile: forwarder.profile, reason: reason}
+            if error
+              payload[:error_class] = error.class.name
+              payload[:message] = error.message
             end
+            tel_r << [:event, :warn, "iterator.dot_handshake_fail", payload]
+          end
+
+          def self.dot_query_fail_event(tel_r, forwarder, error)
+            return unless tel_r
+            payload = {forwarder_addr: forwarder.address, port: forwarder.port, reason: error ? "exception" : "no_response"}
+            payload[:error_class] = error.class.name if error
+            tel_r << [:event, :warn, "iterator.dot_query_fail", payload]
+          end
+
+          # Every configured forwarder failed transport → SERVFAIL to the client.
+          # qname is intentionally omitted (upstream-focused; no client PII).
+          def self.dot_all_failed_event(tel_r, forwarders)
+            return unless tel_r
+            tel_r << [:event, :warn, "iterator.dot_all_failed", {forwarders_tried: forwarders.size}]
           end
 
           def self.tls_read_n(ssl, n, deadline)

@@ -279,6 +279,7 @@ module Carbuncle
               )
               if fp.nil?
                 @engine.incr(:queries_servfail)
+                dot_all_failed_event
                 return [I.fail_response_for_query(query, :servfail), {cache: "miss", upstream: nil}]
               end
               msg, fwd = fp
@@ -316,14 +317,51 @@ module Carbuncle
               keep = false
               begin
                 bytes = dot_query(ssl, packet, timeout_ms)
+                dot_query_fail_event(forwarder, nil) if bytes.nil?
                 keep = !bytes.nil?
                 bytes
-              rescue
+              rescue => e
+                dot_query_fail_event(forwarder, e)
                 nil
               ensure
                 keep ? stash_idle(key, ssl) : close_ssl(ssl)
               end
             end
+          end
+
+          # Phase 5 DoT observability. The up-path handshake/query/failover sites
+          # otherwise swallow every failure silently (a dead or misconfigured
+          # upstream just yields nil and ForwarderPool moves on), leaving no way
+          # to tell why forwarding degraded in production. These emit structured
+          # events at the moment of failure; success is debug-only.
+          def dot_handshake_ok_event(forwarder, ssl)
+            @engine.log(:debug, "iterator.dot_handshake_ok",
+              forwarder_addr: forwarder.address, port: forwarder.port,
+              tls_version: ssl.ssl_version, cipher: ssl.cipher&.first, profile: forwarder.profile)
+          end
+
+          def dot_handshake_fail_event(forwarder, reason, error)
+            payload = {forwarder_addr: forwarder.address, port: forwarder.port, profile: forwarder.profile, reason: reason}
+            if error
+              payload[:error_class] = error.class.name
+              payload[:message] = error.message
+            end
+            @engine.log(:warn, "iterator.dot_handshake_fail", **payload)
+          end
+
+          # Post-handshake read/write failure (connection dropped mid-query, short
+          # read, timeout). `error` nil means the transport returned no bytes
+          # without raising.
+          def dot_query_fail_event(forwarder, error)
+            payload = {forwarder_addr: forwarder.address, port: forwarder.port, reason: error ? "exception" : "no_response"}
+            payload[:error_class] = error.class.name if error
+            @engine.log(:warn, "iterator.dot_query_fail", **payload)
+          end
+
+          # Every configured forwarder failed transport → the client gets SERVFAIL.
+          # qname is intentionally omitted (upstream-focused event; no client PII).
+          def dot_all_failed_event
+            @engine.log(:warn, "iterator.dot_all_failed", forwarders_tried: @engine.forwarders.size)
           end
 
           def dot_key(forwarder)
@@ -375,7 +413,12 @@ module Carbuncle
           def dot_open(forwarder, timeout_ms)
             deadline = monotonic + (timeout_ms / 1000.0)
             ctx = dot_context(forwarder)
-            sock = Socket.tcp(forwarder.address, forwarder.port, connect_timeout: timeout_ms / 1000.0)
+            sock = begin
+              Socket.tcp(forwarder.address, forwarder.port, connect_timeout: timeout_ms / 1000.0)
+            rescue => e
+              dot_handshake_fail_event(forwarder, "connect", e)
+              return nil
+            end
             ssl = OpenSSL::SSL::SSLSocket.new(sock, ctx)
             ssl.sync_close = true
             ssl.hostname = forwarder.auth_name if forwarder.auth_name
@@ -383,16 +426,28 @@ module Carbuncle
               ssl.connect_nonblock
             rescue IO::WaitReadable
               r = deadline - monotonic
-              return close_and_nil(ssl, sock) if r <= 0 || !sock.wait_readable(r)
+              return dot_handshake_timeout(forwarder, ssl, sock) if r <= 0 || !sock.wait_readable(r)
               retry
             rescue IO::WaitWritable
               r = deadline - monotonic
-              return close_and_nil(ssl, sock) if r <= 0 || !sock.wait_writable(r)
+              return dot_handshake_timeout(forwarder, ssl, sock) if r <= 0 || !sock.wait_writable(r)
               retry
+            rescue => e
+              dot_handshake_fail_event(forwarder, "handshake", e)
+              return close_and_nil(ssl, sock)
             end
-            TLS.verify_peer!(ssl, profile: forwarder.profile, auth_name: forwarder.auth_name, spki_pins: forwarder.spki_pins)
+            begin
+              TLS.verify_peer!(ssl, profile: forwarder.profile, auth_name: forwarder.auth_name, spki_pins: forwarder.spki_pins)
+            rescue => e
+              dot_handshake_fail_event(forwarder, "verify", e)
+              return close_and_nil(ssl, sock)
+            end
+            dot_handshake_ok_event(forwarder, ssl)
             ssl
-          rescue
+          end
+
+          def dot_handshake_timeout(forwarder, ssl, sock)
+            dot_handshake_fail_event(forwarder, "handshake_timeout", nil)
             close_and_nil(ssl, sock)
           end
 

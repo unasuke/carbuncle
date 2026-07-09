@@ -18,7 +18,12 @@ class TestUpstreamTlsSendRecv < Minitest::Test
   FI = Carbuncle::Resolver::Engines::Fiber::Iterator
   S = Carbuncle::Resolver::Shared
 
-  EngineStub = Struct.new(:limits)
+  # The Fiber transport now emits iterator.dot_handshake_* via @engine.log
+  # (Phase 5 DoT observability), so the stub must answer #log; a no-op is
+  # enough since this test asserts on the returned bytes, not the events.
+  EngineStub = Struct.new(:limits) do
+    def log(*, **) = nil
+  end
 
   def setup
     @fix = TlsFixtures.self_signed(auth_name: "dot.test")

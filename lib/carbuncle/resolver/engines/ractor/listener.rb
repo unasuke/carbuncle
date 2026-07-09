@@ -69,7 +69,7 @@ module Carbuncle
                       next
                     end
                     client_addr = peer.ip_address
-                    conn = Carbuncle::Resolver::Engines::Ractor::Listener.tls_accept(raw, dot_ctx, hs_timeout_ms)
+                    conn = Carbuncle::Resolver::Engines::Ractor::Listener.tls_accept(raw, dot_ctx, hs_timeout_ms, tel, client_addr)
                     if conn.nil?
                       begin
                         raw.close
@@ -264,18 +264,24 @@ module Carbuncle
           # the handshake under a deadline (non-blocking accept loop so a slow
           # handshake can't hang the serial listener indefinitely). Returns the
           # SSLSocket, or nil on timeout / TLS error (caller drops the connection).
-          def self.tls_accept(conn, ctx, timeout_ms)
+          # tel / client_addr enable listener.dot_handshake_ok/fail events so
+          # inbound TLS problems (cert rollout mismatches, unsupported client
+          # versions, scanners) are visible instead of silently dropped.
+          # ADR-047 observability.
+          def self.tls_accept(conn, ctx, timeout_ms, tel = nil, client_addr = nil)
             ssl = OpenSSL::SSL::SSLSocket.new(conn, ctx)
             ssl.sync_close = true
             deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + (timeout_ms / 1000.0)
             begin
               ssl.accept_nonblock
+              dot_listener_handshake_ok_event(tel, client_addr, ssl)
               ssl
             rescue IO::WaitReadable
               r = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
               if r > 0 && IO.select([conn], nil, nil, r)
                 retry
               else
+                dot_listener_handshake_fail_event(tel, client_addr, "timeout", nil)
                 close_quiet(ssl)
               end
             rescue IO::WaitWritable
@@ -283,11 +289,30 @@ module Carbuncle
               if r > 0 && IO.select(nil, [conn], nil, r)
                 retry
               else
+                dot_listener_handshake_fail_event(tel, client_addr, "timeout", nil)
                 close_quiet(ssl)
               end
-            rescue OpenSSL::SSL::SSLError, SystemCallError
+            rescue OpenSSL::SSL::SSLError, SystemCallError => e
+              dot_listener_handshake_fail_event(tel, client_addr, "tls_error", e)
               close_quiet(ssl)
             end
+          end
+
+          def self.dot_listener_handshake_ok_event(tel, client_addr, ssl)
+            return unless tel
+            tel << [:event, :debug, "listener.dot_handshake_ok", {
+              client_addr: client_addr, tls_version: ssl.ssl_version, cipher: ssl.cipher&.first
+            }]
+          end
+
+          def self.dot_listener_handshake_fail_event(tel, client_addr, reason, error)
+            return unless tel
+            payload = {client_addr: client_addr, reason: reason}
+            if error
+              payload[:error_class] = error.class.name
+              payload[:message] = error.message
+            end
+            tel << [:event, :info, "listener.dot_handshake_fail", payload]
           end
 
           # Close an IO, swallowing errors, and return nil.
