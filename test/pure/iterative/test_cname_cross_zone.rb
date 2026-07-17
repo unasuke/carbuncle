@@ -39,17 +39,17 @@ class TestIterativeCnameCrossZone < Minitest::Test
 
   # Build a response that matches the state's outgoing question (qname case +
   # qtype), carrying the given answer RRs.
-  def response_with(state, answers, aa: 1)
+  def response_with(state, answers, aa: 1, rcode: 0, authority: [])
     _, oqt = I.outgoing_question(state)
     rq = W::Question.new(qname: state.expected_case, qtype: oqt, qclass: state.qclass)
     W::Message.new(
       header: W::Header.new(
         id: state.last_sent_tx, qr: 1, opcode: 0, aa: aa, tc: 0, rd: 0, ra: 1,
-        z: 0, ad: 0, cd: 0, rcode: 0,
-        qd_count: 1, an_count: answers.length, ns_count: 0, ar_count: 0
+        z: 0, ad: 0, cd: 0, rcode: rcode,
+        qd_count: 1, an_count: answers.length, ns_count: authority.length, ar_count: 0
       ),
       questions: [rq].freeze, answers: answers.freeze,
-      authority: [].freeze, additional: [].freeze, edns: nil
+      authority: authority.freeze, additional: [].freeze, edns: nil
     )
   end
 
@@ -133,6 +133,65 @@ class TestIterativeCnameCrossZone < Minitest::Test
 
     assert_equal "real.example.org.", sub.qname
     assert_equal 3, sub.sidequery_budget, "a CNAME inside a sidequery sub keeps the shared budget"
+  end
+
+  # RFC 2308 §1: in a response whose answer section carries a CNAME chain, the
+  # NXDOMAIN rcode applies to the chain's LAST name, not to qname — the resolver
+  # must follow the CNAME (restarting the target from the root) instead of
+  # returning NXDOMAIN. (Regression: online.royalbluetea.com — its authoritative
+  # server also hosts a stale remnant of the CNAME target's zone and answers
+  # "CNAME user.shop-pro.jp + NXDOMAIN" from the remnant, while the target
+  # resolves fine via the real delegation.)
+  def test_nxdomain_with_cname_answer_follows_chain_from_root
+    state = primed(qname: "online.example.com.")
+    state = state.with(current_ns_candidates: [auth_candidate("example.com.")].freeze, depth: 3)
+
+    stale_soa = W::RR::SOA.new(
+      name: "other.test.", ttl: 3600, mname: "ns.other.test.", rname: "admin.other.test.",
+      serial: 1, refresh: 3600, retry: 600, expire: 1209600, minimum: 300
+    )
+    msg = response_with(
+      state,
+      [W::RR::CNAME.new(name: state.qname, ttl: 60, target: "user.other.test.")],
+      rcode: W::RCODE[:nxdomain],
+      authority: [stale_soa]
+    )
+    state = I.apply_response(state, W.encode(msg), state.inflight_addr)
+
+    refute_equal :done, state.phase, "must not finalize the lying NXDOMAIN"
+    refute_equal :failed, state.phase
+    assert_equal "user.other.test.", state.qname
+    assert_equal root_hints, state.current_ns_candidates,
+      "target restarts from root hints; the CNAME-answering server's opinion of the target zone is not trusted"
+    assert_equal 1, state.cname_answer_rrs.length
+
+    # Drive the restarted target to a normal answer to prove the chain settles.
+    state = reprime(state, 2.0)
+    state = I.apply_response(state, W.encode(a_response(state, "203.0.113.9")), state.inflight_addr)
+    assert_equal :done, state.phase
+    assert_equal W::RCODE[:noerror], state.final.header.rcode
+    assert_equal [W::RR::CNAME, W::RR::A], state.final.answers.map(&:class)
+  end
+
+  # A qtype=CNAME query is exempt from the chain-following rule: the CNAME RR
+  # itself would be the answer, so there is no chain to chase and the negative
+  # is finalized as-is.
+  def test_nxdomain_with_cname_answer_for_cname_qtype_finalizes
+    query = WireBuilder.query(qname: "online.example.com.", qtype: W::TYPE[:CNAME])
+    state = I.initial(query: query, limits: S::LIMITS_V0, root_hints: root_hints, qname_minimization: false)
+    state = I.apply_cache_hit(state, nil)
+    state = I.apply_clock(state, 1.0)
+    state = I.apply_random_bytes(state, "\x00" * 18)
+
+    msg = response_with(
+      state,
+      [W::RR::CNAME.new(name: state.qname, ttl: 60, target: "user.other.test.")],
+      rcode: W::RCODE[:nxdomain]
+    )
+    state = I.apply_response(state, W.encode(msg), state.inflight_addr)
+
+    assert_equal :done, state.phase
+    assert_equal W::RCODE[:nxdomain], state.final.header.rcode
   end
 
   def test_qmin_progress_recomputed_after_cname

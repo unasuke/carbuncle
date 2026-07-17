@@ -351,6 +351,21 @@ module Carbuncle
           rcode = msg.header.rcode
 
           if rcode == Wire::RCODE[:nxdomain]
+            # RFC 2308 §1: when the answer section carries a CNAME chain, the
+            # NXDOMAIN rcode applies to the LAST name of the chain, not to qname —
+            # so a CNAME here must be followed, not finalized as a negative. The
+            # server's claim that the target is absent is not trusted either:
+            # follow_cname restarts the target from the root, so a lame/stale
+            # opinion about a foreign zone never becomes the answer. (Regression:
+            # online.royalbluetea.com — muumuu-domain answers CNAME
+            # user.shop-pro.jp + NXDOMAIN from a stale shop-pro.jp zone remnant it
+            # still hosts, while the real shop-pro.jp delegation resolves fine.)
+            # A qtype=CNAME query is exempt: the chain itself is the answer, so
+            # the negative stands as-is.
+            cname = msg.answers.find { |rr| rr.is_a?(Wire::RR::CNAME) && rr.name == state.qname }
+            if cname && state.qtype != Wire::TYPE[:CNAME]
+              return follow_cname(state, cname)
+            end
             return finalize_nx(state, msg, zone_cut)
           end
 
