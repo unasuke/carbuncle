@@ -34,8 +34,9 @@ listen:
   # loaded once at startup (restart to pick up renewed certs). See docs/dot.md.
   # dot: ["0.0.0.0:853"]
   # tls:
-  #   cert_path: /etc/carbuncle/dot.crt
-  #   key_path: /etc/carbuncle/dot.key
+  #   cert_path: /etc/carbuncle/dot.crt   # full chain, or the leaf alone when
+  #   key_path: /etc/carbuncle/dot.key    # chain_path carries the intermediates
+  #   chain_path: /etc/carbuncle/dot.chain  # optional
 
 # DNS-over-TLS forwarding (Phase 5, RFC 7858). Uncomment to forward all queries
 # to upstream DoT resolvers over TLS instead of resolving iteratively (root

@@ -1966,6 +1966,18 @@ coalescing のメカニズムは Ractor (中央 Ractor) と Fiber (`Async::Condi
 
 **関連**: ADR-045 (上流側の接続再利用 — こちらは最初から pool で保持していた)、ADR-047 (撤回対象)、各エンジンの listener、`test/engines/fiber/test_tcp_listener_e2e.rb` (新規)。
 
+### ADR-050: DoT リスナはフルチェーンを提示する
+
+**背景**: ADR-049 の修正を入れても systemd-resolved が繋がらず、`listener.dot_handshake_fail` に `Errno::ECONNRESET` (`SSL_accept` 中) が並んだ。`Shared::Tls.build_server_context` が `OpenSSL::X509::Certificate.new(File.read(cert_path))` で証明書を読んでおり、これは **PEM ファイルの最初の 1 ブロックしか解析しない**。`tailscale cert` / certbot の fullchain (本番の `/etc/carbuncle/cert.pem` は 4 枚) を渡してもリーフ 1 枚しか送らず、`extra_chain_cert` も未設定だった。中間証明書を持たない検証クライアントはルートまでの経路を作れず、ハンドシェイク途中で接続を切る (`openssl s_client` では `Verify return code: 21 (unable to verify the first certificate)`)。テストの fixture が自己署名 1 枚 (チェーン不要) だったため検出できなかった。
+
+**決定**: `build_server_context` は PEM 内の全証明書を読み、先頭を `ctx.cert`、残りを `ctx.extra_chain_cert` に設定する。加えて**任意の `listen.tls.chain_path`** を新設し、中間証明書を別ファイルで持つ配置 (certbot の `cert.pem` + `chain.pem`、チェーンを別送する CA) にも対応する。両方に中間が入っていても、リーフと重複を除いたうえで連結するので `cert_path` と `chain_path` に同じフルチェーンを指しても二重送信にならない。証明書が 1 枚も無ければ `ArgumentError` で即座に落とす (従来は OpenSSL の分かりにくい `no start line` が出ていた)。テストには root → intermediate → leaf の 3 段 fixture (`TlsFixtures.ca_chain`) を追加し、**クライアントが root だけを信頼する** E2E で「中間証明書を送らないと繋がらない」ことを実証する。
+
+暗黙のフルチェーン分解を残したのは、ACME クライアントの出力をそのまま置ける形が事故を減らすため (nginx / haproxy と同じ流儀)。`chain_path` は分割配置のための明示手段として併設する。
+
+**教訓**: 検証しないクライアント (`kdig +tls`、`dig +tls`) は TLS の設定ミスを一切検出しない。DoT の疎通確認は `openssl s_client -verify_return_error` か、実際に検証するクライアントで行うこと。ADR-049 と本 ADR はどちらも「kdig では通るが実クライアントでは通らない」という同じ形をしていた。
+
+**関連**: ADR-046 (上流側の認証プロファイル)、ADR-047、`Shared::Tls.build_server_context`/`pem_chain`、`test/shared/test_tls_context.rb`、`test/support/tls_fixtures.rb`。
+
 ---
 
 ## 14. 参考実装 / 仕様

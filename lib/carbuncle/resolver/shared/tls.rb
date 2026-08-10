@@ -50,11 +50,36 @@ module Carbuncle
         # offered but not required (RFC 7858 does not mandate ALPN).
         #
         # @return [OpenSSL::SSL::SSLContext]
-        def build_server_context(cert_path:, key_path:)
+        # The server must present its intermediates: a client is not obliged to
+        # go find them (RFC 8446 §4.4.2). Both layouts an operator is likely to
+        # have are accepted:
+        #
+        #   * cert_path is a full chain (leaf first, then intermediates) —
+        #     `tailscale cert`, certbot's fullchain.pem, most ACME clients.
+        #     OpenSSL::X509::Certificate.new reads only the FIRST PEM block, so
+        #     the rest are collected here explicitly.
+        #   * chain_path holds the intermediates separately — certbot's
+        #     cert.pem + chain.pem split, CAs that ship the chain apart.
+        #
+        # Both may be set; the results are concatenated. Duplicates (and the
+        # leaf reappearing in chain_path) are dropped so pointing both keys at
+        # the same fullchain file cannot produce a doubled chain.
+        def build_server_context(cert_path:, key_path:, chain_path: nil)
           ctx = OpenSSL::SSL::SSLContext.new
           ctx.min_version = OpenSSL::SSL::TLS1_2_VERSION
           disable_renegotiation(ctx)
-          ctx.cert = OpenSSL::X509::Certificate.new(File.read(cert_path))
+          certs = pem_chain(File.read(cert_path))
+          raise ArgumentError, "no certificate found in #{cert_path}" if certs.empty?
+          leaf = certs.first
+          chain = certs.drop(1)
+          if chain_path && !chain_path.empty?
+            extra = pem_chain(File.read(chain_path))
+            raise ArgumentError, "no certificate found in #{chain_path}" if extra.empty?
+            chain += extra
+          end
+          chain = dedupe_chain(chain, leaf)
+          ctx.cert = leaf
+          ctx.extra_chain_cert = chain unless chain.empty?
           ctx.key = OpenSSL::PKey.read(File.read(key_path))
           # Accept "dot" when offered; allow connections that send no ALPN.
           ctx.alpn_select_cb = lambda do |protocols|
@@ -94,6 +119,26 @@ module Carbuncle
           digest = OpenSSL::Digest.new("SHA256").digest(peer_cert.public_key.to_der)
           b64 = [digest].pack("m0")
           pins.include?(b64)
+        end
+
+        # Every PEM certificate in `pem`, in file order. OpenSSL has no
+        # multi-certificate parser for PEM text, so the blocks are split out
+        # first; anything that is not a certificate (a key in the same file,
+        # comments certbot writes) is ignored by the scan.
+        def pem_chain(pem)
+          pem.scan(/-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----/m)
+            .map { |block| OpenSSL::X509::Certificate.new(block) }
+        end
+
+        # Chain order preserved, the leaf and any repeats removed.
+        def dedupe_chain(certs, leaf)
+          seen = [leaf.to_der]
+          certs.each_with_object([]) do |cert, kept|
+            der = cert.to_der
+            next if seen.include?(der)
+            seen << der
+            kept << cert
+          end
         end
 
         def build_cert_store(ca_file)

@@ -85,6 +85,33 @@ listen:
 ```
 
 - `listen.dot` が 1 つでもあれば `listen.tls.cert_path`/`key_path` は必須。
+- **中間証明書は必ずサーバから提示する必要がある**（クライアントに探す義務はない /
+  RFC 8446 §4.4.2）。指定方法は 2 通りあり、併用もできる:
+
+  | 配置 | 設定 |
+  |------|------|
+  | フルチェーン 1 ファイル（`tailscale cert`、certbot の `fullchain.pem`） | `cert_path` だけでよい。2 枚目以降が中間として使われる |
+  | リーフと中間が別ファイル（certbot の `cert.pem` + `chain.pem` 等） | `cert_path` にリーフ、`chain_path` に中間 |
+
+  ```yaml
+  listen:
+    tls:
+      cert_path: /etc/carbuncle/cert.pem
+      key_path: /etc/carbuncle/key.pem
+      chain_path: /etc/carbuncle/chain.pem   # 任意
+  ```
+
+  両方に中間が含まれていても重複は取り除かれるので、`cert_path` と `chain_path` に
+  同じフルチェーンを指しても二重送信にはならない。中間が欠けるとその中間を持たない
+  クライアント（systemd-resolved、Android など）が
+  `unable to verify the first certificate` で接続できない。検証しないクライアント
+  （`kdig +tls`）では気づけないので、確認は必ず検証ありで行うこと:
+
+  ```sh
+  echo | openssl s_client -connect <host>:853 -servername <auth_name> \
+    -verify_return_error 2>&1 | grep -E "^ *[0-9]+ s:|Verify return code"
+  ```
+
 - 証明書は**起動時に一度ロード**する。Let's Encrypt 等で更新したらサービスを
   再起動して反映する（hot-reload は将来課題）。
 - ALPN `"dot"` を広告するが必須にしない。クライアント証明書（mTLS）は非対応。
@@ -201,4 +228,9 @@ journalctl -u carbuncle-resolver --since "-1h" -o cat \
   上記「観測」節を参照。
 - **DoT リスナに繋がらない**: cert/key のパス・権限、853 番の listen/開放を確認。
   クライアント側の TLS 失敗は `listener.dot_handshake_fail`（`info`）に出る。
+- **`kdig +tls` は通るのに実クライアントが繋がらない**: `kdig` は証明書を検証しない
+  ので、検証まわりの問題は素通りする。`listener.dot_handshake_fail` の
+  `error_class` が `Errno::ECONNRESET`（`SSL_accept` 中）なら、クライアントが
+  検証に失敗して自分から切っている。上の `openssl s_client -verify_return_error` で
+  チェーンを確認する（`Verify return code: 21` ならフルチェーン未設定）。
 - **証明書更新が反映されない**: サービス再起動が必要（起動時ロードのため）。

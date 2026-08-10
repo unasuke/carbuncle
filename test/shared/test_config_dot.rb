@@ -103,6 +103,36 @@ class TestConfigDot < Minitest::Test
     end
   end
 
+  def test_dot_chain_path_is_optional_and_defaults_to_nil
+    fix = TlsFixtures.self_signed
+    TlsFixtures.with_cert_files(fix) do |cert, key|
+      config = C.build({listen: {dot: ["0.0.0.0:853"], tls: {cert_path: cert, key_path: key}}})
+      dot = config.listen_specs.find { |s| s[:transport] == :dot }
+      assert_nil dot[:tls][:chain_path], "intermediates then come from cert_path"
+    end
+  end
+
+  def test_dot_chain_path_is_carried_onto_the_spec
+    fix = TlsFixtures.self_signed
+    TlsFixtures.with_cert_files(fix) do |cert, key|
+      config = C.build({listen: {dot: ["0.0.0.0:853"],
+                                 tls: {cert_path: cert, key_path: key, chain_path: cert}}})
+      dot = config.listen_specs.find { |s| s[:transport] == :dot }
+      assert_equal cert, dot[:tls][:chain_path]
+    end
+  end
+
+  def test_dot_with_missing_chain_file_rejected
+    fix = TlsFixtures.self_signed
+    TlsFixtures.with_cert_files(fix) do |cert, key|
+      err = assert_raises(C::ValidationError) do
+        C.build({listen: {dot: ["0.0.0.0:853"],
+                          tls: {cert_path: cert, key_path: key, chain_path: "/no/chain.pem"}}})
+      end
+      assert_match(/listen\.tls\.chain_path/, err.message)
+    end
+  end
+
   def test_dot_without_tls_rejected
     err = assert_raises(C::ValidationError) { C.build({listen: {dot: ["0.0.0.0:853"]}}) }
     assert_match(/listen\.tls\.cert_path/, err.message)

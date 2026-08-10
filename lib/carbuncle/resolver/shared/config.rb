@@ -303,8 +303,16 @@ module Carbuncle
           elsif !File.exist?(key)
             errors << {path: "listen.tls.key_path", message: "file not found: #{key}"}
           end
+          # Optional (ADR-050): intermediates kept in their own file. When absent
+          # they are expected inside cert_path, which is how ACME clients write
+          # them; either way the server presents the full chain.
+          chain = tls_block[:chain_path]&.to_s
+          chain = nil if chain && chain.empty?
+          if chain && !File.exist?(chain)
+            errors << {path: "listen.tls.chain_path", message: "file not found: #{chain}"}
+          end
           raise ValidationError.new(errors) unless errors.empty?
-          {cert_path: cert, key_path: key}
+          {cert_path: cert, key_path: key, chain_path: chain}
         end
 
         def self.parse_listen_entry(transport, entry)

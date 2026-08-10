@@ -26,15 +26,16 @@ module Carbuncle
             # Ractor (SSLContext is not Ractor-shareable).
             cert_path = tls && tls[:cert_path]
             key_path = tls && tls[:key_path]
+            chain_path = tls && tls[:chain_path]
             ::Ractor.new(
               id, transport, host, port, iterators, telemetry,
               rate_limit_qps, rate_limit_burst, bucket_capacity, query_log.to_sym, engine_name,
-              cert_path, key_path, handshake_timeout_ms, idle_timeout_ms,
+              cert_path, key_path, chain_path, handshake_timeout_ms, idle_timeout_ms,
               name: "listener-#{transport}-#{id}"
-            ) do |my_id, t, addr, p, iters, tel, qps, burst, bucket_cap, qlog, eng_name, cpath, kpath, hs_timeout_ms, idle_timeout_ms|
+            ) do |my_id, t, addr, p, iters, tel, qps, burst, bucket_cap, qlog, eng_name, cpath, kpath, chpath, hs_timeout_ms, idle_timeout_ms|
               begin
                 sock = Carbuncle::Resolver::Engines::Ractor::Listener.build_socket(t, addr, p)
-                dot_ctx = (t == :dot) ? Carbuncle::Resolver::Shared::Tls.build_server_context(cert_path: cpath, key_path: kpath) : nil
+                dot_ctx = (t == :dot) ? Carbuncle::Resolver::Shared::Tls.build_server_context(cert_path: cpath, key_path: kpath, chain_path: chpath) : nil
               rescue => e
                 warn "[listener-#{t}-#{my_id}] startup FAILED: #{e.class}: #{e.message}"
                 raise

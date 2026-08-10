@@ -217,7 +217,7 @@ module Carbuncle
           # rotation requires a restart.
           def dot_server_context(tls)
             @dot_server_context ||= Carbuncle::Resolver::Shared::Tls.build_server_context(
-              cert_path: tls[:cert_path], key_path: tls[:key_path]
+              cert_path: tls[:cert_path], key_path: tls[:key_path], chain_path: tls[:chain_path]
             )
           end
 
