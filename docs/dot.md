@@ -101,9 +101,30 @@ cert/key の権限と 853 番ポートの開放については `docs/operations.
 | `dot_handshake_timeout_ms` | 3000 | 上流 TLS ハンドシェイクの上限 |
 | `dot_idle_timeout_ms` | 15000 | プール接続の idle 失効（Fiber） |
 | `dot_max_conns_per_upstream` | 2 | (address,port) 毎のプール上限（Fiber） |
-| `dot_listener_handshake_timeout_ms` | 3000 | inbound ハンドシェイク deadline |
+| `dot_listener_handshake_timeout_ms` | 3000 | inbound ハンドシェイク deadline（1 メッセージの読み取り上限も兼ねる） |
+| `dot_listener_idle_timeout_ms` | 30000 | inbound DoT 接続を無通信で保持する上限 |
+| `tcp_listener_idle_timeout_ms` | 10000 | 平文 TCP 接続を無通信で保持する上限 |
 | `dot_max_concurrent_handshakes` | 64 | listener 毎の同時進行ハンドシェイク |
 | `dot_max_connections` | 512 | listener 毎の確立済み DoT 接続上限 |
+
+### 接続の持続（RFC 7858 §3.4 / RFC 7766 §6.2.3）
+
+DoT リスナも平文 TCP リスナも、**1 接続で任意個のクエリ**を処理する。応答ごとに
+接続を閉じることはしない。閉じるのは以下のいずれかのとき:
+
+- クライアントが閉じた / EOF
+- 無通信が `dot_listener_idle_timeout_ms`（DoT）/ `tcp_listener_idle_timeout_ms`
+  （平文 TCP）を超えた
+- 不正なフレーム、デコード不能なクエリ、レートリミット超過
+
+DoT の idle が長いのは、TLS ハンドシェイクの再実行コストが高く、RFC 7858 §3.4 が
+「TLS ハンドシェイクの成立自体が双方の接続維持の意思表示」と規定しているため。
+
+> **注意**: `kdig` / `dig` は 1 クエリごとに接続を閉じるため、この挙動の確認には
+> 使えない。接続を再利用する実クライアント（systemd-resolved、stubby、Android の
+> プライベート DNS など）か、E2E テスト
+> (`test/engines/*/test_dot_listener_e2e.rb` の
+> `test_dot_listener_serves_multiple_queries_on_one_connection`) で確認すること。
 
 ## 動作確認
 

@@ -96,24 +96,32 @@ module Carbuncle
             nil
           end
 
+          # A stream client may send any number of queries down one connection —
+          # RFC 7766 §6.2.3 — so serve them in a loop and only close when the
+          # peer goes away, sends garbage, or sits idle past the limit. Closing
+          # after the first response breaks every client that reuses its
+          # connection (systemd-resolved, stubby, ...) while leaving one-shot
+          # clients like kdig working, which is why this went unnoticed.
           def respond_tcp(conn, recv_at)
-            client_addr = begin
-              conn.peeraddr[3]
-            rescue
-              nil
+            client_addr = peer_addr(conn)
+            idle = @engine.limits.tcp_listener_idle_timeout_ms / 1000.0
+            loop do
+              return unless conn.wait_readable(idle)
+              recv_at ||= monotonic
+              len_bytes = conn.read(2)
+              return if len_bytes.nil? || len_bytes.bytesize < 2
+              plen = len_bytes.unpack1("n")
+              return if plen > 65535
+              packet = conn.read(plen)
+              return if packet.nil? || packet.bytesize < plen
+              return unless rate_ok?(client_addr, packet) { |refused| write_tcp(conn, refused) }
+              query = decode(packet)
+              return if query.nil?
+              bytes, meta = @engine.iterator.handle(query)
+              write_tcp(conn, bytes)
+              after_send(query, meta, client_addr, recv_at, :tcp)
+              recv_at = nil # the next query's clock starts when its bytes arrive
             end
-            len_bytes = conn.read(2)
-            return if len_bytes.nil? || len_bytes.bytesize < 2
-            plen = len_bytes.unpack1("n")
-            return if plen > 65535
-            packet = conn.read(plen)
-            return if packet.nil? || packet.bytesize < plen
-            return unless rate_ok?(client_addr, packet) { |refused| write_tcp(conn, refused) }
-            query = decode(packet)
-            return if query.nil?
-            bytes, meta = @engine.iterator.handle(query)
-            write_tcp(conn, bytes)
-            after_send(query, meta, client_addr, recv_at, :tcp)
           rescue IOError, Errno::EBADF
             nil
           ensure
@@ -138,24 +146,40 @@ module Carbuncle
             task.async { respond_dot(conn, recv_at) }
           end
 
+          # Same persistent-connection contract as respond_tcp, with a longer
+          # idle window: RFC 7858 §3.4 says a completed TLS handshake signals
+          # that both parties are willing to keep the connection open, and the
+          # handshake is far too expensive to redo per query. The per-message
+          # read deadline stays bounded separately so a half-sent frame cannot
+          # pin the fiber for the whole idle window.
           def respond_dot(conn, recv_at)
             ssl = OpenSSL::SSL::SSLSocket.new(conn, @tls_context)
             ssl.sync_close = true
             client_addr = peer_addr(conn)
             return unless tls_accept(ssl, client_addr)
-            deadline = monotonic + (@engine.limits.dot_listener_handshake_timeout_ms / 1000.0)
-            len_bytes = ssl_read_n(ssl, 2, deadline)
-            return if len_bytes.nil?
-            plen = len_bytes.unpack1("n")
-            return if plen > 65_535
-            packet = ssl_read_n(ssl, plen, deadline)
-            return if packet.nil?
-            return unless rate_ok?(client_addr, packet) { |refused| ssl_write_framed(ssl, refused) }
-            query = decode(packet)
-            return if query.nil?
-            bytes, meta = @engine.iterator.handle(query)
-            ssl_write_framed(ssl, bytes)
-            after_send(query, meta, client_addr, recv_at, :dot)
+            io = ssl.to_io
+            idle = @engine.limits.dot_listener_idle_timeout_ms / 1000.0
+            read_timeout = @engine.limits.dot_listener_handshake_timeout_ms / 1000.0
+            loop do
+              # `pending` covers bytes already decrypted into the SSL buffer —
+              # waiting on the raw io would stall on those.
+              return if ssl.pending.zero? && !io.wait_readable(idle)
+              recv_at ||= monotonic
+              deadline = monotonic + read_timeout
+              len_bytes = ssl_read_n(ssl, 2, deadline)
+              return if len_bytes.nil?
+              plen = len_bytes.unpack1("n")
+              return if plen > 65_535
+              packet = ssl_read_n(ssl, plen, deadline)
+              return if packet.nil?
+              return unless rate_ok?(client_addr, packet) { |refused| ssl_write_framed(ssl, refused) }
+              query = decode(packet)
+              return if query.nil?
+              bytes, meta = @engine.iterator.handle(query)
+              ssl_write_framed(ssl, bytes)
+              after_send(query, meta, client_addr, recv_at, :dot)
+              recv_at = nil
+            end
           rescue IOError, Errno::EBADF, OpenSSL::SSL::SSLError
             nil
           ensure

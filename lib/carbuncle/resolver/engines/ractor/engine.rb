@@ -136,7 +136,8 @@ module Carbuncle
                   rate_limit_burst: limits.per_client_burst,
                   query_log: query_log,
                   tls: spec[:tls], # Phase 5 DoT: {cert_path:, key_path:} for :dot, else nil
-                  handshake_timeout_ms: limits.dot_listener_handshake_timeout_ms
+                  handshake_timeout_ms: limits.dot_listener_handshake_timeout_ms,
+                  idle_timeout_ms: (spec[:transport] == :dot) ? limits.dot_listener_idle_timeout_ms : limits.tcp_listener_idle_timeout_ms
                 )
                 listeners_by_id[listener_id] = l
                 iterators.each { |r| r << [:register_listener, listener_id, l] }

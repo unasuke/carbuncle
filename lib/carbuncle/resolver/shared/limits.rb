@@ -22,6 +22,10 @@ module Carbuncle
         :per_ns_inflight,
         :upstream_timeout_ms,
         :total_resolve_timeout_ms,
+        # Inbound stream listeners: how long a connection may sit idle between
+        # queries before we close it (RFC 7766 §6.2.3 / RFC 7858 §3.4).
+        :tcp_listener_idle_timeout_ms,
+        :dot_listener_idle_timeout_ms,
         # Phase 5 DoT (RFC 7858). All overridable via the `limits:` YAML block.
         :dot_handshake_timeout_ms,
         :dot_idle_timeout_ms,
@@ -56,6 +60,13 @@ module Carbuncle
         # stayed permanently unresolvable. Raised to 15s as a stopgap until
         # delegation/NS caching lands (see .claude/plans/delegation-cache.md).
         total_resolve_timeout_ms: 15000,
+        # Persistent inbound connections. A stream client may send any number of
+        # queries down one connection; these bound how long we hold an idle one.
+        # DoT gets the longer window because its setup cost is much higher and
+        # RFC 7858 §3.4 treats a completed TLS handshake as both parties opting
+        # in to keeping the connection open.
+        tcp_listener_idle_timeout_ms: 10000,
+        dot_listener_idle_timeout_ms: 30000,
         # Phase 5 DoT (RFC 7858) defaults.
         dot_handshake_timeout_ms: 3000,         # upstream TLS handshake bound
         dot_idle_timeout_ms: 15000,             # pooled connection idle expiry (Fiber)

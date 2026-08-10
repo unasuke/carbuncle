@@ -20,7 +20,7 @@ module Carbuncle
         # 100ms, then on socket-close the recv path raises IOError which the
         # outer `begin/rescue` converts into a clean exit.
         module Listener
-          def self.spawn(id:, transport:, host:, port:, iterators:, telemetry:, rate_limit_qps:, rate_limit_burst:, bucket_capacity: 10_000, query_log: :blocked_only, engine_name: Carbuncle::Resolver::Engines::Ractor::Engine::NAME, tls: nil, handshake_timeout_ms: 3000)
+          def self.spawn(id:, transport:, host:, port:, iterators:, telemetry:, rate_limit_qps:, rate_limit_burst:, bucket_capacity: 10_000, query_log: :blocked_only, engine_name: Carbuncle::Resolver::Engines::Ractor::Engine::NAME, tls: nil, handshake_timeout_ms: 3000, idle_timeout_ms: 10_000)
             # Phase 5 DoT (ADR-047): for :dot listeners the TLS cert/key paths are
             # passed as shareable strings and the SSLContext is built inside the
             # Ractor (SSLContext is not Ractor-shareable).
@@ -29,9 +29,9 @@ module Carbuncle
             ::Ractor.new(
               id, transport, host, port, iterators, telemetry,
               rate_limit_qps, rate_limit_burst, bucket_capacity, query_log.to_sym, engine_name,
-              cert_path, key_path, handshake_timeout_ms,
+              cert_path, key_path, handshake_timeout_ms, idle_timeout_ms,
               name: "listener-#{transport}-#{id}"
-            ) do |my_id, t, addr, p, iters, tel, qps, burst, bucket_cap, qlog, eng_name, cpath, kpath, hs_timeout_ms|
+            ) do |my_id, t, addr, p, iters, tel, qps, burst, bucket_cap, qlog, eng_name, cpath, kpath, hs_timeout_ms, idle_timeout_ms|
               begin
                 sock = Carbuncle::Resolver::Engines::Ractor::Listener.build_socket(t, addr, p)
                 dot_ctx = (t == :dot) ? Carbuncle::Resolver::Shared::Tls.build_server_context(cert_path: cpath, key_path: kpath) : nil
@@ -43,68 +43,87 @@ module Carbuncle
               buckets = {}
               rr_counter = 0
               corr_counter = 0
+              # A stream client may send many queries down one connection
+              # (RFC 7766 §6.2.3, RFC 7858 §3.4) — closing after the first
+              # response breaks every client that reuses connections. `live`
+              # carries an accepted connection across iterations so we accept
+              # once and then keep serving frames on it. It is handed back at
+              # the bottom of the body only when a response was actually sent;
+              # every `next` in between therefore still closes the connection.
+              live = nil
+              idle_s = idle_timeout_ms / 1000.0
 
               loop do
-                # IO.select with a short timeout so that socket close (from
-                # Engine#stop) breaks us out via IOError on the next iteration.
-                begin
-                  ready, = IO.select([sock], nil, nil, 0.5)
-                rescue IOError
-                  break
-                end
-                next unless ready
+                conn = nil
 
-                begin
-                  recv_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-                  if t == :udp
-                    packet, from = sock.recvfrom(65535)
-                    client_addr = from[3]
-                  elsif t == :dot
-                    # DoT (ADR-047): accept, TLS handshake (bounded by
-                    # hs_timeout_ms), then read the framed query over the SSLSocket.
-                    # `conn` becomes the SSLSocket so send_back / the ensure-close
-                    # below treat it like the TCP stream.
-                    raw, peer = sock.accept_nonblock(exception: false)
-                    if raw == :wait_readable || raw.nil?
-                      next
-                    end
-                    client_addr = peer.ip_address
-                    conn = Carbuncle::Resolver::Engines::Ractor::Listener.tls_accept(raw, dot_ctx, hs_timeout_ms, tel, client_addr)
-                    if conn.nil?
-                      begin
-                        raw.close
-                      rescue
-                        nil
-                      end
-                      next
-                    end
+                if live
+                  # Serving an established connection: no accept, just wait for
+                  # the next frame within the idle window.
+                  conn = live
+                  live = nil
+                  begin
+                    next unless Carbuncle::Resolver::Engines::Ractor::Listener.stream_readable?(conn, idle_s)
+                    recv_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+                    client_addr = Carbuncle::Resolver::Engines::Ractor::Listener.peer_addr(conn)
                     packet = Carbuncle::Resolver::Engines::Ractor::Listener.read_framed(conn, hs_timeout_ms)
                     next if packet.nil?
-                  else
-                    conn, peer = sock.accept_nonblock(exception: false)
-                    if conn == :wait_readable || conn.nil?
-                      next
-                    end
-                    client_addr = peer.ip_address
-                    len_bytes = conn.read(2)
-                    next if len_bytes.nil? || len_bytes.bytesize < 2
-                    plen = len_bytes.unpack1("n")
-                    if plen > 65535
-                      begin
-                        conn.close
-                      rescue
-                        nil
-                      end
-                      next
-                    end
-                    packet = conn.read(plen)
-                    next if packet.nil?
+                  rescue IOError, Errno::EBADF
+                    next
+                  rescue => e
+                    warn "[listener-#{t}-#{my_id}] stream read error: #{e.class}: #{e.message}"
+                    next
                   end
-                rescue IOError, Errno::EBADF
-                  break
-                rescue => e
-                  warn "[listener-#{t}-#{my_id}] recv error: #{e.class}: #{e.message}"
-                  next
+                else
+                  # IO.select with a short timeout so that socket close (from
+                  # Engine#stop) breaks us out via IOError on the next iteration.
+                  begin
+                    ready, = IO.select([sock], nil, nil, 0.5)
+                  rescue IOError
+                    break
+                  end
+                  next unless ready
+
+                  begin
+                    recv_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+                    if t == :udp
+                      packet, from = sock.recvfrom(65535)
+                      client_addr = from[3]
+                    elsif t == :dot
+                      # DoT (ADR-047): accept, TLS handshake (bounded by
+                      # hs_timeout_ms), then read the framed query over the SSLSocket.
+                      # `conn` becomes the SSLSocket so send_back / the ensure-close
+                      # below treat it like the TCP stream.
+                      raw, peer = sock.accept_nonblock(exception: false)
+                      if raw == :wait_readable || raw.nil?
+                        next
+                      end
+                      client_addr = peer.ip_address
+                      conn = Carbuncle::Resolver::Engines::Ractor::Listener.tls_accept(raw, dot_ctx, hs_timeout_ms, tel, client_addr)
+                      if conn.nil?
+                        begin
+                          raw.close
+                        rescue
+                          nil
+                        end
+                        next
+                      end
+                      packet = Carbuncle::Resolver::Engines::Ractor::Listener.read_framed(conn, hs_timeout_ms)
+                      next if packet.nil?
+                    else
+                      conn, peer = sock.accept_nonblock(exception: false)
+                      if conn == :wait_readable || conn.nil?
+                        next
+                      end
+                      client_addr = peer.ip_address
+                      packet = Carbuncle::Resolver::Engines::Ractor::Listener.read_framed(conn, hs_timeout_ms)
+                      next if packet.nil?
+                    end
+                  rescue IOError, Errno::EBADF
+                    break
+                  rescue => e
+                    warn "[listener-#{t}-#{my_id}] recv error: #{e.class}: #{e.message}"
+                    next
+                  end
                 end
 
                 # Rate limit (Q3): client_addr → TokenBucket simple LRU
@@ -212,9 +231,13 @@ module Carbuncle
                       end
                     end
                   end
+                  # A response went out on a stream connection: keep it for the
+                  # next frame instead of closing (the `ensure` below skips a
+                  # connection that has been handed back to `live`).
+                  live = conn if (t == :tcp || t == :dot) && conn
                 end
               ensure
-                if t == :tcp || t == :dot
+                if (t == :tcp || t == :dot) && !live.equal?(conn)
                   begin
                     conn&.close
                   rescue
@@ -223,6 +246,11 @@ module Carbuncle
                 end
               end
 
+              begin
+                live&.close
+              rescue
+                nil
+              end
               begin
                 sock.close
               rescue
@@ -324,6 +352,24 @@ module Carbuncle
 
           # Read one length-framed DNS query from an SSLSocket (non-blocking,
           # bounded by timeout_ms). Returns the payload or nil.
+          # True when another frame is already available (or arrives within the
+          # idle window) on an established stream connection. SSLSocket buffers
+          # decrypted bytes internally, so `pending` must be consulted before
+          # selecting on the raw io — otherwise a fully-buffered pipelined query
+          # would sit unnoticed until the idle timeout expired.
+          def self.stream_readable?(conn, idle_s)
+            return true if conn.respond_to?(:pending) && conn.pending.to_i > 0
+            !IO.select([conn.to_io], nil, nil, idle_s).nil?
+          rescue IOError, Errno::EBADF
+            false
+          end
+
+          def self.peer_addr(conn)
+            conn.peeraddr[3]
+          rescue
+            nil
+          end
+
           def self.read_framed(ssl, timeout_ms)
             deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + (timeout_ms / 1000.0)
             len = ssl_read_n(ssl, 2, deadline)

@@ -74,19 +74,30 @@ class TestFiberDotListenerE2E < Minitest::Test
     false
   end
 
-  # DoT client: TLS handshake (pin-verified) + framed query/response.
-  def dot_ask(qname, qtype: W::TYPE[:A])
+  # DoT client: TLS handshake (pin-verified), connection left open.
+  def dot_connect
     ctx = S::Tls.build_client_context(profile: :strict, auth_name: nil, spki_pins: [@fix[:spki_pin]], ca_file: nil)
     sock = TCPSocket.new("127.0.0.1", @port)
     ssl = OpenSSL::SSL::SSLSocket.new(sock, ctx)
     ssl.sync_close = true
     ssl.connect
     S::Tls.verify_peer!(ssl, profile: :strict, auth_name: nil, spki_pins: [@fix[:spki_pin]])
-    q = W.encode(WireBuilder.query(qname: qname, qtype: qtype, id: 0x55AA))
+    ssl
+  end
+
+  # One framed query/response exchange on an already-open connection.
+  def dot_ask_on(ssl, qname, qtype: W::TYPE[:A], id: 0x55AA)
+    q = W.encode(WireBuilder.query(qname: qname, qtype: qtype, id: id))
     ssl.write([q.bytesize].pack("n") + q)
     len = ssl.read(2)
+    return nil if len.nil? || len.bytesize < 2
     body = ssl.read(len.unpack1("n"))
-    W.decode(body)
+    body.nil? ? nil : W.decode(body)
+  end
+
+  def dot_ask(qname, qtype: W::TYPE[:A])
+    ssl = dot_connect
+    dot_ask_on(ssl, qname, qtype: qtype)
   ensure
     ssl&.close
   end
@@ -100,11 +111,30 @@ class TestFiberDotListenerE2E < Minitest::Test
 
   def test_dot_listener_serves_repeated_connections
     start_engine
-    # One query per connection (matching the plain-TCP listener); the listener
-    # keeps serving fresh connections.
     2.times do
       resp = dot_ask("blocked.example.com.")
       assert_equal W::RCODE[:nxdomain], resp.header.rcode
+    end
+  end
+
+  # RFC 7858 §3.4 / RFC 7766 §6.2.3: a DoT client reuses one connection for
+  # subsequent queries. Closing after the first response makes the listener
+  # unusable for systemd-resolved, stubby and friends while still looking fine
+  # to one-shot clients like kdig — so this must be tested on ONE connection.
+  def test_dot_listener_serves_multiple_queries_on_one_connection
+    start_engine
+    ssl = dot_connect
+    3.times do |i|
+      resp = dot_ask_on(ssl, "blocked.example.com.", id: 0x1000 + i)
+      refute_nil resp, "query #{i + 1} on the same connection must be answered"
+      assert_equal 0x1000 + i, resp.header.id
+      assert_equal W::RCODE[:nxdomain], resp.header.rcode
+    end
+  ensure
+    begin
+      ssl&.close
+    rescue
+      nil
     end
   end
 end

@@ -1941,7 +1941,7 @@ coalescing のメカニズムは Ractor (中央 Ractor) と Fiber (`Async::Condi
 
 **背景**: スタブクライアントから 853/TLS でクエリを受ける需要。既存 TCP リスナの TLS ラップだが、Ractor (直列) と Fiber (接続ごと fiber) でリスナ構造が非対称。
 
-**決定**: `listen.dot` (host:port 配列) + `listen.tls.{cert_path,key_path}` (全 dot リスナ共通の単一ブロック) を追加し transport `:dot` として既存パイプラインに接続。サーバ証明書は**起動時に一度ロード** (更新は再起動、control-plane hot-reload は将来課題)。ALPN `"dot"` を広告するが必須にしない、mTLS なし。**Fiber** は per-connection fiber 内で `SSLSocket#accept` (cooperative、slow handshake が accept ループを止めない)。**Ractor** は spawn ブロック内で `SSLContext` 生成し accept 後に非ブロッキング handshake (deadline 付き)、`conn` を SSLSocket に差し替えて既存 send_back/close を流用。`dot_listener_handshake_timeout_ms`・`dot_max_concurrent_handshakes`・`dot_max_connections` で slow-handshake DoS を緩和 (§9.3.5 再評価)。リスナは 1 接続 1 クエリ (既存 TCP と同様、pipelining なし)。
+**決定**: `listen.dot` (host:port 配列) + `listen.tls.{cert_path,key_path}` (全 dot リスナ共通の単一ブロック) を追加し transport `:dot` として既存パイプラインに接続。サーバ証明書は**起動時に一度ロード** (更新は再起動、control-plane hot-reload は将来課題)。ALPN `"dot"` を広告するが必須にしない、mTLS なし。**Fiber** は per-connection fiber 内で `SSLSocket#accept` (cooperative、slow handshake が accept ループを止めない)。**Ractor** は spawn ブロック内で `SSLContext` 生成し accept 後に非ブロッキング handshake (deadline 付き)、`conn` を SSLSocket に差し替えて既存 send_back/close を流用。`dot_listener_handshake_timeout_ms`・`dot_max_concurrent_handshakes`・`dot_max_connections` で slow-handshake DoS を緩和 (§9.3.5 再評価)。~~リスナは 1 接続 1 クエリ (既存 TCP と同様、pipelining なし)。~~ **← ADR-049 で撤回。この 1 接続 1 クエリが接続を再利用するクライアントを壊していた。**
 
 **関連**: 各エンジンの listener、`Shared::Tls.build_server_context`、`Shared::Config` の `build_dot_tls`/`build_listen_specs`。
 
@@ -1952,6 +1952,19 @@ coalescing のメカニズムは Ractor (中央 Ractor) と Fiber (`Async::Condi
 **決定**: dnssec ON (trust anchor あり) のとき上流へ `DO=1, CD=1` で問い合わせ (上流の検証を抑止し RRSIG を受領)、`Shared::DnssecValidation` で既存 Phase 4 検証を実行。`cd_passthrough?` は client の CD を見るため upstream CD=1 でも client CD=0 ならローカル検証が走る。DS/DNSKEY サブ解決 (`resolve_message` ラムダ) も `run_forwarder` に統一 (cache されかつ coalescing、一貫性とプライバシー)。dnssec OFF のときは DO/CD を client から passthrough し AD はクリア。bogus → SERVFAIL (fail-closed) は `DnssecValidation` が自動。`relay_response` は RRSIG を保持し、非 DO クライアント向けの strip は既存 `DnssecValidation.apply` が担う。
 
 **関連**: ADR-040 (AD/CD/DO)、ADR-043 (DNSSEC レコード保持)、`Shared::DnssecValidation`、各エンジンの `finalize_dnssec`、`Pure::Forwarding.build_query`/`relay_response`。
+
+### ADR-049: ストリームリスナは接続を持続させる (ADR-047 の「1 接続 1 クエリ」を撤回)
+
+**背景**: 本番 (vanadium) の DoT リスナに systemd-resolved を向けたところ名前解決が全滅する一方、同じホストからの `kdig +tls` は成功する、という非対称が出た。原因は ADR-047 が明示的に選んだ「1 接続 1 クエリ」で、`respond_dot` / `respond_tcp` (Fiber)・listener ワーカーの `ensure` (Ractor) が 1 応答ごとに接続を閉じていた。`kdig` は 1 クエリで自分から閉じるため素通りし、接続を再利用するクライアント (systemd-resolved、stubby、Android のプライベート DNS) だけが壊れる。RFC 7858 §3.4 は「clients and servers SHOULD NOT immediately close a connection after each response」と明記しており、TLS ハンドシェイクの成立自体を接続維持の意思表示とみなす。RFC 7766 §6.2.3 も同様。テストが「接続を張り直して 2 回」しか見ておらず (`test_dot_listener_serves_repeated_connections`)、平文 TCP リスナには E2E が 1 本も無かったため気づけなかった。
+
+**決定**: DoT と平文 TCP の両リスナを**接続ごとのフレームループ**にする。閉じるのは (a) EOF / peer 切断、(b) idle 超過、(c) 不正フレーム・デコード失敗・レートリミット超過、のいずれか。idle 上限は新 limits `dot_listener_idle_timeout_ms` (既定 30000) と `tcp_listener_idle_timeout_ms` (既定 10000) — DoT が長いのはハンドシェイク再実行のコストが高いため。1 メッセージの読み取り上限は従来どおり `dot_listener_handshake_timeout_ms` で別に縛り、半端なフレームが idle 窓いっぱい居座れないようにする。SSLSocket は復号済みバイトを内部バッファに持つため、raw io を select する前に `pending` を見る (見ないとパイプラインされたクエリが idle 満了まで放置される)。Ractor 側は accept したストリーム接続を `live` としてワーカーループの次周回に持ち越す形にし、応答を返せた場合だけ持ち越す (途中の `next` は従来どおり閉じる)。応答は逐次 (read → resolve → write の繰り返し) で、out-of-order のパイプライン応答は未対応 — systemd-resolved を含む実クライアントは逐次でも動作する。
+
+**許容した制限**:
+- Ractor は接続を保持する間そのワーカーが占有される。`workers_per_listener` の既定が `nprocessors * 4` なので実用上は足りるが、`dot_max_connections` (512) とは桁が合っていない。両者の整合は別タスク。
+- `dot_max_concurrent_handshakes` / `dot_max_connections` は現状どちらのエンジンでも未強制 (limits に値があるだけ)。接続が長生きするようになったぶん強制の必要性は上がった。別タスク。
+- out-of-order パイプライン応答は未実装。
+
+**関連**: ADR-045 (上流側の接続再利用 — こちらは最初から pool で保持していた)、ADR-047 (撤回対象)、各エンジンの listener、`test/engines/fiber/test_tcp_listener_e2e.rb` (新規)。
 
 ---
 
