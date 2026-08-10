@@ -45,10 +45,17 @@ module Carbuncle
         # reason enum out of the schema means a new reason never needs a column.
         # `iterator_*` only moves in forwarding mode; `listener_*` only when a
         # DoT listener is configured. Unknown keys are ignored by the rollup.
+        # `listener_queries` is not an event but a per-query counter, and it is
+        # the only correct denominator-mate for listener_handshake_ok: the
+        # stats_hourly `total` column counts every query on every transport
+        # (UDP/TCP/DoT) from every client, so total/handshakes is not a
+        # queries-per-connection ratio at all. queries_* has no transport column
+        # either, so the count has to be tallied here.
         DOT_EVENTS = %w[
           iterator_handshake_ok iterator_handshake_fail
           iterator_query_fail iterator_all_failed
           listener_handshake_ok listener_handshake_fail
+          listener_queries
         ].freeze
 
         # cache values that count as "served from cache" in the rollup.

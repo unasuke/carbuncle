@@ -192,6 +192,7 @@ ORDER  BY hour DESC;
 | `dot_iterator_all_failed` | `iterator.dot_all_failed` | 同上 |
 | `dot_listener_handshake_ok` | `listener.dot_handshake_ok` | DoT リスナ設定時のみ |
 | `dot_listener_handshake_fail` | `listener.dot_handshake_fail` | 同上 |
+| `dot_listener_queries` | (イベントではない) | DoT 接続上で返した応答数 |
 
 - **`reason` では分割していない**。`reason` の列挙値をスキーマに固定しないための
   意図的な設計で、新しい `reason` が増えても列追加は要らない。カウンタが動いたら
@@ -200,8 +201,13 @@ ORDER  BY hour DESC;
   本番の `info` ではログに出ないが、カウンタは常に動く。ログレベルを上げずに
   ハンドシェイク数を追えるのはこの列だけ。
 - **`queries_per_conn`** (`carbuncle-telemetry` が導出、列ではない) は
-  `total / dot_listener_handshake_ok`。**接続再利用 (ADR-049) が効いているかの直接の
-  指標**で、1 接続 1 クエリなら ~1.0、正常な再利用ではそれより大きくなる。
+  `dot_listener_queries / dot_listener_handshake_ok`。**接続再利用 (ADR-049) が
+  効いているかの直接の指標**で、1 接続 1 クエリなら ~1.0、正常な再利用では
+  それより大きくなる。
+  **`total` を分子に使ってはいけない**: `total` は全トランスポート (UDP/TCP/DoT)・
+  全クライアントのクエリ数なので、DoT 限定のハンドシェイク数と割ると比にならない
+  (本番で 3 ハンドシェイクに対し 32259 queries/conn という無意味な値が出た)。
+  そのために `dot_listener_queries` を別に数えている。
 - 件数の出どころと再起動の制限は下の DNSSEC と同じ (in-memory タリー、`provisional`
   の時間は再起動で部分的に失われる)。
 

@@ -1986,7 +1986,7 @@ coalescing のメカニズムは Ractor (中央 Ractor) と Fiber (`Async::Condi
 
 - **`reason` で分割しない**。カウンタは「いつから起きたか」、JSON ログは「なぜ」と役割を分ける。`reason` の列挙値をスキーマに固定しないので、新しい `reason` が増えても列追加が要らない。分割が必要になれば additive に後付けできる。
 - **タリーは logger を通さない**。`@engine.observe_dot(key)` / `tel << [:dot_observe, ts, key]` を各発火点に置き、`logging.level` に関係なく数える。これが本番で `handshake_ok` を見る唯一の経路になる。
-- **`queries_per_conn` は列にせず reader で導出**する (`total / dot_listener_handshake_ok`)。ADR-049 の直接の readout で、1 接続 1 クエリなら ~1.0。
+- **`queries_per_conn` は列にせず reader で導出**する (`dot_listener_queries / dot_listener_handshake_ok`)。ADR-049 の直接の readout で、1 接続 1 クエリなら ~1.0。当初は分子に `total` を使ったが、`total` は全トランスポート・全クライアントのクエリ数なので DoT 限定のハンドシェイク数と割ると比にならない (本番の最初の読み出しで 3 ハンドシェイクに対し 32259 queries/conn という値が出て発覚)。`queries_*` に transport 列が無く既存列からは導出できないため、7 本目のカウンタ `dot_listener_queries` (DoT 接続上で返した応答数) を追加して分子にした。
 - 読み取り側 (`TelemetrySummary`) は read-only で開くため migrate できない。`dot_columns?` で列の有無を見て、無ければ 0 として扱う (`table_exists?` と同じ寛容さ)。
 
 **許容した制限**: DNSSEC タリーと同じく in-memory なので、進行中 (`provisional = 1`) の時間のカウントは再起動で部分的に失われる。上り 4 列は forwarding モードでしか動かず、現行の本番構成では常に 0。

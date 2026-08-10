@@ -236,15 +236,13 @@ class TestTelemetrySummary < Minitest::Test
 
   def test_dot_aggregation_and_queries_per_conn
     seed do |db|
-      # 40 queries served over 4 accepted DoT connections -> 10 per connection,
-      # which is the readout that tells connection reuse (ADR-049) is working.
-      4.times do |i|
-        db.insert_query(row(ts: @hour_ms + 1000 + i, qname: "ads.example.com.", qtype: 1,
-          decision: "block_nxdomain", cache: "miss", latency_ms: 5.0, rcode: 3, engine: "fiber"))
-      end
+      # 40 DoT queries over 4 accepted connections -> 10 per connection, the
+      # readout that tells connection reuse (ADR-049) is working. The 5000
+      # non-DoT queries in `total` must not leak into that ratio.
       db.rollup_hour(@hour_ms, provisional: false, engine: "fiber",
-        extra_total: 36,
-        extra_dot: {"listener_handshake_ok" => 4, "listener_handshake_fail" => 2})
+        extra_total: 5000,
+        extra_dot: {"listener_handshake_ok" => 4, "listener_handshake_fail" => 2,
+                    "listener_queries" => 40})
     end
 
     summary = S::TelemetrySummary.new(path: @path)
@@ -255,7 +253,10 @@ class TestTelemetrySummary < Minitest::Test
     assert_equal 4, dt[:dot_listener_handshake_ok]
     assert_equal 2, dt[:dot_listener_handshake_fail]
     assert_equal 0, dt[:dot_iterator_handshake_ok], "iterator side stays 0 without forwarding"
-    assert_in_delta 10.0, dt[:queries_per_dot_conn], 0.01
+    assert_equal 40, dt[:dot_listener_queries]
+    assert_in_delta 10.0, dt[:queries_per_dot_conn], 0.01,
+      "ratio is DoT queries / DoT conns - stats_hourly.total is all transports"
+    assert_equal 5000, data[:period][:total], "total still counts everything"
 
     assert_equal 4, data[:hourly].last[:dot_listener_handshake_ok]
     assert_nil data[:hourly].first[:queries_per_dot_conn], "zero-filled hour has no ratio"
@@ -267,8 +268,9 @@ class TestTelemetrySummary < Minitest::Test
   def test_dot_json_and_text_output
     seed do |db|
       db.rollup_hour(@hour_ms, provisional: false, engine: "fiber",
-        extra_total: 20,
+        extra_total: 900,
         extra_dot: {"listener_handshake_ok" => 5, "listener_handshake_fail" => 1,
+                    "listener_queries" => 20,
                     "iterator_handshake_ok" => 7, "iterator_all_failed" => 2})
     end
 
@@ -282,7 +284,7 @@ class TestTelemetrySummary < Minitest::Test
 
     out_text = StringIO.new
     S::TelemetrySummary.run(["--db", @path, "--hours", "2"], out: out_text, err: StringIO.new)
-    assert_match(/DoT in:\s+handshake ok 5\s+fail 1\s+\(4\.0 queries\/conn\)/, out_text.string)
+    assert_match(%r{DoT in:\s+20 queries over 5 conns \(4\.0 per conn\)\s+handshake fail 1}, out_text.string)
     assert_match(/DoT out:\s+handshake ok 7\s+fail 0\s+query fail 0\s+all failed 2/, out_text.string)
   end
 

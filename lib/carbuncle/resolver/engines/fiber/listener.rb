@@ -310,6 +310,11 @@ module Carbuncle
           # Listener exactly (same names, levels, payload, query_log gate).
           def after_send(query, meta, client_addr, recv_at, transport)
             response_sent_at = monotonic
+            # Counted before the `return unless qq` below and before any
+            # query_log gating: this is the denominator-mate of
+            # listener_handshake_ok, so it must track responses actually sent
+            # over DoT, not the subset that gets persisted (ADR-051).
+            @engine.observe_dot("listener_queries") if transport == :dot
             qq = query.questions.first
             return unless qq
 

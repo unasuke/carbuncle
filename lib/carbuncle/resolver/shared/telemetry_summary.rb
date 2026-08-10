@@ -95,19 +95,24 @@ module Carbuncle
               avg_latency_ms: avg,
               provisional: provisional == 1,
               **dnssec_fields(secure, insecure, bogus, indeterminate),
-              **dot_fields(dot, total || 0)
+              **dot_fields(dot)
             }
           end
         end
 
         # Flat dot_* fields plus one derived number: queries_per_dot_conn, the
-        # ratio of served queries to accepted DoT handshakes. It is the direct
-        # readout of ADR-049 — one query per connection reads as ~1.0, healthy
-        # connection reuse is well above it. nil when no DoT handshake happened.
-        def dot_fields(values, total)
+        # direct readout of ADR-049 — one query per connection reads as ~1.0,
+        # healthy reuse well above it. nil when no DoT handshake happened.
+        #
+        # Both sides come from the DoT tally. The stats_hourly `total` column
+        # must NOT be used here: it counts every query on every transport from
+        # every client, so against a DoT-only handshake count it produces a
+        # meaningless ratio (a production run showed 32259 queries/conn from
+        # 3 handshakes because ~96k UDP queries were in the numerator).
+        def dot_fields(values, _total = nil)
           counts = DOT_EVENTS.each_with_index.to_h { |e, i| [:"dot_#{e}", values[i] || 0] }
           conns = counts[:dot_listener_handshake_ok]
-          counts[:queries_per_dot_conn] = conns.zero? ? nil : total.to_f / conns
+          counts[:queries_per_dot_conn] = conns.zero? ? nil : counts[:dot_listener_queries].to_f / conns
           counts
         end
 
@@ -160,7 +165,7 @@ module Carbuncle
               rows.sum { |r| r[:dnssec_bogus] },
               rows.sum { |r| r[:dnssec_indeterminate] }
             ),
-            dot: dot_fields(DOT_EVENTS.map { |e| rows.sum { |r| r[:"dot_#{e}"] } }, total)
+            dot: dot_fields(DOT_EVENTS.map { |e| rows.sum { |r| r[:"dot_#{e}"] } })
           }
         end
 
@@ -173,7 +178,7 @@ module Carbuncle
               hour_ms: hour, total: 0, blocked: 0, cached: 0,
               avg_latency_ms: nil, provisional: false,
               **dnssec_fields(0, 0, 0, 0),
-              **dot_fields([], 0)
+              **dot_fields([])
             })
             hour += HOUR_MS
           end
@@ -210,7 +215,7 @@ module Carbuncle
               cached: cached,
               block_pct: total.zero? ? nil : blocked * 100.0 / total,
               **dnssec_fields(secure, insecure, bogus, indeterminate),
-              **dot_fields(dot, total)
+              **dot_fields(dot)
             }
           end
         end
@@ -409,9 +414,10 @@ module Carbuncle
             dt = p[:dot]
             if dt && DOT_EVENTS.any? { |e| dt[:"dot_#{e}"].to_i > 0 }
               lines << format(
-                "DoT in:      handshake ok %d  fail %d  (%s queries/conn)",
-                dt[:dot_listener_handshake_ok], dt[:dot_listener_handshake_fail],
-                dt[:queries_per_dot_conn] ? format("%.1f", dt[:queries_per_dot_conn]) : "-"
+                "DoT in:      %d queries over %d conns (%s per conn)  handshake fail %d",
+                dt[:dot_listener_queries], dt[:dot_listener_handshake_ok],
+                dt[:queries_per_dot_conn] ? format("%.1f", dt[:queries_per_dot_conn]) : "-",
+                dt[:dot_listener_handshake_fail]
               )
               up_total = dt[:dot_iterator_handshake_ok].to_i + dt[:dot_iterator_handshake_fail].to_i +
                 dt[:dot_iterator_query_fail].to_i + dt[:dot_iterator_all_failed].to_i

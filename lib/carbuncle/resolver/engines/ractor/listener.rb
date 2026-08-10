@@ -183,6 +183,12 @@ module Carbuncle
                 if reply.respond_to?(:response_bytes)
                   Carbuncle::Resolver::Engines::Ractor::Listener.send_back(t, sock, conn, from, reply.response_bytes)
                   response_sent_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+                  # Denominator-mate of listener_handshake_ok (ADR-051): counted
+                  # per response actually sent over DoT, before any query_log
+                  # gating below.
+                  if t == :dot && tel
+                    tel << [:dot_observe, (Time.now.to_f * 1000).to_i, "listener_queries"]
+                  end
                   # Phase 2 spec §6.2 + plan fluffy-sniffing-candy.md — emit
                   # query.resolved / query.blocked depending on decision,
                   # then hand the row to TelemetryRactor (record_query).
