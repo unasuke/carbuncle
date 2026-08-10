@@ -152,14 +152,18 @@ DoT のハンドシェイク／転送は失敗しても平文フォールバッ�
 
 ### tail の例
 
+`-o cat` のストリームには systemd 自身のメッセージ（`Started ...`）など JSON でない行が
+混ざるため、素の `jq` はそこで `parse error` を起こして止まる。`-R` + `fromjson?` で
+非 JSON 行を捨てる。
+
 ```sh
 # 上流 DoT の失敗だけ追う（reason で切り分け）
 journalctl -u carbuncle-resolver -f -o cat \
-  | jq -c 'select(.event|startswith("iterator.dot_"))'
+  | jq -c -R 'fromjson? | select((.event? // "") | startswith("iterator.dot_"))'
 
 # inbound ハンドシェイク失敗のクライアント別集計（証明書更新直後の切り分け）
 journalctl -u carbuncle-resolver --since "-1h" -o cat \
-  | jq -r 'select(.event=="listener.dot_handshake_fail") | .payload.client_addr' \
+  | jq -r -R 'fromjson? | select(.event? == "listener.dot_handshake_fail") | .payload.client_addr' \
   | sort | uniq -c | sort -rn
 ```
 
