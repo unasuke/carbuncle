@@ -1890,7 +1890,7 @@ coalescing のメカニズムは Ractor (中央 Ractor) と Fiber (`Async::Condi
 3. **NXDOMAIN/NODATA NSEC 剥奪**: `finalize_nx/nodata` の `msg.authority.select { SOA }` が NSEC/NSEC3/RRSIG を破棄 → `denial_rrsets` 空 → `build_chain` 否認分岐も `:insecure`。
 4. **Aggressive NSEC 飢餓**: `dv.aggressive_insert` が（剥奪済みの）iterator 応答から `denial_rrsets` を読み常に空 → RFC 8198 キャッシュが永久に空。
 5. **キャッシュ書き込み/読み込み**: `CacheWrite.answer_entry` が `response.answers` のみ rdata に格納し `rrsig: nil` ハードコード、`build_response_from_cache` も `entry.rrsig` 未使用 → 上 5 つを直しても hit で再剥奪。
-6. **クライアント出力**: 修正後は state.final に RRSIG が乗るが、コーデックは全 RR を盲目的にエンコードし DO bit フィルタが存在しない → 非 DO クライアントに DNSSEC バイトが漏れ RFC 6840 §5.9 違反。
+6. **クライアント出力**: 修正後は state.final に RRSIG が乗るが、コーデックは全 RR を盲目的にエンコードし DO bit フィルタが存在しない → 非 DO クライアントに DNSSEC バイトが漏れ RFC 4035 §3.2.1 違反。
 
 加えて、production 上で本修正だけでは検証が成立しないことが手動 E2E で判明: **DS クエリが子ゾーン (delegation 先) に送られていた**。RFC 4035 §2.4 / §5.2 に従って親ゾーンに送る必要があるが、`Pure::Iterative` がそれを意識していなかった (代わりに `Cache.closest_delegation(qname)` が子の delegation を返していた)。
 
@@ -1899,7 +1899,8 @@ coalescing のメカニズムは Ractor (中央 Ractor) と Fiber (`Async::Condi
 - **`finalize_answer/nx/nodata` を `state.dnssec` ゲートで外科的保持** — DNSSEC ON のときだけ RRSIG (type_covered ∈ {qtype, CNAME}) と否認 NSEC/NSEC3 + RRSIG を残す。OFF は今日のバイト同一動作。
 - **DS クエリの親ゾーン経路**: `next_action :need_delegation` で qtype==DS の場合、parent name (leftmost label を除いた suffix) で `[:delegation_lookup, parent]` を発行。これで DS / example. の delegation lookup は `.` (または上位の cached delegation) を返し、クエリは親 NS に届く。
 - **`Cache::Entry.rrsig` フィールドの意味を再定義** (現状未使用) — DNSSEC 補助レコードの配列 (positive では Array<RRSIG>、negative では NSEC/NSEC3/RRSIG 混在)。`cache_write.answer_entry` が positive で RRSIG を、negative で NSEC/NSEC3/RRSIG を rrsig に隔離 (rdata は今日通り「型付き RR」のみ)。`build_response_from_cache` が rrsig を復元して 2nd パス検証が cache hit でも成立。`dnssec_state` は `:indeterminate` のままで、cache hit 毎に再検証 (CPU のみ・ネットワーク不要)。
-- **`DnssecValidation.apply` を DO bit フィルタの単一チョークポイント**にする。`client_query.edns&.do_flag` も `header.ad == 1` も無いとき、answers/authority/additional から `Wire::DnssecRR::*` を strip し header の an/ns/ar count を recompute (EDNS OPT は別フィールドなので不変)。CD=1 でも DO=1 なら RRSIG 通過 (RFC 6840 §5.9: CD は検証を切るが可視性は DO で制御)。
+- **`DnssecValidation.apply` を DO bit フィルタの単一チョークポイント**にする。`client_query.edns&.do_flag` が無いとき、answers/authority/additional から `Wire::DnssecRR::*` を strip し header の an/ns/ar count を recompute (EDNS OPT は別フィールドなので不変)。CD=1 でも DO=1 なら RRSIG 通過 (CD は検証を切るが可視性は DO で制御)。
+  - **2026-08-11 訂正**: 当初この条件を「DO=1 **または** クエリの AD=1」とし RFC 6840 §5.9 を根拠に挙げていたが、§5.9 は CD ビットの節で無関係、かつ §5.7 は AD=1 を「DO で DNSSEC データを要求することなく AD ビットを理解していると示す signal」と定義しており、レコードの同梱は要求しない。可視性の根拠は RFC 4035 §3.2.1 の DO のみが正しい。`dig`/`kdig` が既定で `AD=1 DO=0` を送るため、本番の DoT リスナ確認中に非 DO クライアントへ RRSIG が漏れているのを発見して訂正した。AD **ビットを立てる**条件は `secure` かつ (DO=1 または AD=1) のままで正しい (§5.8、`DNSSEC::Response.ad_bit?`)。
 - **DNSSEC 副解決 (DS/DNSKEY) は QNAME minimization を無効化**して呼ぶ。サブクエリは「(name, type) の権威応答が欲しい」という性質なので、QMin の中間 NS プローブは目的に反する。fiber/ractor の `run_state_machine` に `qname_minimization:` パラメータを追加し、resolve_message lambda から `false` を渡す (SyncDriver の resolve_internal は既にこれ)。
 
 **許容した制限**:

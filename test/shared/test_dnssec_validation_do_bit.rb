@@ -60,11 +60,21 @@ class TestDnssecValidationDoBit < Minitest::Test
     assert_equal 1, msg.header.ad, "AD bit set per ADR-040"
   end
 
-  # === AD=1 in query: same as DO=1 per RFC 6840 §5.7 ===============
+  # === AD=1 without DO: AD bit yes, DNSSEC records no ==============
+  #
+  # RFC 6840 §5.7: AD=1 in a query says the requester understands the AD bit
+  # "without also requesting DNSSEC data via the DO bit". So the reply still
+  # carries AD (§5.8) but the auxiliary records are stripped. `dig`/`kdig` send
+  # AD=1 DO=0 by default, so this is the common stub case.
 
-  def test_ad_in_query_keeps_dnssec_records
+  def test_ad_in_query_without_do_strips_records_but_keeps_ad_bit
     msg = DV.apply(response_with_dnssec, client_query(do_flag: false, ad: 1), secure_result(ad: 1))
-    assert(msg.answers.any? { |rr| rr.is_a?(D::RRSIG) }, "AD=1 query: DNSSEC records visible")
+    refute(msg.answers.any? { |rr| rr.is_a?(D::RRSIG) }, "AD=1 DO=0: RRSIG stripped from answers")
+    refute(msg.authority.any? { |rr| rr.is_a?(D::NSEC) }, "AD=1 DO=0: NSEC stripped from authority")
+    assert(msg.answers.any? { |rr| rr.is_a?(W::RR::A) }, "non-DNSSEC answer remains")
+    assert_equal 1, msg.header.ad, "AD bit still set per RFC 6840 §5.8"
+    assert_equal msg.answers.length, msg.header.an_count, "an_count recomputed"
+    assert_equal msg.authority.length, msg.header.ns_count, "ns_count recomputed"
   end
 
   # === DO=0 AD=0: strip everything, recompute counts ===============

@@ -51,9 +51,9 @@ module Carbuncle
         # this to produce the client-facing message — last touch before the
         # listener encodes bytes for the client, so this is also where we strip
         # DNSSEC auxiliary records for clients that didn't ask for them
-        # (RFC 6840 §5.9: DNSSEC RRs only flow back when the query set DO=1 or
-        # AD=1). Internal flows that need the records — the cache and the
-        # aggressive NSEC cache — both touch `response` before apply runs.
+        # (RFC 4035 §3.2.1: DNSSEC RRs only flow back when the query set DO=1).
+        # Internal flows that need the records — the cache and the aggressive
+        # NSEC cache — both touch `response` before apply runs.
         # @return [Wire::Message]
         def apply(response, client_query, result)
           if result.servfail?
@@ -64,11 +64,14 @@ module Carbuncle
           strip_dnssec_rrs(msg)
         end
 
-        # True when the client opted in to DNSSEC records on the response, per
-        # RFC 6840 §5.7/§5.9 (DO bit OR AD bit in the query).
+        # True when the client opted in to DNSSEC records on the response: the
+        # DO bit and only the DO bit (RFC 4035 §3.2.1). AD=1 in a query is NOT
+        # such an opt-in — RFC 6840 §5.7 defines it as a signal that the
+        # requester understands the AD bit "without also requesting DNSSEC data
+        # via the DO bit". AD=1 still influences whether we *set* AD on the
+        # reply (§5.8), which is `DNSSEC::Response.ad_bit?`'s job, not this one.
         def dnssec_visible_to_client?(client_query)
-          do_flag = client_query.edns&.do_flag ? true : false
-          do_flag || client_query.header.ad == 1
+          client_query.edns&.do_flag ? true : false
         end
 
         # Filter `Wire::DnssecRR::*` out of answers / authority / additional and
