@@ -16,18 +16,25 @@ class TestFiberDotEvents < Minitest::Test
   F = Carbuncle::Resolver::Engines::Fiber
 
   # Minimal engine double: the transport only touches #limits, #forwarders,
-  # #query_log and #log.
+  # #query_log, #log and #observe_dot.
   class FakeEngine
-    attr_reader :logs, :limits, :forwarders
+    attr_reader :logs, :observed, :limits, :forwarders
 
     def initialize(limits, forwarders)
       @limits = limits
       @forwarders = forwarders
       @logs = []
+      @observed = []
     end
 
     def log(level, name, **payload)
       @logs << [level, name, payload]
+    end
+
+    # ADR-051: the layer-2 counter is fed separately from the JSON event so it
+    # is unaffected by logging.level.
+    def observe_dot(key)
+      @observed << key
     end
 
     def query_log = :blocked_only
@@ -52,6 +59,7 @@ class TestFiberDotEvents < Minitest::Test
     fail_log = engine.logs.find { |l| l[1] == "iterator.dot_handshake_fail" }
     refute_nil fail_log, "expected iterator.dot_handshake_fail; saw #{engine.logs.map { |l| l[1] }.inspect}"
     assert_equal "connect", fail_log[2][:reason]
+    assert_includes engine.observed, "iterator_handshake_fail", "layer-2 counter moves too"
   end
 
   def test_up_handshake_ok_emits_event_with_tls_version
@@ -68,6 +76,7 @@ class TestFiberDotEvents < Minitest::Test
     ok_log = engine.logs.find { |l| l[1] == "iterator.dot_handshake_ok" }
     refute_nil ok_log, "expected iterator.dot_handshake_ok; saw #{engine.logs.map { |l| l[1] }.inspect}"
     assert_match(/\ATLSv1\./, ok_log[2][:tls_version])
+    assert_includes engine.observed, "iterator_handshake_ok", "layer-2 counter moves too"
   end
 
   private

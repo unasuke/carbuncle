@@ -62,8 +62,8 @@ resolver の UID だけ。
 |-------|------|
 | `meta` | key/value。`contract_version` などを保持 |
 | `queries_YYYYMMDD` | UTC 日付ごとの partition。1 クエリ 1 行 (blocked_only では非 allow のみ) |
-| `stats_hourly` | UTC 1 時間ごとの集計。`provisional = 1` は進行中の時間。Phase 4 で `dnssec_*` 4 列追加 (§4「DNSSEC 保護率の読み方」) |
-| `stats_hourly_by_engine` | 上記の **engine 別** 内訳 (`PRIMARY KEY (hour, engine)`)。同じく `dnssec_*` 4 列を持つ |
+| `stats_hourly` | UTC 1 時間ごとの集計。`provisional = 1` は進行中の時間。Phase 4 で `dnssec_*` 4 列、Phase 5 で `dot_*` 6 列を追加 (§4) |
+| `stats_hourly_by_engine` | 上記の **engine 別** 内訳 (`PRIMARY KEY (hour, engine)`)。同じく `dnssec_*` / `dot_*` 列を持つ |
 
 partition 名は **UTC 日付** で決まる (JST 変換は書き込み時に行わない)。詳細は
 README §3。
@@ -177,6 +177,33 @@ ORDER  BY hour DESC;
 
 > `carbuncle-telemetry` の出力にも period 単位の "By engine" 内訳 (text 表 +
 > JSON `by_engine`) が出る。
+
+### DoT カウンタの読み方
+
+`stats_hourly` / `stats_hourly_by_engine` の `dot_*` 6 列は、DoT の層 1 イベントと
+1 対 1 に対応する件数 (ADR-051)。層 1 が「なぜ」を JSON ログで説明するのに対し、
+この列は「いつから起きているか」を答える。
+
+| 列 | 対応イベント | 動く条件 |
+|----|--------------|----------|
+| `dot_iterator_handshake_ok` | `iterator.dot_handshake_ok` | forwarding モード時のみ |
+| `dot_iterator_handshake_fail` | `iterator.dot_handshake_fail` | 同上 |
+| `dot_iterator_query_fail` | `iterator.dot_query_fail` | 同上 |
+| `dot_iterator_all_failed` | `iterator.dot_all_failed` | 同上 |
+| `dot_listener_handshake_ok` | `listener.dot_handshake_ok` | DoT リスナ設定時のみ |
+| `dot_listener_handshake_fail` | `listener.dot_handshake_fail` | 同上 |
+
+- **`reason` では分割していない**。`reason` の列挙値をスキーマに固定しないための
+  意図的な設計で、新しい `reason` が増えても列追加は要らない。カウンタが動いたら
+  JSON ログ (`docs/dot.md` §観測) を見て原因を切り分ける。
+- **`logging.level` から独立**。`listener.dot_handshake_ok` は `debug` イベントなので
+  本番の `info` ではログに出ないが、カウンタは常に動く。ログレベルを上げずに
+  ハンドシェイク数を追えるのはこの列だけ。
+- **`queries_per_conn`** (`carbuncle-telemetry` が導出、列ではない) は
+  `total / dot_listener_handshake_ok`。**接続再利用 (ADR-049) が効いているかの直接の
+  指標**で、1 接続 1 クエリなら ~1.0、正常な再利用ではそれより大きくなる。
+- 件数の出どころと再起動の制限は下の DNSSEC と同じ (in-memory タリー、`provisional`
+  の時間は再起動で部分的に失われる)。
 
 ### DNSSEC 保護率の読み方
 

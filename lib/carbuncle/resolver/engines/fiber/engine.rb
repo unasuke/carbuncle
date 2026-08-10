@@ -171,6 +171,15 @@ module Carbuncle
             @logger&.public_send(level, name, **payload)
           end
 
+          # DoT layer-2 counter (ADR-051). Timestamped here so the call sites
+          # stay one-liners. Deliberately NOT routed through @logger: the paired
+          # JSON event may be filtered out by logging.level (dot_handshake_ok is
+          # debug), but the counter has to move regardless.
+          # @param key [String] one of TelemetryDB::DOT_EVENTS
+          def observe_dot(key)
+            @telemetry&.observe_dot((Time.now.to_f * 1000).to_i, key)
+          end
+
           # engine_info for the Control Plane (mirrors the RactorEngine shape).
           def engine_info
             uptime_sec = @started_at_epoch_ms ? (Time.now.to_f * 1000 - @started_at_epoch_ms) / 1000.0 : 0.0

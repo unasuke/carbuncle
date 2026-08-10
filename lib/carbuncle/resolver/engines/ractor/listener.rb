@@ -328,6 +328,7 @@ module Carbuncle
           end
 
           def self.dot_listener_handshake_ok_event(tel, client_addr, ssl)
+            tel << [:dot_observe, (Time.now.to_f * 1000).to_i, "listener_handshake_ok"] if tel
             return unless tel
             tel << [:event, :debug, "listener.dot_handshake_ok", {
               client_addr: client_addr, tls_version: ssl.ssl_version, cipher: ssl.cipher&.first
@@ -335,6 +336,7 @@ module Carbuncle
           end
 
           def self.dot_listener_handshake_fail_event(tel, client_addr, reason, error)
+            tel << [:dot_observe, (Time.now.to_f * 1000).to_i, "listener_handshake_fail"] if tel
             return unless tel
             payload = {client_addr: client_addr, reason: reason}
             if error

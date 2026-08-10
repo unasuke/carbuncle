@@ -23,6 +23,9 @@ class TestUpstreamTlsSendRecv < Minitest::Test
   # enough since this test asserts on the returned bytes, not the events.
   EngineStub = Struct.new(:limits) do
     def log(*, **) = nil
+
+    # ADR-051 layer-2 counter hook; no-op here (this test asserts on bytes).
+    def observe_dot(*) = nil
   end
 
   def setup

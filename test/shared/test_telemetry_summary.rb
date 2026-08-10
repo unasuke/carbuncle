@@ -232,6 +232,69 @@ class TestTelemetrySummary < Minitest::Test
     assert_nil parsed["period"]["dnssec"]["secure_pct"]
   end
 
+  # Phase 5 — DoT layer-2 counters (ADR-051).
+
+  def test_dot_aggregation_and_queries_per_conn
+    seed do |db|
+      # 40 queries served over 4 accepted DoT connections -> 10 per connection,
+      # which is the readout that tells connection reuse (ADR-049) is working.
+      4.times do |i|
+        db.insert_query(row(ts: @hour_ms + 1000 + i, qname: "ads.example.com.", qtype: 1,
+          decision: "block_nxdomain", cache: "miss", latency_ms: 5.0, rcode: 3, engine: "fiber"))
+      end
+      db.rollup_hour(@hour_ms, provisional: false, engine: "fiber",
+        extra_total: 36,
+        extra_dot: {"listener_handshake_ok" => 4, "listener_handshake_fail" => 2})
+    end
+
+    summary = S::TelemetrySummary.new(path: @path)
+    data = summary.summary(hours: 2, top: 5)
+    summary.close
+
+    dt = data[:period][:dot]
+    assert_equal 4, dt[:dot_listener_handshake_ok]
+    assert_equal 2, dt[:dot_listener_handshake_fail]
+    assert_equal 0, dt[:dot_iterator_handshake_ok], "iterator side stays 0 without forwarding"
+    assert_in_delta 10.0, dt[:queries_per_dot_conn], 0.01
+
+    assert_equal 4, data[:hourly].last[:dot_listener_handshake_ok]
+    assert_nil data[:hourly].first[:queries_per_dot_conn], "zero-filled hour has no ratio"
+
+    fiber = data[:by_engine].find { |e| e[:engine] == "fiber" }
+    assert_equal 4, fiber[:dot_listener_handshake_ok]
+  end
+
+  def test_dot_json_and_text_output
+    seed do |db|
+      db.rollup_hour(@hour_ms, provisional: false, engine: "fiber",
+        extra_total: 20,
+        extra_dot: {"listener_handshake_ok" => 5, "listener_handshake_fail" => 1,
+                    "iterator_handshake_ok" => 7, "iterator_all_failed" => 2})
+    end
+
+    out_json = StringIO.new
+    S::TelemetrySummary.run(["--db", @path, "--hours", "2", "--json"], out: out_json, err: StringIO.new)
+    parsed = JSON.parse(out_json.string)
+    assert_equal 5, parsed["period"]["dot"]["listener_handshake_ok"]
+    assert_equal 2, parsed["period"]["dot"]["iterator_all_failed"]
+    assert_in_delta 4.0, parsed["period"]["dot"]["queries_per_conn"], 0.01
+    assert_equal 5, parsed["hourly"].last["dot_listener_handshake_ok"]
+
+    out_text = StringIO.new
+    S::TelemetrySummary.run(["--db", @path, "--hours", "2"], out: out_text, err: StringIO.new)
+    assert_match(/DoT in:\s+handshake ok 5\s+fail 1\s+\(4\.0 queries\/conn\)/, out_text.string)
+    assert_match(/DoT out:\s+handshake ok 7\s+fail 0\s+query fail 0\s+all failed 2/, out_text.string)
+  end
+
+  def test_dot_section_absent_when_no_dot_traffic
+    seed do |db|
+      db.rollup_hour(@hour_ms, provisional: false, engine: "ractor")
+    end
+    out_text = StringIO.new
+    S::TelemetrySummary.run(["--db", @path, "--hours", "2"], out: out_text, err: StringIO.new)
+    refute_match(/DoT in:/, out_text.string, "no DoT line when every counter is zero")
+  end
+
   private
 
   def seed

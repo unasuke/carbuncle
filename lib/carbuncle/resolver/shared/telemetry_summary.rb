@@ -23,6 +23,10 @@ module Carbuncle
       class TelemetrySummary
         HOUR_MS = 3_600_000
 
+        # Column suffixes for the DoT layer-2 counters, from the writer side so
+        # the two never drift (ADR-051).
+        DOT_EVENTS = Carbuncle::Resolver::Shared::TelemetryDB::DOT_EVENTS
+
         attr_reader :path
 
         def initialize(path:)
@@ -72,9 +76,13 @@ module Carbuncle
 
         def stats_hourly_rows(from_ms, to_ms)
           return [] unless table_exists?("stats_hourly")
-          @db.execute(<<~SQL, [from_ms, to_ms]).map do |hour, total, blocked, cached, avg, provisional, secure, insecure, bogus, indeterminate|
+          # We open read-only, so a DB that predates ADR-051 cannot be migrated
+          # here — select the columns only when they exist and report zeros
+          # otherwise, the same tolerance table_exists? gives older schemas.
+          dot_select = dot_columns?("stats_hourly") ? ", " + DOT_EVENTS.map { |e| "dot_#{e}" }.join(", ") : ""
+          @db.execute(<<~SQL, [from_ms, to_ms]).map do |hour, total, blocked, cached, avg, provisional, secure, insecure, bogus, indeterminate, *dot|
             SELECT hour, total, blocked, cached, avg_latency_ms, provisional,
-                   dnssec_secure, dnssec_insecure, dnssec_bogus, dnssec_indeterminate
+                   dnssec_secure, dnssec_insecure, dnssec_bogus, dnssec_indeterminate#{dot_select}
             FROM stats_hourly
             WHERE hour >= ? AND hour < ?
             ORDER BY hour ASC
@@ -86,9 +94,21 @@ module Carbuncle
               cached: cached || 0,
               avg_latency_ms: avg,
               provisional: provisional == 1,
-              **dnssec_fields(secure, insecure, bogus, indeterminate)
+              **dnssec_fields(secure, insecure, bogus, indeterminate),
+              **dot_fields(dot, total || 0)
             }
           end
+        end
+
+        # Flat dot_* fields plus one derived number: queries_per_dot_conn, the
+        # ratio of served queries to accepted DoT handshakes. It is the direct
+        # readout of ADR-049 — one query per connection reads as ~1.0, healthy
+        # connection reuse is well above it. nil when no DoT handshake happened.
+        def dot_fields(values, total)
+          counts = DOT_EVENTS.each_with_index.to_h { |e, i| [:"dot_#{e}", values[i] || 0] }
+          conns = counts[:dot_listener_handshake_ok]
+          counts[:queries_per_dot_conn] = conns.zero? ? nil : total.to_f / conns
+          counts
         end
 
         # Build the flat dnssec_* fields (four counts + evaluated + secure_pct)
@@ -139,7 +159,8 @@ module Carbuncle
               rows.sum { |r| r[:dnssec_insecure] },
               rows.sum { |r| r[:dnssec_bogus] },
               rows.sum { |r| r[:dnssec_indeterminate] }
-            )
+            ),
+            dot: dot_fields(DOT_EVENTS.map { |e| rows.sum { |r| r[:"dot_#{e}"] } }, total)
           }
         end
 
@@ -151,7 +172,8 @@ module Carbuncle
             buckets << (by_hour[hour] || {
               hour_ms: hour, total: 0, blocked: 0, cached: 0,
               avg_latency_ms: nil, provisional: false,
-              **dnssec_fields(0, 0, 0, 0)
+              **dnssec_fields(0, 0, 0, 0),
+              **dot_fields([], 0)
             })
             hour += HOUR_MS
           end
@@ -164,10 +186,15 @@ module Carbuncle
         # pre-feature DB (table absent) by returning []. Sorted by engine name.
         def by_engine_rows(from_ms, to_ms)
           return [] unless table_exists?("stats_hourly_by_engine")
-          @db.execute(<<~SQL, [from_ms, to_ms]).map do |engine, total, blocked, cached, secure, insecure, bogus, indeterminate|
+          dot_select = if dot_columns?("stats_hourly_by_engine")
+            ", " + DOT_EVENTS.map { |e| "SUM(dot_#{e}) AS dot_#{e}" }.join(", ")
+          else
+            ""
+          end
+          @db.execute(<<~SQL, [from_ms, to_ms]).map do |engine, total, blocked, cached, secure, insecure, bogus, indeterminate, *dot|
             SELECT engine, SUM(total) AS total, SUM(blocked) AS blocked, SUM(cached) AS cached,
                    SUM(dnssec_secure) AS dnssec_secure, SUM(dnssec_insecure) AS dnssec_insecure,
-                   SUM(dnssec_bogus) AS dnssec_bogus, SUM(dnssec_indeterminate) AS dnssec_indeterminate
+                   SUM(dnssec_bogus) AS dnssec_bogus, SUM(dnssec_indeterminate) AS dnssec_indeterminate#{dot_select}
             FROM stats_hourly_by_engine
             WHERE hour >= ? AND hour < ?
             GROUP BY engine
@@ -182,7 +209,8 @@ module Carbuncle
               blocked: blocked,
               cached: cached,
               block_pct: total.zero? ? nil : blocked * 100.0 / total,
-              **dnssec_fields(secure, insecure, bogus, indeterminate)
+              **dnssec_fields(secure, insecure, bogus, indeterminate),
+              **dot_fields(dot, total)
             }
           end
         end
@@ -237,6 +265,14 @@ module Carbuncle
 
         def table_exists?(name)
           !@db.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", [name]).empty?
+        end
+
+        # Memoised per table: does this DB carry the ADR-051 dot_* columns?
+        def dot_columns?(table)
+          @dot_columns ||= {}
+          return @dot_columns[table] if @dot_columns.key?(table)
+          cols = @db.execute("PRAGMA table_info(#{table})").map { |c| c[1] }
+          @dot_columns[table] = cols.include?("dot_#{DOT_EVENTS.first}")
         end
 
         # ================= CLI =================
@@ -330,7 +366,8 @@ module Carbuncle
                 block_pct: data[:period][:block_pct],
                 cache_pct: data[:period][:cache_pct],
                 avg_latency_ms: data[:period][:avg_latency_ms],
-                dnssec: dnssec_json(data[:period][:dnssec])
+                dnssec: dnssec_json(data[:period][:dnssec]),
+                dot: dot_json(data[:period][:dot])
               },
               hourly: data[:hourly].map do |h|
                 {
@@ -344,7 +381,9 @@ module Carbuncle
                   dnssec_insecure: h[:dnssec_insecure],
                   dnssec_bogus: h[:dnssec_bogus],
                   dnssec_indeterminate: h[:dnssec_indeterminate],
-                  dnssec_secure_pct: h[:dnssec_secure_pct]
+                  dnssec_secure_pct: h[:dnssec_secure_pct],
+                  **DOT_EVENTS.each_with_object({}) { |e, acc| acc[:"dot_#{e}"] = h[:"dot_#{e}"] },
+                  queries_per_dot_conn: h[:queries_per_dot_conn]
                 }
               end,
               by_engine: data[:by_engine],
@@ -367,6 +406,23 @@ module Carbuncle
               dn[:dnssec_secure], dn[:dnssec_insecure], dn[:dnssec_bogus],
               dn[:dnssec_indeterminate], pct(dn[:dnssec_secure_pct])
             )
+            dt = p[:dot]
+            if dt && DOT_EVENTS.any? { |e| dt[:"dot_#{e}"].to_i > 0 }
+              lines << format(
+                "DoT in:      handshake ok %d  fail %d  (%s queries/conn)",
+                dt[:dot_listener_handshake_ok], dt[:dot_listener_handshake_fail],
+                dt[:queries_per_dot_conn] ? format("%.1f", dt[:queries_per_dot_conn]) : "-"
+              )
+              up_total = dt[:dot_iterator_handshake_ok].to_i + dt[:dot_iterator_handshake_fail].to_i +
+                dt[:dot_iterator_query_fail].to_i + dt[:dot_iterator_all_failed].to_i
+              if up_total > 0
+                lines << format(
+                  "DoT out:     handshake ok %d  fail %d  query fail %d  all failed %d",
+                  dt[:dot_iterator_handshake_ok], dt[:dot_iterator_handshake_fail],
+                  dt[:dot_iterator_query_fail], dt[:dot_iterator_all_failed]
+                )
+              end
+            end
             lines << "Avg latency: #{latency(p[:avg_latency_ms])}"
             lines << ""
             lines << "Hourly:"
@@ -405,6 +461,15 @@ module Carbuncle
             lines << ""
             lines << "DB size: #{human_size(data[:db_size])}"
             lines.join("\n")
+          end
+
+          # Period DoT counters as a nested object, mirroring dnssec_json. Keys
+          # drop the dot_ prefix; queries_per_dot_conn rides along as `reuse`
+          # since that is what the number is for (ADR-049/051).
+          def dot_json(d)
+            return nil if d.nil?
+            DOT_EVENTS.each_with_object({}) { |e, acc| acc[e.to_sym] = d[:"dot_#{e}"] }
+              .merge(queries_per_conn: d[:queries_per_dot_conn])
           end
 
           # Period DNSSEC counts as a nested JSON object with unprefixed keys

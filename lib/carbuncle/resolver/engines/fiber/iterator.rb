@@ -335,12 +335,14 @@ module Carbuncle
           # to tell why forwarding degraded in production. These emit structured
           # events at the moment of failure; success is debug-only.
           def dot_handshake_ok_event(forwarder, ssl)
+            @engine.observe_dot("iterator_handshake_ok")
             @engine.log(:debug, "iterator.dot_handshake_ok",
               forwarder_addr: forwarder.address, port: forwarder.port,
               tls_version: ssl.ssl_version, cipher: ssl.cipher&.first, profile: forwarder.profile)
           end
 
           def dot_handshake_fail_event(forwarder, reason, error)
+            @engine.observe_dot("iterator_handshake_fail")
             payload = {forwarder_addr: forwarder.address, port: forwarder.port, profile: forwarder.profile, reason: reason}
             if error
               payload[:error_class] = error.class.name
@@ -353,6 +355,7 @@ module Carbuncle
           # read, timeout). `error` nil means the transport returned no bytes
           # without raising.
           def dot_query_fail_event(forwarder, error)
+            @engine.observe_dot("iterator_query_fail")
             payload = {forwarder_addr: forwarder.address, port: forwarder.port, reason: error ? "exception" : "no_response"}
             payload[:error_class] = error.class.name if error
             @engine.log(:warn, "iterator.dot_query_fail", **payload)
@@ -361,6 +364,7 @@ module Carbuncle
           # Every configured forwarder failed transport → the client gets SERVFAIL.
           # qname is intentionally omitted (upstream-focused event; no client PII).
           def dot_all_failed_event
+            @engine.observe_dot("iterator_all_failed")
             @engine.log(:warn, "iterator.dot_all_failed", forwarders_tried: @engine.forwarders.size)
           end
 

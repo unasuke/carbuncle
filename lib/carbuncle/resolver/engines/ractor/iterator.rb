@@ -492,7 +492,12 @@ module Carbuncle
           # every failure into a bare nil, so a dead / misconfigured upstream is
           # invisible in production. These ship a structured event to the
           # TelemetryRactor at the moment of failure; success is debug-only.
+          def self.dot_observe(tel_r, key)
+            tel_r << [:dot_observe, (Time.now.to_f * 1000).to_i, key] if tel_r
+          end
+
           def self.dot_handshake_ok_event(tel_r, forwarder, ssl)
+            dot_observe(tel_r, "iterator_handshake_ok")
             return unless tel_r
             tel_r << [:event, :debug, "iterator.dot_handshake_ok", {
               forwarder_addr: forwarder.address, port: forwarder.port,
@@ -501,6 +506,7 @@ module Carbuncle
           end
 
           def self.dot_handshake_fail_event(tel_r, forwarder, reason, error)
+            dot_observe(tel_r, "iterator_handshake_fail")
             return unless tel_r
             payload = {forwarder_addr: forwarder.address, port: forwarder.port, profile: forwarder.profile, reason: reason}
             if error
@@ -511,6 +517,7 @@ module Carbuncle
           end
 
           def self.dot_query_fail_event(tel_r, forwarder, error)
+            dot_observe(tel_r, "iterator_query_fail")
             return unless tel_r
             payload = {forwarder_addr: forwarder.address, port: forwarder.port, reason: error ? "exception" : "no_response"}
             payload[:error_class] = error.class.name if error
@@ -520,6 +527,7 @@ module Carbuncle
           # Every configured forwarder failed transport → SERVFAIL to the client.
           # qname is intentionally omitted (upstream-focused; no client PII).
           def self.dot_all_failed_event(tel_r, forwarders)
+            dot_observe(tel_r, "iterator_all_failed")
             return unless tel_r
             tel_r << [:event, :warn, "iterator.dot_all_failed", {forwarders_tried: forwarders.size}]
           end

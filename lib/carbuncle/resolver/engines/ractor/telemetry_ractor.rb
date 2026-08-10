@@ -50,6 +50,10 @@ module Carbuncle
               # when a db relay target exists, and each closed hour is dropped on
               # its finalize rollup to keep memory bounded.
               dnssec_by_hour = {}
+              # DoT layer-2 tally (ADR-051), same gating and lifetime as the
+              # DNSSEC one. Independent of logging.level: listener.dot_handshake_ok
+              # is a debug event but its counter must move at info too.
+              dot_by_hour = {}
               started_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 
               if db_on && target
@@ -117,12 +121,22 @@ module Carbuncle
                         hour = ts - (ts % 3_600_000)
                         (dnssec_by_hour[hour] ||= Hash.new(0))[state] += 1
                       end
+                    when :dot_observe
+                      if target
+                        _, ts, key = msg
+                        hour = ts - (ts % 3_600_000)
+                        (dot_by_hour[hour] ||= Hash.new(0))[key] += 1
+                      end
                     when :rollup_now
                       hour_ms, provisional = msg[1], msg[2]
                       if target
                         prov = provisional ? true : false
-                        target << [:rollup, hour_ms, prov, dnssec_by_hour[hour_ms]&.dup || {}]
-                        dnssec_by_hour.delete(hour_ms) unless prov
+                        target << [:rollup, hour_ms, prov, dnssec_by_hour[hour_ms]&.dup || {},
+                          dot_by_hour[hour_ms]&.dup || {}]
+                        unless prov
+                          dnssec_by_hour.delete(hour_ms)
+                          dot_by_hour.delete(hour_ms)
+                        end
                       end
                     when :finalize_sweep
                       target << [:finalize_sweep] if target

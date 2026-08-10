@@ -30,6 +30,11 @@ module Carbuncle
             # partition; shipped into rollup_hour(extra_dnssec:) and dropped per
             # closed hour on finalize.
             @dnssec_by_hour = {}
+            # Same shape for the DoT layer-2 counters (ADR-051). Kept separate
+            # from the JSON events so the tally is unaffected by logging.level —
+            # listener.dot_handshake_ok is a debug event, but its counter has to
+            # move at info too or connection reuse is invisible in production.
+            @dot_by_hour = {}
           end
 
           def enabled?
@@ -64,6 +69,11 @@ module Carbuncle
             @queue&.push([:dnssec_observe, ts, state])
           end
 
+          # @param key [String] one of TelemetryDB::DOT_EVENTS
+          def observe_dot(ts, key)
+            @queue&.push([:dot_observe, ts, key])
+          end
+
           def stop
             [@rollup_timer, @sweep_timer].each do |t|
               t&.kill
@@ -93,10 +103,17 @@ module Carbuncle
                 when :dnssec_observe
                   hour = msg[1] - (msg[1] % 3_600_000)
                   (@dnssec_by_hour[hour] ||= Hash.new(0))[msg[2]] += 1
+                when :dot_observe
+                  hour = msg[1] - (msg[1] % 3_600_000)
+                  (@dot_by_hour[hour] ||= Hash.new(0))[msg[2]] += 1
                 when :rollup
                   @db.rollup_hour(msg[1], provisional: msg[2], engine: @engine_name,
-                    extra_dnssec: @dnssec_by_hour[msg[1]] || {})
-                  @dnssec_by_hour.delete(msg[1]) unless msg[2]
+                    extra_dnssec: @dnssec_by_hour[msg[1]] || {},
+                    extra_dot: @dot_by_hour[msg[1]] || {})
+                  unless msg[2]
+                    @dnssec_by_hour.delete(msg[1])
+                    @dot_by_hour.delete(msg[1])
+                  end
                 when :finalize_sweep then @db.finalize_stale_provisional(Time.now)
                 when :sweep then @db.drop_old_partitions(Time.now)
                 end

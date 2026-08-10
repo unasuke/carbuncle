@@ -1978,6 +1978,21 @@ coalescing のメカニズムは Ractor (中央 Ractor) と Fiber (`Async::Condi
 
 **関連**: ADR-046 (上流側の認証プロファイル)、ADR-047、`Shared::Tls.build_server_context`/`pem_chain`、`test/shared/test_tls_context.rb`、`test/support/tls_fixtures.rb`。
 
+### ADR-051: DoT 観測性 層 2 — `dot_*` 時間別カウンタ
+
+**背景**: 層 1 (JSON 構造化イベント) は障害時の切り分けには効いたが、トレンドが見えない。加えて `listener.dot_handshake_ok` は `debug` イベントなので、本番の `logging.level: info` では**ハンドシェイク数を知る手段が無い**。ADR-049 の接続再利用が実際に効いているかを継続的に確認する術も無かった。
+
+**決定**: ADR-041 (DNSSEC タリー) と同一の配線で 6 列を追加する。engine の in-memory per-hour タリー `{hour_ms => {key => count}}` → `rollup_hour(extra_dot:)` → `stats_hourly` / `stats_hourly_by_engine` の `dot_<key>` 列。列は層 1 のイベントと 1 対 1 (`dot_iterator_handshake_ok` / `_handshake_fail` / `_query_fail` / `_all_failed`、`dot_listener_handshake_ok` / `_handshake_fail`)。`migrate_dot_columns!` が `ALTER TABLE ... ADD COLUMN ... NOT NULL DEFAULT 0` で additive に足すので **contract v1 のまま**、既存行は 0 backfill。
+
+- **`reason` で分割しない**。カウンタは「いつから起きたか」、JSON ログは「なぜ」と役割を分ける。`reason` の列挙値をスキーマに固定しないので、新しい `reason` が増えても列追加が要らない。分割が必要になれば additive に後付けできる。
+- **タリーは logger を通さない**。`@engine.observe_dot(key)` / `tel << [:dot_observe, ts, key]` を各発火点に置き、`logging.level` に関係なく数える。これが本番で `handshake_ok` を見る唯一の経路になる。
+- **`queries_per_conn` は列にせず reader で導出**する (`total / dot_listener_handshake_ok`)。ADR-049 の直接の readout で、1 接続 1 クエリなら ~1.0。
+- 読み取り側 (`TelemetrySummary`) は read-only で開くため migrate できない。`dot_columns?` で列の有無を見て、無ければ 0 として扱う (`table_exists?` と同じ寛容さ)。
+
+**許容した制限**: DNSSEC タリーと同じく in-memory なので、進行中 (`provisional = 1`) の時間のカウントは再起動で部分的に失われる。上り 4 列は forwarding モードでしか動かず、現行の本番構成では常に 0。
+
+**関連**: ADR-041 (先行事例)、ADR-047 / ADR-049 (層 1 のイベントと接続再利用)、`Shared::TelemetryDB::DOT_EVENTS`、各エンジンの telemetry、`docs/telemetry-schema.md` §4。
+
 ---
 
 ## 14. 参考実装 / 仕様

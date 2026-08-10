@@ -225,11 +225,13 @@ module Carbuncle
           end
 
           def dot_listener_handshake_ok_event(client_addr, ssl)
+            @engine.observe_dot("listener_handshake_ok")
             @engine.log(:debug, "listener.dot_handshake_ok",
               client_addr: client_addr, tls_version: ssl.ssl_version, cipher: ssl.cipher&.first)
           end
 
           def dot_listener_handshake_fail_event(client_addr, reason, error)
+            @engine.observe_dot("listener_handshake_fail")
             payload = {client_addr: client_addr, reason: reason}
             if error
               payload[:error_class] = error.class.name
