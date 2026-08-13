@@ -129,7 +129,7 @@ cert/key の権限と 853 番ポートの開放については `docs/operations.
 | `dot_idle_timeout_ms` | 15000 | プール接続の idle 失効（Fiber） |
 | `dot_max_conns_per_upstream` | 2 | (address,port) 毎のプール上限（Fiber） |
 | `dot_listener_handshake_timeout_ms` | 3000 | inbound ハンドシェイク deadline（1 メッセージの読み取り上限も兼ねる） |
-| `dot_listener_idle_timeout_ms` | 30000 | inbound DoT 接続を無通信で保持する上限 |
+| `dot_listener_idle_timeout_ms` | 30000 | inbound DoT 接続を無通信で保持する上限（延ばしても効かない。下記参照） |
 | `tcp_listener_idle_timeout_ms` | 10000 | 平文 TCP 接続を無通信で保持する上限 |
 | `dot_max_concurrent_handshakes` | 64 | listener 毎の同時進行ハンドシェイク |
 | `dot_max_connections` | 512 | listener 毎の確立済み DoT 接続上限 |
@@ -152,6 +152,29 @@ DoT の idle が長いのは、TLS ハンドシェイクの再実行コストが
 > プライベート DNS など）か、E2E テスト
 > (`test/engines/*/test_dot_listener_e2e.rb` の
 > `test_dot_listener_serves_multiple_queries_on_one_connection`) で確認すること。
+
+#### idle timeout は延ばしても効かない（2026-08 実測）
+
+`dot_listener_idle_timeout_ms` を上げれば接続あたりのクエリ数が増える、というのは
+**この構成では成り立たない**。systemd-resolved を相手にした本番実測:
+
+| idle timeout | 実測 | 期間 |
+|--------------|------|------|
+| 30000 (既定) | 364 queries / 101 conns = **3.6 per conn** | 約 6 時間 |
+| 120000 | 1335 queries / 436 conns = **3.1 per conn** | 24 時間 |
+
+4 倍に延ばしても改善しない（むしろ誤差の範囲で微減）。**先に接続を閉じているのは
+クライアント側**で、carbuncle の idle 上限は律速要因ではない。よって既定は 30000 の
+まま据え置く。効果が無いのに保持時間だけ延ばすと `dot_max_connections` の枯渇を
+早めるだけになる。
+
+3〜4 という値は「resolved がクエリのバーストごとに接続を張り直し、1 バーストあたり
+平均 3 クエリ程度」を意味する。ADR-049 以前は定義上 1.0 だったので、再ハンドシェイクは
+3 分の 1 に減っている。ここから先を詰めるにはクライアント側の設定が必要。
+
+計測は `carbuncle-telemetry` の `queries/conn`（`dot_listener_queries` /
+`dot_listener_handshake_ok`）で行う。**進行中 (`provisional = 1`) の時間は再起動で
+タリーが消える**ため、設定変更の前後を比べるときは確定済みの時間だけを使うこと。
 
 ## 動作確認
 

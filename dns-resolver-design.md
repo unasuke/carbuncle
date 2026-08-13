@@ -1964,7 +1964,9 @@ coalescing のメカニズムは Ractor (中央 Ractor) と Fiber (`Async::Condi
 - `dot_max_concurrent_handshakes` / `dot_max_connections` は現状どちらのエンジンでも未強制 (limits に値があるだけ)。接続が長生きするようになったぶん強制の必要性は上がった。別タスク。
 - out-of-order パイプライン応答は未実装。
 
-**関連**: ADR-045 (上流側の接続再利用 — こちらは最初から pool で保持していた)、ADR-047 (撤回対象)、各エンジンの listener、`test/engines/fiber/test_tcp_listener_e2e.rb` (新規)。
+**実測 (2026-08、本番 vanadium / クライアントは boron の systemd-resolved)**: ADR-051 のカウンタで接続あたりのクエリ数を測ったところ、`dot_listener_idle_timeout_ms = 30000` で 364 queries / 101 conns = **3.6 per conn**、これを 120000 に上げて 24 時間測っても 1335 queries / 436 conns = **3.1 per conn** で改善しなかった。**先に接続を閉じているのはクライアント側**であり、carbuncle の idle 上限は律速要因ではない。よって既定 30000 を据え置く (効果が無いまま保持時間だけ延ばすと `dot_max_connections` の枯渇を早める)。3〜4 という値は resolved がクエリのバーストごとに張り直していることを示す — ADR-049 以前は定義上 1.0 だったので再ハンドシェイクは 3 分の 1 になっており、ここから先はクライアント側の設定でしか詰められない。同期間の `dot_listener_handshake_fail` は 0 で、リスナ自体は安定稼働。詳細は `docs/dot.md`「idle timeout は延ばしても効かない」。
+
+**関連**: ADR-045 (上流側の接続再利用 — こちらは最初から pool で保持していた)、ADR-047 (撤回対象)、ADR-051 (この実測を可能にしたカウンタ)、各エンジンの listener、`test/engines/fiber/test_tcp_listener_e2e.rb` (新規)。
 
 ### ADR-050: DoT リスナはフルチェーンを提示する
 
@@ -1990,6 +1992,8 @@ coalescing のメカニズムは Ractor (中央 Ractor) と Fiber (`Async::Condi
 - 読み取り側 (`TelemetrySummary`) は read-only で開くため migrate できない。`dot_columns?` で列の有無を見て、無ければ 0 として扱う (`table_exists?` と同じ寛容さ)。
 
 **許容した制限**: DNSSEC タリーと同じく in-memory なので、進行中 (`provisional = 1`) の時間のカウントは再起動で部分的に失われる。上り 4 列は forwarding モードでしか動かず、現行の本番構成では常に 0。
+
+**成果**: 投入直後に `queries_per_conn` が ADR-049 の idle timeout の妥当性を実測で決着させた (ADR-049 の「実測」節)。カウンタが無ければ「延ばせば改善するはず」という推測のまま既定値を触っていた。
 
 **関連**: ADR-041 (先行事例)、ADR-047 / ADR-049 (層 1 のイベントと接続再利用)、`Shared::TelemetryDB::DOT_EVENTS`、各エンジンの telemetry、`docs/telemetry-schema.md` §4。
 
