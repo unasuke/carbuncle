@@ -2,6 +2,7 @@
 
 require "socket"
 require "openssl"
+require "async/semaphore"
 
 module Carbuncle
   module Resolver
@@ -47,6 +48,9 @@ module Carbuncle
             # fallback for every client on the network, so it is the wider
             # exposure of the two even though DoT got the cap first.
             @tcp_conns = 0
+            # Throttles how many TLS handshakes run at once (ADR-054). Built
+            # lazily inside the reactor, like the iterator's upstream pool.
+            @handshake_sem = nil
           end
 
           # @param task [Async::Task] parent task used to spawn per-query fibers
@@ -196,7 +200,7 @@ module Carbuncle
             ssl = OpenSSL::SSL::SSLSocket.new(conn, @tls_context)
             ssl.sync_close = true
             client_addr = peer_addr(conn)
-            return unless tls_accept(ssl, client_addr)
+            return unless handshake_throttled { tls_accept(ssl, client_addr) }
             io = ssl.to_io
             idle = @engine.limits.dot_listener_idle_timeout_ms / 1000.0
             read_timeout = @engine.limits.dot_listener_handshake_timeout_ms / 1000.0
@@ -229,6 +233,20 @@ module Carbuncle
             rescue
               nil
             end
+          end
+
+          # dot_max_concurrent_handshakes (ADR-054). A TLS handshake is the one
+          # expensive thing this listener does — asymmetric crypto on the single
+          # reactor thread — so a burst of them starves the queries of already
+          # established connections even while dot_max_connections is happy.
+          # This is a throttle, not a cap: connections queue for a slot rather
+          # than being refused, and dot_max_connections bounds how many can be
+          # queued at all. The semaphore is held for the handshake only, never
+          # for the life of the connection.
+          def handshake_throttled(&block)
+            sem = (@handshake_sem ||= Async::Semaphore.new(@engine.limits.dot_max_concurrent_handshakes))
+            @engine.incr(:dot_handshakes_throttled) if sem.blocking?
+            sem.acquire(&block)
           end
 
           # Cooperative TLS handshake bounded by dot_listener_handshake_timeout_ms;

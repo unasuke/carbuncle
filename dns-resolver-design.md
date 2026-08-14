@@ -1991,11 +1991,28 @@ coalescing のメカニズムは Ractor (中央 Ractor) と Fiber (`Async::Condi
 **RactorEngine では強制しない**。listener ワーカーは同時に 1 接続しか保持せず (`live`)、保持中は accept に戻らないため、listener あたりの同時接続数は `workers_per_listener` (既定 `nprocessors * 4`) で構造的に頭打ちになる。512 という数字はそこでは到達し得ないので、Ractor 側にカウンタを持たせても意味がない。エンジン間の非対称だが、上限として機能しているという意味では等価。
 
 **許容した制限**:
-- `dot_max_concurrent_handshakes` は依然として未強制。FiberEngine では `dot_max_connections` がハンドシェイク中の接続も数えるため部分的に代替されている。
+- ~~`dot_max_concurrent_handshakes` は依然として未強制。~~ **→ ADR-054 で実装。**
 - ~~**平文 TCP リスナには同種の上限が無い**。ADR-049 で TCP 接続も持続するようになったので、53/TCP にも同じ形の枯渇余地が残っている。`tcp_max_connections` 相当が必要だが本タスクの範囲外。~~ **→ ADR-053 で解消。**
 - 上限は listener 単位であってクライアント単位ではない。1 クライアントが全枠を占有し得る (per-client レートリミットはハンドシェイク後にしか効かない)。
 
 **関連**: ADR-047 (limits の初出)、ADR-049 (前提を崩した変更・積み残しの記録元)、ADR-051 (`dot_listener_conn_refused` の追加先)、`engines/fiber/listener.rb`、`test/engines/fiber/test_dot_listener_e2e.rb`。
+
+### ADR-054: `dot_max_concurrent_handshakes` は上限ではなくスロットル
+
+**背景**: ADR-047 で置かれた 3 つ目の未使用 limits。ADR-052 で `dot_max_connections` がハンドシェイク中の接続も数えるようになり部分的に代替されていたが、**守っている資源が違う**。`dot_max_connections` は fd とメモリを抑える。ハンドシェイクが抑えるべきなのは **CPU とリアクタの応答性**で、TLS ハンドシェイクはこの listener がやる唯一の高コスト処理 (単一リアクタスレッド上の非対称暗号) である。512 本が一斉にハンドシェイクを始めれば、接続数の上限には引っかからないまま、確立済み接続のクエリが待たされる。
+
+**決定**: `Async::Semaphore` で**スロットル**する — 超過分は拒否せず順番待ちさせる。名前どおり「同時実行数」の制御であり、容量の上限ではない。セマフォはハンドシェイクの間だけ保持し、接続の生存期間中は持たない (持てば `dot_max_connections` と二重になる)。listener インスタンスごとに 1 つ、リアクタ内で遅延生成する (iterator の上流プールと同じ形)。
+
+待ち行列の長さは `dot_max_connections` が抑えるので、最悪の待ち時間は `dot_max_connections / dot_max_concurrent_handshakes × dot_listener_handshake_timeout_ms` = 既定値で 512 / 64 × 3 秒 = **24 秒**に収まる。攻撃下でしか起きず、かつ有界なのでこれを許容する。速い失敗を選ぶなら acquire にデッドラインを付けて拒否に倒す設計もあり得るが、正当なクライアントを落とすのと引き換えなので採らなかった。
+
+拒否ではないためログイベントは出さない (毎回の待ちを warn で出せばノイズにしかならない)。代わりに control plane の `stats` に `dot_handshakes_throttled` を出す。競合したときだけ増えるので、正常時は 0 のまま。
+
+**許容した制限**:
+- 上の 24 秒。デッドライン付き acquire は将来の選択肢として残す。
+- RactorEngine は対象外。ADR-052 / ADR-053 と同じく、ワーカーが同時に 1 接続しか扱わない構造上、同時ハンドシェイク数は `workers_per_listener` で頭打ちになる。
+- スロットルは listener 単位でクライアント単位ではない。
+
+**関連**: ADR-047 (limits の初出)、ADR-052 / ADR-053 (同時期の接続上限・こちらは拒否)、ADR-045 (`Async::Semaphore` の先行事例)、`engines/fiber/listener.rb`。
 
 ### ADR-053: `tcp_max_connections` — 平文 TCP リスナにも同じ上限を
 

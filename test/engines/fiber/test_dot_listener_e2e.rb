@@ -165,6 +165,33 @@ class TestFiberDotListenerE2E < Minitest::Test
     assert_equal W::RCODE[:nxdomain], resp.header.rcode
   end
 
+  # ADR-054: dot_max_concurrent_handshakes throttles rather than refuses, so
+  # every client must still get served — the failure mode to guard against is a
+  # semaphore that deadlocks or never releases, which would hang the listener
+  # after the first handshake.
+  def test_dot_listener_serializes_handshakes_without_dropping_any
+    start_engine(limits: S::LIMITS_V0.with(dot_max_concurrent_handshakes: 1))
+    results = []
+    mutex = Mutex.new
+    threads = 4.times.map do
+      Thread.new do
+        ssl = dot_connect
+        resp = dot_ask_on(ssl, "blocked.example.com.")
+        mutex.synchronize { results << resp&.header&.rcode }
+        ssl.close
+      rescue => e
+        mutex.synchronize { results << e }
+      end
+    end
+    threads.each { |t| t.join(10) }
+
+    assert_equal 4, results.length
+    assert(results.all? { |r| r == W::RCODE[:nxdomain] },
+      "every client must be served through the throttle; got #{results.inspect}")
+    assert_operator @engine.stats[:dot_handshakes_throttled], :>, 0,
+      "with one slot and four clients the throttle must have been contended"
+  end
+
   # RFC 7858 §3.4 / RFC 7766 §6.2.3: a DoT client reuses one connection for
   # subsequent queries. Closing after the first response makes the listener
   # unusable for systemd-resolved, stubby and friends while still looking fine

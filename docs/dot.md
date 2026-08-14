@@ -132,7 +132,7 @@ cert/key の権限と 853 番ポートの開放については `docs/operations.
 | `dot_listener_idle_timeout_ms` | 30000 | inbound DoT 接続を無通信で保持する上限（延ばしても効かない。下記参照） |
 | `tcp_listener_idle_timeout_ms` | 10000 | 平文 TCP 接続を無通信で保持する上限 |
 | `tcp_max_connections` | 256 | listener 毎の同時 **平文 TCP** 接続上限（FiberEngine で強制） |
-| `dot_max_concurrent_handshakes` | 64 | listener 毎の同時進行ハンドシェイク（**未強制**） |
+| `dot_max_concurrent_handshakes` | 64 | listener 毎の同時進行 TLS ハンドシェイク（超過分は待つ） |
 | `dot_max_connections` | 512 | listener 毎の同時 DoT 接続上限（FiberEngine で強制） |
 
 ### 接続の持続（RFC 7858 §3.4 / RFC 7766 §6.2.3）
@@ -185,8 +185,19 @@ truncation フォールバックでネットワーク上の全クライアント
 > `daemon-reload` が必要**で `restart` だけでは反映されない。接続上限を大きく引き上げる
 > ときはこの値も併せて見直すこと。詳細は `docs/operations.md` §3.3.1。
 
-`dot_max_concurrent_handshakes` は依然として**未強制**。FiberEngine では
-`dot_max_connections` がハンドシェイク中の接続も数えるため部分的に代替されている。
+#### 同時ハンドシェイク数の制限
+
+`dot_max_concurrent_handshakes` は**上限ではなくスロットル**。TLS ハンドシェイクは
+この listener がやる唯一の高コストな処理（単一リアクタスレッド上の非対称暗号）なので、
+一斉に走ると `dot_max_connections` に余裕があっても**確立済み接続のクエリが待たされる**。
+そこで超過分は拒否せずに**順番待ち**させる。待ち行列の長さは `dot_max_connections` が
+抑えるので、待ち時間は最悪でも
+`dot_max_connections / dot_max_concurrent_handshakes × dot_listener_handshake_timeout_ms`
+（既定値なら 512 / 64 × 3 秒 = 24 秒）に収まる。セマフォはハンドシェイクの間だけ保持し、
+接続の生存期間中は持たない。
+
+待たされた回数は control plane の `stats` の `dot_handshakes_throttled` カウンタで見る。
+正常時は 0 のままで、増え続けるならハンドシェイクが供給に追いついていない。
 
 #### idle timeout は延ばしても効かない（2026-08 実測）
 
