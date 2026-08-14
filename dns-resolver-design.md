@@ -2006,7 +2006,7 @@ coalescing のメカニズムは Ractor (中央 Ractor) と Fiber (`Async::Condi
 断ったときは `listener.tcp_conn_refused` (`warn`) を出す。**時間別カウンタは付けない** — `stats_hourly` の `dot_*` 列族は DoT スコープの設計なので、平文 TCP のためだけに `tcp_*` 列族を起こすのは重い。代わりに control plane の `stats` に出る `tcp_conns_refused` カウンタで見る (openapi の stats は `additionalProperties: true` 相当で追加カウンタを許容済み)。対称性のため DoT 側にも `dot_conns_refused` を追加した。
 
 **許容した制限**:
-- **fd の総量は誰も見ていない**。上限は listener 単位なので、DoT 512 + TCP 256 + 上流ソケット + SQLite がプロセスの fd 上限 (systemd `LimitNOFILE`、既定 soft 1024) を超え得る。超えると上限に達する前に accept が `EMFILE` で失敗する。unit に `LimitNOFILE` を明示するか、上限の合計を fd 予算に合わせるのは運用側の責任として `docs/dot.md` に注記した。unit 側の設定変更は別タスク。
+- ~~**fd の総量は誰も見ていない**~~ **→ 対処済み**: unit に `LimitNOFILE=8192` を明示した (`deploy/systemd/carbuncle-resolver.service`、`docs/operations.md` §3.3.1)。上限は listener 単位なので DoT 512 + TCP 256 + 上流ソケット + SQLite が systemd 既定の soft 1024 を超え得て、超えると上限到達前に accept が `EMFILE` で失敗し上限が上限として機能しなくなる。**既存デプロイでは unit の再配置 + `daemon-reload` が必要** (`restart` だけでは反映されない)。`limits` で接続上限を引き上げるときは `LimitNOFILE` も併せて見直すこと。
 - RactorEngine は ADR-052 と同じ理由で対象外 (ワーカーあたり 1 接続、`workers_per_listener` で構造的に頭打ち)。
 - 上限は listener 単位でクライアント単位ではない。
 

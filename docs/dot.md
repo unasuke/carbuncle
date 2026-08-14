@@ -179,9 +179,11 @@ truncation フォールバックでネットワーク上の全クライアント
 平文 TCP 側は control plane の `stats` に出る `tcp_conns_refused` カウンタで見る。
 
 > **fd の総量に注意**: 上限は listener 単位なので、DoT 512 + 平文 TCP 256 に上流ソケットと
-> SQLite を足した数がプロセスの fd 上限（systemd の `LimitNOFILE`、既定は soft 1024）を
-> 超え得る。上限を大きく引き上げるときは unit に `LimitNOFILE` を明示すること。
-> fd が尽きると accept が `EMFILE` で失敗し、上限に達する前に頭打ちになる。
+> SQLite を足した数がプロセスの fd 上限を超え得る。fd が尽きると accept が `EMFILE` で
+> 失敗し、上限に達する前に頭打ちになる（＝上限が上限として機能しない）。同梱の unit は
+> `LimitNOFILE=8192` を明示しているが、**既存デプロイでは unit の再配置 +
+> `daemon-reload` が必要**で `restart` だけでは反映されない。接続上限を大きく引き上げる
+> ときはこの値も併せて見直すこと。詳細は `docs/operations.md` §3.3.1。
 
 `dot_max_concurrent_handshakes` は依然として**未強制**。FiberEngine では
 `dot_max_connections` がハンドシェイク中の接続も数えるため部分的に代替されている。

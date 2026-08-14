@@ -11,6 +11,14 @@ ExecStart=/usr/local/bin/carbuncle-resolver --config /etc/carbuncle/resolver.yam
 Restart=on-failure
 RestartSec=2s
 
+# One fd per live inbound connection: dot_max_connections (512) +
+# tcp_max_connections (256) per listener, plus upstream sockets, the listening
+# sockets, the control socket and SQLite's three. systemd's default soft limit
+# of 1024 leaves almost no headroom over that, and running out makes accept()
+# fail with EMFILE *before* either cap is reached — the caps stop bounding
+# anything. Raise the caps and this goes up with them (ADR-053).
+LimitNOFILE=8192
+
 # Capability drop: bind 53 needs CAP_NET_BIND_SERVICE, nothing else.
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 AmbientCapabilities=CAP_NET_BIND_SERVICE

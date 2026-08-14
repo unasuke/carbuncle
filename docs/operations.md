@@ -115,6 +115,11 @@ ExecStart=/usr/local/bin/carbuncle-resolver --config /etc/carbuncle/resolver.yam
 Restart=on-failure
 RestartSec=2s
 
+# fd budget: one per live inbound connection (dot_max_connections 512 +
+# tcp_max_connections 256 per listener) + upstream sockets + SQLite. The
+# systemd default (soft 1024) leaves no headroom; see §3.3.1.
+LimitNOFILE=8192
+
 # Capability drop: bind 53 needs CAP_NET_BIND_SERVICE, nothing else.
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 AmbientCapabilities=CAP_NET_BIND_SERVICE
@@ -162,6 +167,32 @@ WantedBy=multi-user.target
   確認する。
 - `ReadWritePaths` は SQLite (`/var/lib/carbuncle`) と control socket (`/run/carbuncle`)
   の 2 つだけ。`ProtectSystem=strict` で他は read-only。
+
+#### 3.3.1 fd 上限 (`LimitNOFILE`)
+
+Phase 5 以降、inbound の TCP / DoT 接続は**クエリ 1 件で閉じずに保持される**
+(ADR-049)。つまり同時接続数ぶんの fd を常時掴む。内訳:
+
+| 用途 | 概算 |
+|------|------|
+| DoT 接続 | listener あたり最大 `dot_max_connections` (既定 512) |
+| 平文 TCP 接続 | listener あたり最大 `tcp_max_connections` (既定 256) |
+| 上流ソケット | 反復解決の並行フェッチ + DoT プール |
+| listen ソケット / control socket | 数個 |
+| SQLite | db + wal + shm の 3 個 |
+
+systemd の既定 (`DefaultLimitNOFILE`、多くのディストロで soft 1024) では既定値の
+合計 768 に対して余裕がほとんど無い。**fd が尽きると `accept` が `EMFILE` で失敗し、
+`*_max_connections` に達する前に頭打ちになる** — 上限が上限として機能しなくなる。
+そのため unit で `LimitNOFILE=8192` を明示している。
+
+`limits` で接続上限を引き上げるときは、この値も併せて見直すこと。実際の値は
+`systemctl show carbuncle-resolver -p LimitNOFILE` で確認できる。
+
+> **既存デプロイへの反映**: unit ファイルの変更は `systemctl restart` だけでは効かない。
+> `sudo cp deploy/systemd/carbuncle-resolver.service /etc/systemd/system/` →
+> `sudo systemctl daemon-reload` → `sudo systemctl restart carbuncle-resolver` の順で
+> 適用し、`systemctl show ... -p LimitNOFILE` が `8192` になったことを確認する。
 
 ### 3.4 起動
 
