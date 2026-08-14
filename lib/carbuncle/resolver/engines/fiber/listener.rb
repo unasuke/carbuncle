@@ -43,6 +43,10 @@ module Carbuncle
             # many fds and fibers by opening connections and going quiet. Plain
             # Integer: the fiber engine is one reactor thread, no lock needed.
             @dot_conns = 0
+            # Same for plain TCP (ADR-053). 53/TCP carries UDP truncation
+            # fallback for every client on the network, so it is the wider
+            # exposure of the two even though DoT got the cap first.
+            @tcp_conns = 0
           end
 
           # @param task [Async::Task] parent task used to spawn per-query fibers
@@ -85,9 +89,22 @@ module Carbuncle
             nil
           end
 
+          # tcp_max_connections, enforced the same way as the DoT cap (ADR-053):
+          # since ADR-049 a TCP connection outlives its query, so unbounded
+          # accepts would let a quiet client hold fibers and fds indefinitely.
           def accept_tcp(task)
             conn = @socket.accept_nonblock(exception: false)
             return if conn == :wait_readable || conn.nil?
+            if @tcp_conns >= @engine.limits.tcp_max_connections
+              tcp_conn_refused_event(peer_addr(conn))
+              begin
+                conn.close
+              rescue
+                nil
+              end
+              return
+            end
+            @tcp_conns += 1
             recv_at = monotonic
             task.async { respond_tcp(conn, recv_at) }
           end
@@ -131,6 +148,7 @@ module Carbuncle
           rescue IOError, Errno::EBADF
             nil
           ensure
+            @tcp_conns -= 1
             begin
               conn.close
             rescue
@@ -257,9 +275,19 @@ module Carbuncle
           # this means a legitimate client was turned away, and the operator has
           # to either raise the cap or find out who is holding the connections.
           def dot_conn_refused_event(client_addr)
+            @engine.incr(:dot_conns_refused)
             @engine.observe_dot("listener_conn_refused")
             @engine.log(:warn, "listener.dot_conn_refused",
               client_addr: client_addr, limit: @engine.limits.dot_max_connections)
+          end
+
+          # No hourly column for this one: the stats_hourly dot_* family is
+          # DoT-scoped by design, so plain TCP gets the warn event plus a live
+          # counter in the control-plane `stats` snapshot instead.
+          def tcp_conn_refused_event(client_addr)
+            @engine.incr(:tcp_conns_refused)
+            @engine.log(:warn, "listener.tcp_conn_refused",
+              client_addr: client_addr, limit: @engine.limits.tcp_max_connections)
           end
 
           def dot_listener_handshake_fail_event(client_addr, reason, error)

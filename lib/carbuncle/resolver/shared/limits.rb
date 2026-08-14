@@ -26,6 +26,7 @@ module Carbuncle
         # queries before we close it (RFC 7766 §6.2.3 / RFC 7858 §3.4).
         :tcp_listener_idle_timeout_ms,
         :dot_listener_idle_timeout_ms,
+        :tcp_max_connections,
         # Phase 5 DoT (RFC 7858). All overridable via the `limits:` YAML block.
         :dot_handshake_timeout_ms,
         :dot_idle_timeout_ms,
@@ -67,6 +68,11 @@ module Carbuncle
         # in to keeping the connection open.
         tcp_listener_idle_timeout_ms: 10000,
         dot_listener_idle_timeout_ms: 30000,
+        # Concurrent connections per plain-TCP listener (ADR-053). Lower than
+        # the DoT cap because 53/TCP is mostly UDP truncation fallback, so
+        # connections are short-lived and few; the two together also have to fit
+        # under the process fd limit alongside upstream sockets.
+        tcp_max_connections: 256,
         # Phase 5 DoT (RFC 7858) defaults.
         dot_handshake_timeout_ms: 3000,         # upstream TLS handshake bound
         dot_idle_timeout_ms: 15000,             # pooled connection idle expiry (Fiber)

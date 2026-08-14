@@ -1992,10 +1992,25 @@ coalescing のメカニズムは Ractor (中央 Ractor) と Fiber (`Async::Condi
 
 **許容した制限**:
 - `dot_max_concurrent_handshakes` は依然として未強制。FiberEngine では `dot_max_connections` がハンドシェイク中の接続も数えるため部分的に代替されている。
-- **平文 TCP リスナには同種の上限が無い**。ADR-049 で TCP 接続も持続するようになったので、53/TCP にも同じ形の枯渇余地が残っている。`tcp_max_connections` 相当が必要だが本タスクの範囲外。
+- ~~**平文 TCP リスナには同種の上限が無い**。ADR-049 で TCP 接続も持続するようになったので、53/TCP にも同じ形の枯渇余地が残っている。`tcp_max_connections` 相当が必要だが本タスクの範囲外。~~ **→ ADR-053 で解消。**
 - 上限は listener 単位であってクライアント単位ではない。1 クライアントが全枠を占有し得る (per-client レートリミットはハンドシェイク後にしか効かない)。
 
 **関連**: ADR-047 (limits の初出)、ADR-049 (前提を崩した変更・積み残しの記録元)、ADR-051 (`dot_listener_conn_refused` の追加先)、`engines/fiber/listener.rb`、`test/engines/fiber/test_dot_listener_e2e.rb`。
+
+### ADR-053: `tcp_max_connections` — 平文 TCP リスナにも同じ上限を
+
+**背景**: ADR-052 が DoT に上限を入れた時点で、平文 TCP は同型の穴を抱えたまま残っていた。ADR-049 は DoT と平文 TCP の**両方**を持続接続に変えているので、枯渇余地も両方に生じている。しかも 53/TCP は UDP の truncation フォールバックでネットワーク上の全クライアントが通る経路で、DoT より露出が広い。DoT だけ塞いで TCP を放置するのは順序として逆だった。
+
+**決定**: `tcp_max_connections` (既定 **256**) を limits に追加し、FiberEngine の `accept_tcp` で ADR-052 と同じ形で強制する (上限到達中は accept 直後に close、カウンタは listener ごとの Integer、解放は `respond_tcp` の `ensure`)。既定を DoT の 512 より低くしたのは、53/TCP の接続が truncation フォールバック主体で短命かつ本数が少ないため、および両者の合計がプロセスの fd 上限に収まる必要があるため。
+
+断ったときは `listener.tcp_conn_refused` (`warn`) を出す。**時間別カウンタは付けない** — `stats_hourly` の `dot_*` 列族は DoT スコープの設計なので、平文 TCP のためだけに `tcp_*` 列族を起こすのは重い。代わりに control plane の `stats` に出る `tcp_conns_refused` カウンタで見る (openapi の stats は `additionalProperties: true` 相当で追加カウンタを許容済み)。対称性のため DoT 側にも `dot_conns_refused` を追加した。
+
+**許容した制限**:
+- **fd の総量は誰も見ていない**。上限は listener 単位なので、DoT 512 + TCP 256 + 上流ソケット + SQLite がプロセスの fd 上限 (systemd `LimitNOFILE`、既定 soft 1024) を超え得る。超えると上限に達する前に accept が `EMFILE` で失敗する。unit に `LimitNOFILE` を明示するか、上限の合計を fd 予算に合わせるのは運用側の責任として `docs/dot.md` に注記した。unit 側の設定変更は別タスク。
+- RactorEngine は ADR-052 と同じ理由で対象外 (ワーカーあたり 1 接続、`workers_per_listener` で構造的に頭打ち)。
+- 上限は listener 単位でクライアント単位ではない。
+
+**関連**: ADR-049 (持続接続にした変更)、ADR-052 (DoT 側・同じ形)、`engines/fiber/listener.rb`、`test/engines/fiber/test_tcp_listener_e2e.rb`。
 
 ### ADR-051: DoT 観測性 層 2 — `dot_*` 時間別カウンタ
 

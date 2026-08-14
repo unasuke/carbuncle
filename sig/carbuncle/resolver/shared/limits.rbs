@@ -22,6 +22,7 @@ module Carbuncle
         attr_reader total_resolve_timeout_ms: Integer
         attr_reader tcp_listener_idle_timeout_ms: Integer
         attr_reader dot_listener_idle_timeout_ms: Integer
+        attr_reader tcp_max_connections: Integer
         attr_reader dot_handshake_timeout_ms: Integer
         attr_reader dot_idle_timeout_ms: Integer
         attr_reader dot_max_conns_per_upstream: Integer
@@ -50,6 +51,7 @@ module Carbuncle
           total_resolve_timeout_ms: Integer,
           tcp_listener_idle_timeout_ms: Integer,
           dot_listener_idle_timeout_ms: Integer,
+          tcp_max_connections: Integer,
           dot_handshake_timeout_ms: Integer,
           dot_idle_timeout_ms: Integer,
           dot_max_conns_per_upstream: Integer,

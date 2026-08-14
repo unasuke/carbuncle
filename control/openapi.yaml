@@ -94,6 +94,8 @@ methods:
         cache_hits:           {type: integer}
         cache_misses:         {type: integer}
         cache_size_estimated: {type: integer}
+        dot_conns_refused:    {type: integer}
+        tcp_conns_refused:    {type: integer}
         ractor_died:          {type: integer}
       required: [engine, uptime_sec]
 

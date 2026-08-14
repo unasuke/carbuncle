@@ -32,11 +32,11 @@ class TestFiberTcpListenerE2E < Minitest::Test
     p
   end
 
-  def start_engine
+  def start_engine(limits: S::LIMITS_V0)
     config = S::Config.new(
       {engine: "fiber"},
       listen_specs: [{transport: :tcp, host: "127.0.0.1", port: @port}].freeze,
-      limits: S::LIMITS_V0,
+      limits: limits,
       initial_snapshot: P.build(block_exact: ["blocked.example.com"]),
       root_hints: [].freeze, iterator_count: 1, workers_per_listener: 1,
       worker_local_size: 100, cache_max_entries: 100, refresh_interval: 0,
@@ -86,6 +86,54 @@ class TestFiberTcpListenerE2E < Minitest::Test
     rescue
       nil
     end
+  end
+
+  # ADR-053: 53/TCP connections persist since ADR-049 too, so the same
+  # exhaustion window the DoT cap closed exists here — and on a wider surface,
+  # since every client on the network falls back to TCP on truncation.
+  def test_tcp_listener_refuses_connections_past_tcp_max_connections
+    start_engine(limits: S::LIMITS_V0.with(tcp_max_connections: 1))
+    first = TCPSocket.new("127.0.0.1", @port)
+    refute_nil ask_on(first, "blocked.example.com.")
+
+    # At capacity the listener closes the socket without reading it. The client
+    # sees either a clean EOF or an RST, depending on whether its query bytes
+    # were still sitting unread in the receive buffer — both mean "no answer".
+    second = TCPSocket.new("127.0.0.1", @port)
+    refused = begin
+      ask_on(second, "blocked.example.com.")
+    rescue Errno::ECONNRESET, Errno::EPIPE
+      nil
+    end
+    assert_nil refused, "over the cap -> connection closed without a response"
+
+    # The established connection keeps working through the refusal.
+    assert_equal W::RCODE[:nxdomain], ask_on(first, "blocked.example.com.").header.rcode
+  ensure
+    [first, second].each do |s|
+      s&.close
+    rescue
+      nil
+    end
+  end
+
+  def test_tcp_listener_accepts_again_after_a_connection_closes
+    start_engine(limits: S::LIMITS_V0.with(tcp_max_connections: 1))
+    first = TCPSocket.new("127.0.0.1", @port)
+    refute_nil ask_on(first, "blocked.example.com.")
+    first.close
+
+    # The slot frees once the server fiber notices EOF and unwinds.
+    resp = nil
+    wait_until(timeout: 5) do
+      sock = TCPSocket.new("127.0.0.1", @port)
+      resp = ask_on(sock, "blocked.example.com.")
+      sock.close
+      !resp.nil?
+    rescue Errno::ECONNRESET, Errno::EPIPE
+      false
+    end
+    assert_equal W::RCODE[:nxdomain], resp.header.rcode
   end
 
   def test_tcp_listener_serves_multiple_queries_on_one_connection

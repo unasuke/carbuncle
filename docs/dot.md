@@ -131,6 +131,7 @@ cert/key の権限と 853 番ポートの開放については `docs/operations.
 | `dot_listener_handshake_timeout_ms` | 3000 | inbound ハンドシェイク deadline（1 メッセージの読み取り上限も兼ねる） |
 | `dot_listener_idle_timeout_ms` | 30000 | inbound DoT 接続を無通信で保持する上限（延ばしても効かない。下記参照） |
 | `tcp_listener_idle_timeout_ms` | 10000 | 平文 TCP 接続を無通信で保持する上限 |
+| `tcp_max_connections` | 256 | listener 毎の同時 **平文 TCP** 接続上限（FiberEngine で強制） |
 | `dot_max_concurrent_handshakes` | 64 | listener 毎の同時進行ハンドシェイク（**未強制**） |
 | `dot_max_connections` | 512 | listener 毎の同時 DoT 接続上限（FiberEngine で強制） |
 
@@ -170,6 +171,17 @@ CPU を使うのは無駄で、早く断るほうが flood に対して有効な
 > しか持たず、保持中は accept しない構造なので、listener の同時接続数は
 > `workers_per_listener`（既定 `nprocessors * 4`）で構造的に頭打ちになる。
 > `dot_max_connections` の 512 が効くのは FiberEngine だけ。
+
+平文 TCP にも同じ形の `tcp_max_connections`（既定 256）がある。53/TCP は UDP の
+truncation フォールバックでネットワーク上の全クライアントが通る経路なので、露出
+という意味ではこちらのほうが広い。断ったときは `listener.tcp_conn_refused`（`warn`）を
+出す。ただし**時間別カウンタは無い** — `stats_hourly` の `dot_*` 列は DoT 専用なので、
+平文 TCP 側は control plane の `stats` に出る `tcp_conns_refused` カウンタで見る。
+
+> **fd の総量に注意**: 上限は listener 単位なので、DoT 512 + 平文 TCP 256 に上流ソケットと
+> SQLite を足した数がプロセスの fd 上限（systemd の `LimitNOFILE`、既定は soft 1024）を
+> 超え得る。上限を大きく引き上げるときは unit に `LimitNOFILE` を明示すること。
+> fd が尽きると accept が `EMFILE` で失敗し、上限に達する前に頭打ちになる。
 
 `dot_max_concurrent_handshakes` は依然として**未強制**。FiberEngine では
 `dot_max_connections` がハンドシェイク中の接続も数えるため部分的に代替されている。
@@ -238,6 +250,7 @@ DoT のハンドシェイク／転送は失敗しても平文フォールバッ�
 | `listener.dot_handshake_ok` | debug | inbound TLS ハンドシェイク成功 | `client_addr` `tls_version` `cipher` |
 | `listener.dot_handshake_fail` | info | inbound ハンドシェイク timeout / TLS エラー | `client_addr` `reason` `error_class` `message` |
 | `listener.dot_conn_refused` | warn | `dot_max_connections` 到達で accept 直後に切断 | `client_addr` `limit` |
+| `listener.tcp_conn_refused` | warn | `tcp_max_connections` 到達で accept 直後に切断（平文 TCP） | `client_addr` `limit` |
 
 `reason`: `timeout`（`dot_listener_handshake_timeout_ms` 超過）/ `tls_error`
 （証明書ロールアウトの不整合・非対応クライアントバージョン・平文スキャナ等）。
