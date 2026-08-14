@@ -193,6 +193,7 @@ ORDER  BY hour DESC;
 | `dot_listener_handshake_ok` | `listener.dot_handshake_ok` | DoT リスナ設定時のみ |
 | `dot_listener_handshake_fail` | `listener.dot_handshake_fail` | 同上 |
 | `dot_listener_queries` | (イベントではない) | DoT 接続上で返した応答数 |
+| `dot_listener_conn_refused` | `listener.dot_conn_refused` | `dot_max_connections` 到達で断った接続数 |
 
 - **`reason` では分割していない**。`reason` の列挙値をスキーマに固定しないための
   意図的な設計で、新しい `reason` が増えても列追加は要らない。カウンタが動いたら

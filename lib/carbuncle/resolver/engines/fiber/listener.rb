@@ -37,6 +37,12 @@ module Carbuncle
             @tls_context = tls_context # Phase 5 DoT: server SSLContext for :dot
             @bucket_capacity = bucket_capacity
             @buckets = {} # client_addr String => Shared::TokenBucket
+            # Live DoT connections on this listener (ADR-052). Since ADR-049 a
+            # connection outlives its query, so one fiber per accept is no
+            # longer self-limiting — without this a client can pin arbitrarily
+            # many fds and fibers by opening connections and going quiet. Plain
+            # Integer: the fiber engine is one reactor thread, no lock needed.
+            @dot_conns = 0
           end
 
           # @param task [Async::Task] parent task used to spawn per-query fibers
@@ -139,9 +145,25 @@ module Carbuncle
           # Phase 5 DoT (ADR-047). Accept a connection and service it (TLS
           # handshake + framed query) in its own fiber, so a slow handshake never
           # stalls the accept loop.
+          #
+          # dot_max_connections is enforced here, before the handshake (ADR-052):
+          # at capacity the handshake would be pure wasted CPU, and refusing
+          # early is what makes the cap useful against a flood. The counted
+          # quantity is therefore accepted-and-not-yet-closed connections,
+          # including the ones still handshaking.
           def accept_dot(task)
             conn = @socket.accept_nonblock(exception: false)
             return if conn == :wait_readable || conn.nil?
+            if @dot_conns >= @engine.limits.dot_max_connections
+              dot_conn_refused_event(peer_addr(conn))
+              begin
+                conn.close
+              rescue
+                nil
+              end
+              return
+            end
+            @dot_conns += 1
             recv_at = monotonic
             task.async { respond_dot(conn, recv_at) }
           end
@@ -183,6 +205,7 @@ module Carbuncle
           rescue IOError, Errno::EBADF, OpenSSL::SSL::SSLError
             nil
           ensure
+            @dot_conns -= 1
             begin
               ssl&.close
             rescue
@@ -228,6 +251,15 @@ module Carbuncle
             @engine.observe_dot("listener_handshake_ok")
             @engine.log(:debug, "listener.dot_handshake_ok",
               client_addr: client_addr, tls_version: ssl.ssl_version, cipher: ssl.cipher&.first)
+          end
+
+          # warn, not info: unlike a failed handshake (scanners, stray probes)
+          # this means a legitimate client was turned away, and the operator has
+          # to either raise the cap or find out who is holding the connections.
+          def dot_conn_refused_event(client_addr)
+            @engine.observe_dot("listener_conn_refused")
+            @engine.log(:warn, "listener.dot_conn_refused",
+              client_addr: client_addr, limit: @engine.limits.dot_max_connections)
           end
 
           def dot_listener_handshake_fail_event(client_addr, reason, error)

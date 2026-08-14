@@ -40,12 +40,12 @@ class TestFiberDotListenerE2E < Minitest::Test
     p
   end
 
-  def start_engine
+  def start_engine(limits: S::LIMITS_V0)
     config = S::Config.new(
       {engine: "fiber"},
       listen_specs: [{transport: :dot, host: "127.0.0.1", port: @port,
                       tls: {cert_path: @cert_f.path, key_path: @key_f.path}}].freeze,
-      limits: S::LIMITS_V0,
+      limits: limits,
       initial_snapshot: P.build(block_exact: ["blocked.example.com"]),
       root_hints: [].freeze, iterator_count: 1, workers_per_listener: 1,
       worker_local_size: 100, cache_max_entries: 100, refresh_interval: 0,
@@ -115,6 +115,54 @@ class TestFiberDotListenerE2E < Minitest::Test
       resp = dot_ask("blocked.example.com.")
       assert_equal W::RCODE[:nxdomain], resp.header.rcode
     end
+  end
+
+  # ADR-052: dot_max_connections is a real cap, not just a documented number.
+  # Persistent connections (ADR-049) mean one fiber per accept no longer frees
+  # itself when the query is answered, so a client that opens connections and
+  # goes quiet would otherwise pin fds and fibers without bound.
+  def test_dot_listener_refuses_connections_past_dot_max_connections
+    start_engine(limits: S::LIMITS_V0.with(dot_max_connections: 1))
+    first = dot_connect
+    assert_equal W::RCODE[:nxdomain], dot_ask_on(first, "blocked.example.com.").header.rcode
+
+    # At capacity the listener closes the socket before the handshake, so the
+    # client cannot complete TLS at all.
+    assert_raises(OpenSSL::SSL::SSLError, EOFError, Errno::ECONNRESET) do
+      second = dot_connect
+      dot_ask_on(second, "blocked.example.com.")
+    end
+
+    # The connection already being served is untouched by the refusal.
+    assert_equal W::RCODE[:nxdomain], dot_ask_on(first, "blocked.example.com.").header.rcode
+  ensure
+    begin
+      first&.close
+    rescue
+      nil
+    end
+  end
+
+  # The cap must release, or one burst of connections would wedge the listener
+  # until restart.
+  def test_dot_listener_accepts_again_after_a_connection_closes
+    start_engine(limits: S::LIMITS_V0.with(dot_max_connections: 1))
+    first = dot_connect
+    refute_nil dot_ask_on(first, "blocked.example.com.")
+    first.close
+
+    # The slot frees when the server-side fiber notices EOF and unwinds, so
+    # retry briefly rather than assuming it has already happened.
+    resp = nil
+    wait_until(timeout: 5) do
+      ssl = dot_connect
+      resp = dot_ask_on(ssl, "blocked.example.com.")
+      ssl.close
+      !resp.nil?
+    rescue OpenSSL::SSL::SSLError, EOFError, Errno::ECONNRESET, Errno::EPIPE
+      false
+    end
+    assert_equal W::RCODE[:nxdomain], resp.header.rcode
   end
 
   # RFC 7858 §3.4 / RFC 7766 §6.2.3: a DoT client reuses one connection for

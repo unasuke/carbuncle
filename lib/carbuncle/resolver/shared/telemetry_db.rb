@@ -55,7 +55,7 @@ module Carbuncle
           iterator_handshake_ok iterator_handshake_fail
           iterator_query_fail iterator_all_failed
           listener_handshake_ok listener_handshake_fail
-          listener_queries
+          listener_queries listener_conn_refused
         ].freeze
 
         # cache values that count as "served from cache" in the rollup.

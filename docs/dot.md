@@ -131,8 +131,8 @@ cert/key の権限と 853 番ポートの開放については `docs/operations.
 | `dot_listener_handshake_timeout_ms` | 3000 | inbound ハンドシェイク deadline（1 メッセージの読み取り上限も兼ねる） |
 | `dot_listener_idle_timeout_ms` | 30000 | inbound DoT 接続を無通信で保持する上限（延ばしても効かない。下記参照） |
 | `tcp_listener_idle_timeout_ms` | 10000 | 平文 TCP 接続を無通信で保持する上限 |
-| `dot_max_concurrent_handshakes` | 64 | listener 毎の同時進行ハンドシェイク |
-| `dot_max_connections` | 512 | listener 毎の確立済み DoT 接続上限 |
+| `dot_max_concurrent_handshakes` | 64 | listener 毎の同時進行ハンドシェイク（**未強制**） |
+| `dot_max_connections` | 512 | listener 毎の同時 DoT 接続上限（FiberEngine で強制） |
 
 ### 接続の持続（RFC 7858 §3.4 / RFC 7766 §6.2.3）
 
@@ -152,6 +152,27 @@ DoT の idle が長いのは、TLS ハンドシェイクの再実行コストが
 > プライベート DNS など）か、E2E テスト
 > (`test/engines/*/test_dot_listener_e2e.rb` の
 > `test_dot_listener_serves_multiple_queries_on_one_connection`) で確認すること。
+
+#### 接続数の上限
+
+`dot_max_connections` は **listener あたりの同時 DoT 接続数**の上限。上限に達している
+間の新規接続は **TLS ハンドシェイク前に切断**する（capacity 一杯でハンドシェイクに
+CPU を使うのは無駄で、早く断るほうが flood に対して有効なため）。したがって数えている
+のは「accept 済みでまだ閉じていない接続」で、ハンドシェイク進行中のものも含む。
+
+断ったときは `listener.dot_conn_refused`（**`warn`**）を出し、層 2 の
+`dot_listener_conn_refused` カウンタを進める。`carbuncle-telemetry` の `DoT in:` 行にも
+**0 でないときだけ** `REFUSED n` が付く。ハンドシェイク失敗（スキャナ由来のノイズが
+混ざる `info`）と違い、これは**正当なクライアントを拒否している**ので `warn` にしてある。
+出たら上限を上げるか、接続を掴んでいる相手を特定すること。
+
+> **RactorEngine では強制していない**。こちらは listener ワーカー 1 つが同時に 1 接続
+> しか持たず、保持中は accept しない構造なので、listener の同時接続数は
+> `workers_per_listener`（既定 `nprocessors * 4`）で構造的に頭打ちになる。
+> `dot_max_connections` の 512 が効くのは FiberEngine だけ。
+
+`dot_max_concurrent_handshakes` は依然として**未強制**。FiberEngine では
+`dot_max_connections` がハンドシェイク中の接続も数えるため部分的に代替されている。
 
 #### idle timeout は延ばしても効かない（2026-08 実測）
 
@@ -216,6 +237,7 @@ DoT のハンドシェイク／転送は失敗しても平文フォールバッ�
 |-------|-------|----------|--------------|
 | `listener.dot_handshake_ok` | debug | inbound TLS ハンドシェイク成功 | `client_addr` `tls_version` `cipher` |
 | `listener.dot_handshake_fail` | info | inbound ハンドシェイク timeout / TLS エラー | `client_addr` `reason` `error_class` `message` |
+| `listener.dot_conn_refused` | warn | `dot_max_connections` 到達で accept 直後に切断 | `client_addr` `limit` |
 
 `reason`: `timeout`（`dot_listener_handshake_timeout_ms` 超過）/ `tls_error`
 （証明書ロールアウトの不整合・非対応クライアントバージョン・平文スキャナ等）。

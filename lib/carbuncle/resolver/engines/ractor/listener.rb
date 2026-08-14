@@ -59,7 +59,11 @@ module Carbuncle
 
                 if live
                   # Serving an established connection: no accept, just wait for
-                  # the next frame within the idle window.
+                  # the next frame within the idle window. Note this is also why
+                  # dot_max_connections needs no enforcement here (ADR-052):
+                  # a worker holds at most one connection and refuses to accept
+                  # while it does, so a listener's live connections are capped
+                  # at workers_per_listener by construction.
                   conn = live
                   live = nil
                   begin

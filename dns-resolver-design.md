@@ -1961,7 +1961,7 @@ coalescing のメカニズムは Ractor (中央 Ractor) と Fiber (`Async::Condi
 
 **許容した制限**:
 - Ractor は接続を保持する間そのワーカーが占有される。`workers_per_listener` の既定が `nprocessors * 4` なので実用上は足りるが、`dot_max_connections` (512) とは桁が合っていない。両者の整合は別タスク。
-- `dot_max_concurrent_handshakes` / `dot_max_connections` は現状どちらのエンジンでも未強制 (limits に値があるだけ)。接続が長生きするようになったぶん強制の必要性は上がった。別タスク。
+- `dot_max_concurrent_handshakes` / `dot_max_connections` は現状どちらのエンジンでも未強制 (limits に値があるだけ)。接続が長生きするようになったぶん強制の必要性は上がった。別タスク。**→ `dot_max_connections` は ADR-052 で強制済み。`dot_max_concurrent_handshakes` は未強制のまま。**
 - out-of-order パイプライン応答は未実装。
 
 **実測 (2026-08、本番 vanadium / クライアントは boron の systemd-resolved)**: ADR-051 のカウンタで接続あたりのクエリ数を測ったところ、`dot_listener_idle_timeout_ms = 30000` で 364 queries / 101 conns = **3.6 per conn**、これを 120000 に上げて 24 時間測っても 1335 queries / 436 conns = **3.1 per conn** で改善しなかった。**先に接続を閉じているのはクライアント側**であり、carbuncle の idle 上限は律速要因ではない。よって既定 30000 を据え置く (効果が無いまま保持時間だけ延ばすと `dot_max_connections` の枯渇を早める)。3〜4 という値は resolved がクエリのバーストごとに張り直していることを示す — ADR-049 以前は定義上 1.0 だったので再ハンドシェイクは 3 分の 1 になっており、ここから先はクライアント側の設定でしか詰められない。同期間の `dot_listener_handshake_fail` は 0 で、リスナ自体は安定稼働。詳細は `docs/dot.md`「idle timeout は延ばしても効かない」。
@@ -1979,6 +1979,23 @@ coalescing のメカニズムは Ractor (中央 Ractor) と Fiber (`Async::Condi
 **教訓**: 検証しないクライアント (`kdig +tls`、`dig +tls`) は TLS の設定ミスを一切検出しない。DoT の疎通確認は `openssl s_client -verify_return_error` か、実際に検証するクライアントで行うこと。ADR-049 と本 ADR はどちらも「kdig では通るが実クライアントでは通らない」という同じ形をしていた。
 
 **関連**: ADR-046 (上流側の認証プロファイル)、ADR-047、`Shared::Tls.build_server_context`/`pem_chain`、`test/shared/test_tls_context.rb`、`test/support/tls_fixtures.rb`。
+
+### ADR-052: `dot_max_connections` の強制 (FiberEngine)
+
+**背景**: `dot_max_connections` (既定 512) は ADR-047 で limits に置かれたが、どちらのエンジンでも読まれていない飾りだった。ADR-047 の「1 接続 1 クエリ」時代は、accept した接続が応答直後に閉じるため fiber も fd も自然に解放され、実害が小さかった。ADR-049 で接続が持続するようになった時点でこの前提は崩れ、**接続を開いて黙るだけで fiber と fd を無制限に確保できる**状態になっていた。ADR-049 自身が積み残しとして記録していたもの。
+
+**決定**: FiberEngine の DoT accept 経路で強制する。上限到達中の新規接続は **TLS ハンドシェイクの前に close** する — capacity 一杯でハンドシェイクに CPU を払うのは無駄で、早く断るほうが flood に対して有効。したがって数える量は「accept 済みでまだ閉じていない接続」であり、ハンドシェイク進行中のものも含む (`docs/dot.md` に明記)。カウンタは listener インスタンスごとの素の Integer — fiber エンジンは単一リアクタスレッドなのでロック不要。増加は accept 時、減少は `respond_dot` の `ensure`。
+
+断ったことを黙って隠さないため、`listener.dot_conn_refused` (**`warn`**) と層 2 カウンタ `dot_listener_conn_refused` を同時に出す。ハンドシェイク失敗 (`info`、スキャナ由来のノイズが混ざる) と違い、これは**正当なクライアントを拒否している**ので警告レベルが適切。`carbuncle-telemetry` の `DoT in:` 行にも 0 でないときだけ `REFUSED n` を出す。
+
+**RactorEngine では強制しない**。listener ワーカーは同時に 1 接続しか保持せず (`live`)、保持中は accept に戻らないため、listener あたりの同時接続数は `workers_per_listener` (既定 `nprocessors * 4`) で構造的に頭打ちになる。512 という数字はそこでは到達し得ないので、Ractor 側にカウンタを持たせても意味がない。エンジン間の非対称だが、上限として機能しているという意味では等価。
+
+**許容した制限**:
+- `dot_max_concurrent_handshakes` は依然として未強制。FiberEngine では `dot_max_connections` がハンドシェイク中の接続も数えるため部分的に代替されている。
+- **平文 TCP リスナには同種の上限が無い**。ADR-049 で TCP 接続も持続するようになったので、53/TCP にも同じ形の枯渇余地が残っている。`tcp_max_connections` 相当が必要だが本タスクの範囲外。
+- 上限は listener 単位であってクライアント単位ではない。1 クライアントが全枠を占有し得る (per-client レートリミットはハンドシェイク後にしか効かない)。
+
+**関連**: ADR-047 (limits の初出)、ADR-049 (前提を崩した変更・積み残しの記録元)、ADR-051 (`dot_listener_conn_refused` の追加先)、`engines/fiber/listener.rb`、`test/engines/fiber/test_dot_listener_e2e.rb`。
 
 ### ADR-051: DoT 観測性 層 2 — `dot_*` 時間別カウンタ
 

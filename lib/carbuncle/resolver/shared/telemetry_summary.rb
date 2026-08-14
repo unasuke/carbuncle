@@ -109,7 +109,7 @@ module Carbuncle
         # every client, so against a DoT-only handshake count it produces a
         # meaningless ratio (a production run showed 32259 queries/conn from
         # 3 handshakes because ~96k UDP queries were in the numerator).
-        def dot_fields(values, _total = nil)
+        def dot_fields(values)
           counts = DOT_EVENTS.each_with_index.to_h { |e, i| [:"dot_#{e}", values[i] || 0] }
           conns = counts[:dot_listener_handshake_ok]
           counts[:queries_per_dot_conn] = conns.zero? ? nil : counts[:dot_listener_queries].to_f / conns
@@ -414,10 +414,14 @@ module Carbuncle
             dt = p[:dot]
             if dt && DOT_EVENTS.any? { |e| dt[:"dot_#{e}"].to_i > 0 }
               lines << format(
-                "DoT in:      %d queries over %d conns (%s per conn)  handshake fail %d",
+                "DoT in:      %d queries over %d conns (%s per conn)  handshake fail %d%s",
                 dt[:dot_listener_queries], dt[:dot_listener_handshake_ok],
                 dt[:queries_per_dot_conn] ? format("%.1f", dt[:queries_per_dot_conn]) : "-",
-                dt[:dot_listener_handshake_fail]
+                dt[:dot_listener_handshake_fail],
+                # Only shown when non-zero: hitting dot_max_connections means
+                # clients were turned away and wants to stand out, but a zero
+                # would just be noise on every run.
+                dt[:dot_listener_conn_refused].to_i.zero? ? "" : format("  REFUSED %d", dt[:dot_listener_conn_refused])
               )
               up_total = dt[:dot_iterator_handshake_ok].to_i + dt[:dot_iterator_handshake_fail].to_i +
                 dt[:dot_iterator_query_fail].to_i + dt[:dot_iterator_all_failed].to_i
