@@ -2044,6 +2044,28 @@ coalescing のメカニズムは Ractor (中央 Ractor) と Fiber (`Async::Condi
 
 **成果**: 投入直後に `queries_per_conn` が ADR-049 の idle timeout の妥当性を実測で決着させた (ADR-049 の「実測」節)。カウンタが無ければ「延ばせば改善するはず」という推測のまま既定値を触っていた。
 
+**`reason` 分割の再検討 — 2026-08-15 に見送り確定**: 導入時は「本番のデータを見てから `reason` 別の列が要るか判断する」としていた。7 日分で `dot_listener_handshake_fail` / `dot_iterator_handshake_fail` はいずれも **0**。分割の動機だった 2026-08-11 の `ECONNRESET` 連打は証明書不備 (ADR-050) が原因で既に解消しており、かつ**このリスナは tailnet 内にしか露出していない** — インターネットに開いた 853 なら scanner が `tls_error` を常時積むが、ここでは正当なクライアントしか来ない。よって待っても材料は増えないと判断し、「数日待つ」ではなく**トリガー条件**に変換して本項を閉じる。
+
+再検討の条件と手順:
+
+```sh
+# 1. カウンタが動いているか (7 日分)
+sudo sqlite3 -readonly /var/lib/carbuncle/stats.db \
+  "SELECT SUM(dot_listener_handshake_fail), SUM(dot_iterator_handshake_fail)
+   FROM stats_hourly WHERE hour >= (strftime('%s','now','-7 days') * 1000);"
+
+# 2. 動いていたら reason の分布を見る
+sudo journalctl -u carbuncle-resolver --since "-7d" -o cat \
+  | jq -r -R 'fromjson? | select((.event? // "") | endswith("dot_handshake_fail")) | "\(.event)\t\(.payload.reason)"' \
+  | sort | uniq -c | sort -rn
+```
+
+- 合計がほぼ 0 → 現状維持 (今回はこれ)。
+- 0 でないが単一の `reason` が支配的 → 現状維持。カウンタが動いた時点でログを見れば分かる。
+- 0 でなく `reason` が混在 → そこで初めて列を足す。additive なので contract v1 のまま追加できる。
+
+853 を tailnet の外に開くなら前提が変わるので、そのタイミングで再評価すること。
+
 **関連**: ADR-041 (先行事例)、ADR-047 / ADR-049 (層 1 のイベントと接続再利用)、`Shared::TelemetryDB::DOT_EVENTS`、各エンジンの telemetry、`docs/telemetry-schema.md` §4。
 
 ---
