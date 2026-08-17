@@ -116,8 +116,9 @@ Restart=on-failure
 RestartSec=2s
 
 # fd budget: one per live inbound connection (dot_max_connections 512 +
-# tcp_max_connections 256 per listener) + upstream sockets + SQLite. The
-# systemd default (soft 1024) leaves no headroom; see §3.3.1.
+# tcp_max_connections 256 + doh_max_connections 256 per listener) + upstream
+# sockets + SQLite. The systemd default (soft 1024) is already below that;
+# see §3.3.1.
 LimitNOFILE=8192
 
 # Capability drop: bind 53 needs CAP_NET_BIND_SERVICE, nothing else.
@@ -177,12 +178,13 @@ Phase 5 以降、inbound の TCP / DoT 接続は**クエリ 1 件で閉じずに
 |------|------|
 | DoT 接続 | listener あたり最大 `dot_max_connections` (既定 512) |
 | 平文 TCP 接続 | listener あたり最大 `tcp_max_connections` (既定 256) |
+| DoH 接続 | listener あたり最大 `doh_max_connections` (既定 256) |
 | 上流ソケット | 反復解決の並行フェッチ + DoT プール |
 | listen ソケット / control socket | 数個 |
 | SQLite | db + wal + shm の 3 個 |
 
 systemd の既定 (`DefaultLimitNOFILE`、多くのディストロで soft 1024) では既定値の
-合計 768 に対して余裕がほとんど無い。**fd が尽きると `accept` が `EMFILE` で失敗し、
+合計 1024 (DoT 512 + 平文 TCP 256 + DoH 256) に対して余裕が無い。**fd が尽きると `accept` が `EMFILE` で失敗し、
 `*_max_connections` に達する前に頭打ちになる** — 上限が上限として機能しなくなる。
 そのため unit で `LimitNOFILE=8192` を明示している。
 

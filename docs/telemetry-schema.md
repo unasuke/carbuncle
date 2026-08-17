@@ -62,8 +62,8 @@ resolver の UID だけ。
 |-------|------|
 | `meta` | key/value。`contract_version` などを保持 |
 | `queries_YYYYMMDD` | UTC 日付ごとの partition。1 クエリ 1 行 (blocked_only では非 allow のみ) |
-| `stats_hourly` | UTC 1 時間ごとの集計。`provisional = 1` は進行中の時間。Phase 4 で `dnssec_*` 4 列、Phase 5 で `dot_*` 6 列を追加 (§4) |
-| `stats_hourly_by_engine` | 上記の **engine 別** 内訳 (`PRIMARY KEY (hour, engine)`)。同じく `dnssec_*` / `dot_*` 列を持つ |
+| `stats_hourly` | UTC 1 時間ごとの集計。`provisional = 1` は進行中の時間。Phase 4 で `dnssec_*` 4 列、Phase 5 で `dot_*` 8 列と `doh_*` 4 列を追加 (§4) |
+| `stats_hourly_by_engine` | 上記の **engine 別** 内訳 (`PRIMARY KEY (hour, engine)`)。同じく `dnssec_*` / `dot_*` / `doh_*` 列を持つ |
 
 partition 名は **UTC 日付** で決まる (JST 変換は書き込み時に行わない)。詳細は
 README §3。
@@ -214,6 +214,23 @@ ORDER  BY hour DESC;
   そのために `dot_listener_queries` を別に数えている。
 - 件数の出どころと再起動の制限は下の DNSSEC と同じ (in-memory タリー、`provisional`
   の時間は再起動で部分的に失われる)。
+
+### DoH カウンタの読み方
+
+`doh_*` 4 列は DoT の `dot_*` と同じ設計 (ADR-058)。上り DoH は存在しないので
+`iterator_*` は無い。
+
+| 列 | 動くとき |
+|----|----------|
+| `doh_listener_handshake_ok` | 接続を受け入れた (TLS 成立後) |
+| `doh_listener_handshake_fail` | **常に 0**。async-http がハンドシェイクを内部で完了するため観測できない (ADR-057) |
+| `doh_listener_queries` | HTTP 200 で応答した回数。rate_limited の REFUSED は含まない |
+| `doh_listener_conn_refused` | `doh_max_connections` で断った回数 |
+
+`queries_per_conn` の導出も DoT と同じで、分子は `doh_listener_queries`。
+`total` を使ってはいけない理由も同じ (§DoT カウンタの読み方を参照)。
+
+`queries_*` に `transport` 列は足していない (ADR-051 と同じ判断)。
 
 ### DNSSEC 保護率の読み方
 

@@ -1997,6 +1997,72 @@ coalescing のメカニズムは Ractor (中央 Ractor) と Fiber (`Async::Condi
 
 **関連**: ADR-047 (limits の初出)、ADR-049 (前提を崩した変更・積み残しの記録元)、ADR-051 (`dot_listener_conn_refused` の追加先)、`engines/fiber/listener.rb`、`test/engines/fiber/test_dot_listener_e2e.rb`。
 
+### ADR-055: DoH リスナ (RFC 8484) — HTTP/2 は外部に委譲する
+
+**背景**: DoT (853) を喋れないクライアントがある。とくに **Windows 11 は DoH に対応するが DoT には対応しない**。ブラウザ (Firefox TRR / Chrome) も DoH のみ。§9.3.5 は「DoH/DoQ は HTTP/2/3 状態機械という CVE 履歴の長いコンポーネントを攻撃面に加える」として採用時の再評価を求めており、ADR-047 の攻撃面評価でも DoH は明示的に対象外としていた。
+
+**決定**: 下り DoH リスナを FiberEngine に実装する。上り (DoH forwarder) は作らない — DoT forwarding が実装済みで未使用のため、同じ役割の経路を増やす価値がない。
+
+- **HTTP/2 は自前で持たない**。`async-http ~> 0.99` に委譲し、carbuncle が書くのは「HTTP リクエスト ⇄ DNS wire メッセージ」の変換だけ。フレーミング・HPACK・フロー制御・ストリーム状態には触れない。gemspec の runtime 依存に置くが、`lib/carbuncle.rb` では require せず `DohListener` が自分で require する (DoH 未設定なら HTTP スタックをロードしない)。
+- **プロトコル規則は純粋層に置く** (`Pure::Doh`)。`decode_dns_param` / `max_age` / `normalize_media_type` / `classify` はすべて素の Ruby 値に対する関数で、TLS サーバを立てずにテストできる。engine 側に残るのは配管だけ。
+- **既存の transport と同じ扱い**。`Iterator#handle` に渡すので、ブロッキング・キャッシュ・coalescing・DNSSEC 検証・レートリミット・テレメトリはすべて現状のまま効く。
+- **ALPN を引数化する** (§6.0)。`Shared::Tls.build_server_context(alpn_protocols:)` を追加し、DoT は `["dot"]` (既定)、DoH は `["h2", "http/1.1"]`。証明書ファイルは共有できるが SSLContext は transport ごとに分ける — 共有すると片方の ALPN が壊れる。
+- **v1 は tailnet 限定 bind を運用前提**にする。Config は `0.0.0.0` を拒否しない (保守できない拒否リストを持たない判断) が、公開に必要なもの (オープンリゾルバ対策、アクセス制御、abuse 対策) は何も実装していない。公開する場合は別 spec を起こし §9.3.5 を再評価する。
+- レートリミット超過は **DNS の REFUSED を HTTP 200 で**返す。HTTP 4xx はクライアントに「リゾルバが壊れている」と解釈されフォールバックされるため、DNS レベルの拒否として表現する。既存 transport とも揃う。
+- `X-Forwarded-For` は読まない。信頼するとクライアントがレートリミットの識別子を詐称できる。前段プロキシは v1 のスコープ外。
+- CORS ヘッダは出さない。`OPTIONS` は 405。Firefox TRR / Windows は JS ではないので不要。
+
+**§9.3.5 の再評価結果**: 当初の懸念より状況は良い。`async-http` / `protocol-http2` / `protocol-hpack` は**すべて純 Ruby** で、memory-unsafe surface は増えない (design doc が想定していた `nghttp3` は C 拡張)。一方 **HTTP/2 固有の DoS は継承する** — Rapid Reset (CVE-2023-44487)、HPACK bomb、CONTINUATION flood 等は protocol-http2 の実装品質に依存し、carbuncle 側の緩和は接続数上限まで。`docs/security-tracking.md` に 3 gem を priority 高で追加した。露出範囲 (tailnet 限定) が主要な緩和策である点は変わらない。
+
+**許容した制限**: `async-http` は pre-1.0 で API 変更のリスクがある (`~> 0.99` で固定、更新時は E2E で確認)。RFC 8467 padding、`application/dns-json` (RFC 8427)、per-client policy は v1 のスコープ外。
+
+**関連**: ADR-047 (DoT リスナ)、ADR-050 (フルチェーン提示・同じ証明書ロードを使う)、ADR-056〜058、`dns-resolver-phase5-doh-spec.md`、`docs/doh.md`。
+
+### ADR-056: DoH は FiberEngine 限定 — Engine 等価性の初の明示的な例外
+
+**背景**: §5.1 は「Engine 等価性は conformance Pass/Fail 一致」と定めており、Phase 1〜5 のすべての機能は 3 エンジン (Ractor / Fiber / SyncDriver) で等価に動いてきた。ADR-052〜054 の Fiber 限定は「Ractor は構造的にその制限が不要」という理由であって機能差ではなかった。DoH は違う — `async-http` は fiber 前提で、RactorEngine には載らない。
+
+**決定**: DoH を **FiberEngine 限定**とし、§5.1 への初の明示的な例外として記録する。
+
+- **3-way conformance の対象に含めない**。`test/engines/conformance/` は DoH を扱わない。
+- **`engine: ractor` (省略時の既定を含む) + `listen.doh` は起動時に `Config::ValidationError`** で落とす。メッセージは `listen.doh requires engine: fiber` を含む。黙ってリスナが立たないのが最悪の結果であり、engine を勝手に fiber に切り替えるのはもっと悪い。既定 engine (`"ractor"`) 自体は本 Phase では変えない。
+
+**根拠**: HTTP/2 を自前実装しない (ADR-055) 以上、fiber 前提のライブラリに乗ることは avoidable ではない。等価性を守るために DoH を諦めるか、等価性に例外を作るかの二択で、後者を選んだ。例外を**設定エラーとして可視化する**ことで、「動くはずのものが動かない」形にはしない。
+
+**関連**: §5.1、ADR-055、`Shared::Config.build_listen_specs`。
+
+### ADR-057: DoH の接続上限と、観測できないもの
+
+**背景**: ADR-052/053/054 の上限・スロットルは **accept を自分で持っていること**が前提だった。DoH では async-http が accept を握るため、そのままでは適用されない。上限なしで出せば、塞いだばかりの枯渇余地を DoH で開け直すことになる。spec §6.5 は実装時に (1) ライブラリの API → (2) accept の自前ラップ → (3) `Async::Semaphore` で同時リクエスト数に読み替え、の順で試し、最初にできたものを採る、と決めていた。
+
+**決定**: **(2) が通った**。`Async::HTTP::Endpoint#accept { |peer, address| ... }` を自分で回し、`Async::HTTP::Server#accept(peer, address)` に渡す。これで per-connection のフックが持て、`doh_max_connections` (既定 256) を強制できる。
+
+実装して初めて分かった 3 点を記録する。
+
+- **数えている量が ADR-052 と違う**。TLS ハンドシェイクは io-endpoint の wrapper 内で accept ブロックに届く**前に**完了している。したがって数えているのは「ハンドシェイク成立後・未クローズ」の接続で、ADR-052 の「accept 済み (ハンドシェイク中を含む)」ではない。ハンドシェイク途中の接続は carbuncle からは見えない。`docs/doh.md` に明記した。
+- **`doh_listener_handshake_fail` は観測できない**。平文で TLS ポートに繋いでも accept ブロックには届かず、例外は async 側で処理される。列は置くが**常に 0** になる (ADR-058)。
+- **`dot_max_concurrent_handshakes` 相当は移植できない**。ハンドシェイクを async-http が持つため ADR-054 のスロットルを当てる場所がない。接続数上限で代替する。HTTP/2 は 1 接続で多数ストリームを張るので、**接続数上限は fd を守るが CPU は守らない**。公開時の別 spec で再評価する。
+- `doh_idle_timeout_ms` は limits に置いたが async-http に渡せる口が見つからず、**既定に任せている**。SETTINGS / max header / max concurrent streams も同様に既定のまま (limits キーを足していない)。
+- client_addr は `endpoint.accept` が渡す `Addrinfo#ip_address` を **fiber storage (`Fiber[]`)** でリクエストハンドラに渡す。HTTP/2 のストリームごとの fiber にも継承されることを実測で確認した。
+
+**関連**: ADR-052/053/054 (accept を持つ側の上限)、ADR-055、`engines/fiber/doh_listener.rb`。
+
+### ADR-058: DoH 観測性 — `doh_*` 4 列
+
+**背景**: DoT の層 2 (ADR-051) と同じ問題。`queries_*` に transport 列は無く、`stats_hourly.total` は全 transport の合計なので、DoH 分を既存列から切り出せない。
+
+**決定**: `DOH_EVENTS` 4 キー (`listener_handshake_ok` / `listener_handshake_fail` / `listener_queries` / `listener_conn_refused`) を `stats_hourly` / `stats_hourly_by_engine` に `doh_<key>` 列として additive 追加する (`migrate_doh_columns!`、contract v1 のまま)。上り DoH が無いので `iterator_*` は置かない。
+
+- **`queries_*` に `transport` 列は足さない** — ADR-051 と同じ判断。
+- **`reason` では分割しない** — ADR-051 と同じ (2026-08-15 に DoT 側で実測のうえ見送り済み)。
+- `queries_per_doh_conn` は列にせず reader で導出 (`doh_listener_queries / doh_listener_handshake_ok`)。**分子に `total` を使ってはいけない**理由は ADR-051 の訂正と同じ。
+- `doh_listener_queries` は rate_limited の REFUSED を**含まない** (DoT と同じ)。
+- HTTP の path / query string / `dns` パラメータ / ボディは**どのイベントにも出さない**。GET の `?dns=` は base64 を戻せば qname が復元できるため。access log は書かない。
+
+**許容した制限**: `doh_listener_handshake_fail` は常に 0 (ADR-057)。列を残したのは、将来 async-http が失敗を公開したときに additive な変更なしで埋められるようにするため。
+
+**関連**: ADR-051 (先行事例と訂正)、ADR-057、`Shared::TelemetryDB::DOH_EVENTS`、`docs/telemetry-schema.md` §4。
+
 ### ADR-054: `dot_max_concurrent_handshakes` は上限ではなくスロットル
 
 **背景**: ADR-047 で置かれた 3 つ目の未使用 limits。ADR-052 で `dot_max_connections` がハンドシェイク中の接続も数えるようになり部分的に代替されていたが、**守っている資源が違う**。`dot_max_connections` は fd とメモリを抑える。ハンドシェイクが抑えるべきなのは **CPU とリアクタの応答性**で、TLS ハンドシェイクはこの listener がやる唯一の高コスト処理 (単一リアクタスレッド上の非対称暗号) である。512 本が一斉にハンドシェイクを始めれば、接続数の上限には引っかからないまま、確立済み接続のクエリが待たされる。

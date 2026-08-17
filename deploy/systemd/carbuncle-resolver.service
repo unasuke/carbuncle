@@ -12,7 +12,8 @@ Restart=on-failure
 RestartSec=2s
 
 # One fd per live inbound connection: dot_max_connections (512) +
-# tcp_max_connections (256) per listener, plus upstream sockets, the listening
+# tcp_max_connections (256) + doh_max_connections (256) per listener, plus
+# upstream sockets, the listening
 # sockets, the control socket and SQLite's three. systemd's default soft limit
 # of 1024 leaves almost no headroom over that, and running out makes accept()
 # fail with EMFILE *before* either cap is reached — the caps stop bounding

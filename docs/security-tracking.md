@@ -15,7 +15,8 @@ Phase 0 spec §10 (G5) / design doc §9.3.8 の方針に対応する運用文書
 | `resolv` (標準添付) | stdlib | Phase 0 (`Pure::Wire` 互換性目的、自前 codec の参考) | 高 |
 | `openssl` (標準添付) | stdlib | Phase 0 (JSON ログのため不可。Phase 4 で DNSSEC 本格利用) | 高 |
 | `sqlite3` (gem + libsqlite3) | gem + native | Phase 2 (telemetry) | 中 |
-| `nghttp3` / QUIC 系 | gem + native | Phase 5 (DoH/DoQ) | 高 (採用時に上げる) |
+| `async-http` / `protocol-http2` / `protocol-hpack` | gem (純 Ruby) | Phase 5 (DoH リスナ、ADR-055) | **高** |
+| `nghttp3` / QUIC 系 | gem + native | Phase 5 (DoQ) | 高 (採用時に上げる) |
 
 ## 監視ソース
 
@@ -93,7 +94,22 @@ C 拡張の CVE は影響が大きいので priority/high の閾値を CVSS 5.0 
 - **平文ダウングレード**: フォワーディングは TLS 失敗時に平文へ落とさず次の上流→
   全滅で SERVFAIL。
 
-DoH/DoQ (HTTP/2/3・QUIC) は未採用。採用時に本節を再評価し priority 閾値を下げる。
+DoQ (QUIC) は未採用。採用時に本節を再評価し priority 閾値を下げる。
+
+**DoH は Phase 5 で採用済み (ADR-055)。** 攻撃面の評価:
+
+- **memory-unsafe surface は増えていない**。`async-http` / `protocol-http2` /
+  `protocol-hpack` はすべて純 Ruby で C 拡張ではない。当初 §9.3.5 が警戒していた
+  `nghttp3` (C) とは質が違う。
+- **HTTP/2 固有の DoS は継承する**。Rapid Reset (CVE-2023-44487)、HPACK bomb、
+  CONTINUATION flood 等は `protocol-http2` の実装品質に依存する。carbuncle 側の
+  緩和は `doh_max_connections` まで (接続数は fd を守るが、1 接続あたりの
+  ストリーム数は async-http の既定に任せている)。
+- **`async-http` は pre-1.0 (0.99)**。API 変更とセキュリティ修正の両方で更新頻度が
+  高いと想定し、監視優先度を **高**、更新時は E2E (`test_doh_listener_e2e.rb`) で
+  確認する。
+- **露出範囲が主要な緩和策**。v1 は tailnet 限定 bind を運用前提としており、
+  公開する場合は別 spec で本節を再評価する。
 
 ## CI 連携 (任意 / Phase 0 完了基準外)
 

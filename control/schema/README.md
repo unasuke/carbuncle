@@ -29,7 +29,7 @@ Phase 2 freezes contract v1. A future migration that breaks any of the rules in 
 
 `stats_hourly_by_engine` (added in Phase 3, additive — still contract v1) is the per-engine breakdown of `stats_hourly`: `PRIMARY KEY (hour, engine)`, same value columns. UPSERT'd by `TelemetryDB#rollup_hour` alongside `stats_hourly`. Under `query_log=blocked_only`, the allow count not stored in `queries_*` (`rollup_hour`'s `extra_total`) is attributed to the engine that performed the rollup.
 
-Both `stats_hourly` and `stats_hourly_by_engine` also carry four Phase 4 `dnssec_*` columns (additive — still contract v1); see §4.7.
+Both `stats_hourly` and `stats_hourly_by_engine` also carry four Phase 4 `dnssec_*` columns and the Phase 5 `dot_*` (8) / `doh_*` (4) columns (all additive — still contract v1); see §4.7 and §4.8.
 
 `queries_*` partitions are created lazily by `TelemetryDB#insert_query` the first time a row with a date in that partition arrives. Indexes are created at the same moment.
 
@@ -127,6 +127,40 @@ performed the rollup (other engines' rows get 0), mirroring `extra_total` (§2).
 current in-progress (`provisional = 1`) hour are partially lost across a resolver
 restart. Finalized (`provisional = 0`) hours are stable. This is intrinsic to
 `blocked_only`, where the `allow` rows are never persisted.
+
+### 4.8 `stats_hourly` / `stats_hourly_by_engine` dot_* / doh_* columns (Phase 5, additive)
+
+Per-hour counts for the encrypted transports, one column per event. Still
+contract v1 — a reader that selects by name is unaffected.
+
+`dot_*` (8 columns, ADR-051): `dot_iterator_handshake_ok`,
+`dot_iterator_handshake_fail`, `dot_iterator_query_fail`,
+`dot_iterator_all_failed`, `dot_listener_handshake_ok`,
+`dot_listener_handshake_fail`, `dot_listener_queries`,
+`dot_listener_conn_refused`. The `iterator_*` half moves only in forwarding
+mode; the `listener_*` half only when a DoT listener is configured.
+
+`doh_*` (4 columns, ADR-058): `doh_listener_handshake_ok`,
+`doh_listener_handshake_fail`, `doh_listener_queries`,
+`doh_listener_conn_refused`. There is no upstream DoH, so there is no
+`iterator_*` half. `doh_listener_handshake_fail` is **always 0**: the TLS
+handshake completes inside async-http and its failures are not observable from
+carbuncle (ADR-057).
+
+Deliberately **not split by `reason`** — the counters answer "did this start
+happening", the JSON log answers "why". Keeping the reason enum out of the
+schema means a new reason never needs a new column.
+
+`*_listener_queries` is the only correct denominator for
+`*_listener_handshake_ok` when computing queries-per-connection.
+`stats_hourly.total` must NOT be used: it counts every query on every transport
+from every client.
+
+Source, per-engine attribution and provisional volatility are all the same as
+the `dnssec_*` columns (§4.7) — an in-memory per-hour tally, never SUM'd from
+`queries_*`.
+
+`queries_*` has **no `transport` column** and none was added: see ADR-051.
 
 ### 4.5 `stats_hourly.provisional`
 
