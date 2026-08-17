@@ -46,6 +46,12 @@ Gem::Specification.new do |spec|
   # engine uses plain Ruby sockets under the scheduler (no Async::IO). Pinned
   # pessimistically; io-event (C ext) builds natively on aarch64 (Pi).
   spec.add_dependency "async", "~> 2.0"
+  # Phase 5 DoH (ADR-055): the HTTP/2 server. Pure Ruby (no C extension), so it
+  # adds an HTTP/2 state machine to the attack surface but not a memory-unsafe
+  # one — see docs/security-tracking.md. Pinned tight because it is pre-1.0.
+  # Loaded lazily by DohListener; a resolver without `listen.doh` never
+  # requires it.
+  spec.add_dependency "async-http", "~> 0.99"
 
   # For more information and examples about making a new gem, check out our
   # guide at: https://bundler.io/guides/creating_gem.html
