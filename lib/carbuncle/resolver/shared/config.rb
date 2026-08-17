@@ -19,6 +19,10 @@ module Carbuncle
         # branches (URL fetching is wired separately and not accepted here).
         BLOCKLIST_TYPES = %i[hosts adblock plain].freeze
 
+        # Phase 5 DoH (RFC 8484 §4.1 uses /dns-query in its examples and it is
+        # what every client defaults to).
+        DEFAULT_DOH_PATH = "/dns-query"
+
         # Engine-facing struct: the duck Engines::Ractor::Engine expects.
         # All accessors return either explicit values from YAML or sensible
         # Phase 1 defaults.
@@ -27,7 +31,7 @@ module Carbuncle
           :cache_max_entries, :refresh_interval, :log_level, :control_socket,
           :engine, :telemetry_db_path, :telemetry_retention_days, :query_log,
           :control_token_file, :policy_sources, :policy_allowlist, :policy_block_mode,
-          :dnssec, :upstream
+          :dnssec, :upstream, :doh_path
 
         # DNSSEC validation is enabled only when `dnssec.trust_anchor` is set
         # (Phase 4 / ADR-036). managed_keys_path holds the RFC 5011 read-write
@@ -53,7 +57,7 @@ module Carbuncle
           cache_max_entries:, refresh_interval:, log_level:, control_socket:, engine:,
           telemetry_db_path: nil, telemetry_retention_days: 30, query_log: :blocked_only,
           control_token_file: nil, policy_sources: nil, policy_allowlist: nil,
-          policy_block_mode: nil, dnssec: nil, upstream: nil)
+          policy_block_mode: nil, dnssec: nil, upstream: nil, doh_path: DEFAULT_DOH_PATH)
           @raw = raw
           @listen_specs = listen_specs.freeze
           @limits = limits
@@ -77,6 +81,7 @@ module Carbuncle
           @policy_sources = policy_sources
           @policy_allowlist = policy_allowlist
           @policy_block_mode = policy_block_mode
+          @doh_path = doh_path
           @dnssec = dnssec || Dnssec.new(trust_anchor: nil, managed_keys_path: nil, enabled: false)
           @upstream = upstream || Upstream.new(mode: :iterative, forwarders: [].freeze)
         end
@@ -139,7 +144,9 @@ module Carbuncle
         # @param overrides [Hash] CLI flags that take precedence over YAML
         # @return [Config]
         def self.build(hash, overrides: {})
-          listen_specs = build_listen_specs(hash, overrides)
+          engine = overrides[:engine] || hash[:engine] || "ractor"
+          listen_specs = build_listen_specs(hash, overrides, engine)
+          doh_path = build_doh_path(hash[:listen] || {})
           policy_block = hash[:policy] || {}
           cache_block = hash[:cache] || {}
           logging_block = hash[:logging] || {}
@@ -166,7 +173,7 @@ module Carbuncle
             refresh_interval: policy_block[:refresh_interval] || 86400,
             log_level: (overrides[:log_level] || logging_block[:level] || "info").to_sym,
             control_socket: control_block[:ipc_socket] || DEFAULT_CONTROL_SOCKET,
-            engine: overrides[:engine] || hash[:engine] || "ractor",
+            engine: engine,
             telemetry_db_path: overrides[:telemetry_db_path] || telemetry_block[:db_path],
             telemetry_retention_days: telemetry_block[:retention_days] || 30,
             query_log: (overrides[:query_log] || logging_block[:query_log] || "blocked_only").to_sym,
@@ -175,7 +182,8 @@ module Carbuncle
             policy_allowlist: policy_inputs[:allowlist],
             policy_block_mode: policy_inputs[:block_mode],
             dnssec: build_dnssec(hash[:dnssec] || {}, overrides),
-            upstream: build_upstream(hash[:upstream] || {}, overrides)
+            upstream: build_upstream(hash[:upstream] || {}, overrides),
+            doh_path: doh_path
           )
         end
 
@@ -265,7 +273,7 @@ module Carbuncle
           Dnssec.new(trust_anchor: ta, managed_keys_path: managed.to_s, enabled: true)
         end
 
-        def self.build_listen_specs(hash, overrides)
+        def self.build_listen_specs(hash, overrides, engine = nil)
           if overrides[:listen]
             return parse_listen_entry(:udp, overrides[:listen]) + parse_listen_entry(:tcp, overrides[:listen])
           end
@@ -273,33 +281,71 @@ module Carbuncle
           specs = []
           Array(listen_block[:udp] || []).each { |entry| specs.concat(parse_listen_entry(:udp, entry)) }
           Array(listen_block[:tcp] || []).each { |entry| specs.concat(parse_listen_entry(:tcp, entry)) }
-          # Phase 5 DoT (ADR-047): :dot listeners. The TLS cert/key live in a
-          # single `listen.tls` block shared by every :dot listener; attach it to
-          # each spec so the engine can build the server SSLContext.
+          # Phase 5 DoT (ADR-047) / DoH (ADR-055): TLS cert/key live in a single
+          # `listen.tls` block shared by every :dot and :doh listener; attach it
+          # to each spec so the engine can build the server SSLContext.
           dot_entries = Array(listen_block[:dot] || [])
-          unless dot_entries.empty?
-            tls = build_dot_tls(listen_block[:tls])
+          doh_entries = Array(listen_block[:doh] || [])
+          unless dot_entries.empty? && doh_entries.empty?
+            tls = build_listen_tls(listen_block[:tls])
             dot_entries.each do |entry|
               parse_listen_entry(:dot, entry).each { |s| specs << s.merge(tls: tls) }
+            end
+            unless doh_entries.empty?
+              # ADR-056: DoH is FiberEngine-only. Fail fast rather than binding
+              # nothing — a silently missing listener is the worst outcome, and
+              # quietly switching the engine would be worse still.
+              if engine.to_s != "fiber"
+                raise ValidationError.new([{path: "listen.doh",
+                                            message: "listen.doh requires engine: fiber (got #{engine.inspect})"}])
+              end
+              path = build_doh_path(listen_block)
+              doh_entries.each do |entry|
+                parse_listen_entry(:doh, entry).each { |s| specs << s.merge(tls: tls, path: path) }
+              end
             end
           end
           specs.empty? ? [{transport: :udp, host: "127.0.0.1", port: 5353}, {transport: :tcp, host: "127.0.0.1", port: 5353}] : specs
         end
 
-        # Phase 5 DoT (ADR-047). Validate the single shared `listen.tls` block.
-        # Required (with existing files) whenever any `listen.dot` entry is set.
-        def self.build_dot_tls(tls_block)
+        # Phase 5 DoH (ADR-055). The request path every :doh listener answers on,
+        # matched exactly and case-sensitively by the listener. Percent-escapes
+        # are NOT decoded here: the configured string is compared to the request
+        # target verbatim, so writing one form and receiving the other is a 404
+        # rather than a silent mismatch.
+        def self.build_doh_path(listen_block)
+          raw = listen_block[:doh_path]
+          return DEFAULT_DOH_PATH if raw.nil?
+          path = raw.to_s
+          errors = []
+          if path.length < 2 || path.length > 128
+            errors << {path: "listen.doh_path", message: "must be 2-128 characters"}
+          elsif !path.start_with?("/")
+            errors << {path: "listen.doh_path", message: "must start with /"}
+          elsif !/\A[\x21-\x7E]+\z/.match?(path)
+            errors << {path: "listen.doh_path", message: "must be printable ASCII without spaces"}
+          elsif path.include?("?") || path.include?("#") || path.include?("//")
+            errors << {path: "listen.doh_path", message: "must not contain ?, # or //"}
+          end
+          raise ValidationError.new(errors) unless errors.empty?
+          path
+        end
+
+        # Phase 5 DoT (ADR-047) / DoH (ADR-055). Validate the single shared
+        # `listen.tls` block. Required (with existing files) whenever any
+        # `listen.dot` or `listen.doh` entry is set.
+        def self.build_listen_tls(tls_block)
           tls_block ||= {}
           errors = []
           cert = tls_block[:cert_path]&.to_s
           key = tls_block[:key_path]&.to_s
           if cert.nil? || cert.empty?
-            errors << {path: "listen.tls.cert_path", message: "required when listen.dot is set"}
+            errors << {path: "listen.tls.cert_path", message: "required when listen.dot or listen.doh is set"}
           elsif !File.exist?(cert)
             errors << {path: "listen.tls.cert_path", message: "file not found: #{cert}"}
           end
           if key.nil? || key.empty?
-            errors << {path: "listen.tls.key_path", message: "required when listen.dot is set"}
+            errors << {path: "listen.tls.key_path", message: "required when listen.dot or listen.doh is set"}
           elsif !File.exist?(key)
             errors << {path: "listen.tls.key_path", message: "file not found: #{key}"}
           end

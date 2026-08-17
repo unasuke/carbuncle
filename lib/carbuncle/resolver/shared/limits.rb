@@ -27,6 +27,10 @@ module Carbuncle
         :tcp_listener_idle_timeout_ms,
         :dot_listener_idle_timeout_ms,
         :tcp_max_connections,
+        # Phase 5 DoH (RFC 8484). Only the FiberEngine reads these (ADR-056).
+        :doh_max_body_bytes,
+        :doh_max_connections,
+        :doh_idle_timeout_ms,
         # Phase 5 DoT (RFC 7858). All overridable via the `limits:` YAML block.
         :dot_handshake_timeout_ms,
         :dot_idle_timeout_ms,
@@ -73,6 +77,13 @@ module Carbuncle
         # connections are short-lived and few; the two together also have to fit
         # under the process fd limit alongside upstream sockets.
         tcp_max_connections: 256,
+        # Phase 5 DoH. The body cap is the theoretical maximum size of a DNS
+        # message; the connection cap matches plain TCP rather than DoT's 512
+        # because one HTTP/2 connection carries many streams, so counting
+        # connections bounds fds but not work.
+        doh_max_body_bytes: 65535,
+        doh_max_connections: 256,
+        doh_idle_timeout_ms: 30000,
         # Phase 5 DoT (RFC 7858) defaults.
         dot_handshake_timeout_ms: 3000,         # upstream TLS handshake bound
         dot_idle_timeout_ms: 15000,             # pooled connection idle expiry (Fiber)
