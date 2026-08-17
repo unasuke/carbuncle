@@ -1,0 +1,22 @@
+module Carbuncle
+  module Resolver
+    module Pure
+      module Doh
+        MEDIA_TYPE: String
+
+        def self?.decode_dns_param: (untyped value) -> String?
+        def self?.max_age: (untyped response) -> Integer
+        def self?.normalize_media_type: (untyped content_type) -> String?
+        def self?.classify: (
+          method: untyped,
+          path: untyped,
+          expected_path: untyped,
+          content_type: untyped,
+          body_size: untyped,
+          query_pairs: untyped,
+          max_body_bytes: Integer
+        ) -> Symbol
+      end
+    end
+  end
+end

@@ -19,6 +19,9 @@ module Carbuncle
 
       module Cache
       end
+
+      module Doh
+      end
     end
 
     module Shared
@@ -53,6 +56,7 @@ require_relative "carbuncle/resolver/pure/wire/edns"
 require_relative "carbuncle/resolver/pure/wire/dnssec_rr"
 require_relative "carbuncle/resolver/pure/wire/codec"
 require_relative "carbuncle/resolver/pure/wire/rr_type"
+require_relative "carbuncle/resolver/pure/doh"
 require_relative "carbuncle/resolver/pure/forwarding/forwarder"
 require_relative "carbuncle/resolver/shared/forwarder_pool"
 require_relative "carbuncle/resolver/pure/cache/entry"
