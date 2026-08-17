@@ -1,0 +1,15 @@
+module Carbuncle
+  module Resolver
+    module Engines
+      module Fiber
+        module ListenerSupport
+          def rate_ok?: (untyped client_addr, String packet) { (String) -> void } -> bool
+          def build_refused: (String packet) -> String?
+          def decode: (String packet) -> untyped
+          def after_send: (untyped query, Hash[Symbol, untyped] meta, untyped client_addr, Float recv_at, Symbol transport) -> void
+          def monotonic: () -> Float
+        end
+      end
+    end
+  end
+end
