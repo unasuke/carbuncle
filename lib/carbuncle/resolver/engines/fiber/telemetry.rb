@@ -35,6 +35,8 @@ module Carbuncle
             # listener.dot_handshake_ok is a debug event, but its counter has to
             # move at info too or connection reuse is invisible in production.
             @dot_by_hour = {}
+            # And the same for DoH (ADR-058).
+            @doh_by_hour = {}
           end
 
           def enabled?
@@ -74,6 +76,11 @@ module Carbuncle
             @queue&.push([:dot_observe, ts, key])
           end
 
+          # @param key [String] one of TelemetryDB::DOH_EVENTS
+          def observe_doh(ts, key)
+            @queue&.push([:doh_observe, ts, key])
+          end
+
           def stop
             [@rollup_timer, @sweep_timer].each do |t|
               t&.kill
@@ -106,13 +113,18 @@ module Carbuncle
                 when :dot_observe
                   hour = msg[1] - (msg[1] % 3_600_000)
                   (@dot_by_hour[hour] ||= Hash.new(0))[msg[2]] += 1
+                when :doh_observe
+                  hour = msg[1] - (msg[1] % 3_600_000)
+                  (@doh_by_hour[hour] ||= Hash.new(0))[msg[2]] += 1
                 when :rollup
                   @db.rollup_hour(msg[1], provisional: msg[2], engine: @engine_name,
                     extra_dnssec: @dnssec_by_hour[msg[1]] || {},
-                    extra_dot: @dot_by_hour[msg[1]] || {})
+                    extra_dot: @dot_by_hour[msg[1]] || {},
+                    extra_doh: @doh_by_hour[msg[1]] || {})
                   unless msg[2]
                     @dnssec_by_hour.delete(msg[1])
                     @dot_by_hour.delete(msg[1])
+                    @doh_by_hour.delete(msg[1])
                   end
                 when :finalize_sweep then @db.finalize_stale_provisional(Time.now)
                 when :sweep then @db.drop_old_partitions(Time.now)

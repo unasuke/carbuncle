@@ -425,6 +425,66 @@ class TestTelemetryDB < Minitest::Test
     end
   end
 
+  # Phase 5 — DoH layer-2 counters (ADR-058). Same contract as the DoT tally.
+
+  def test_rollup_hour_writes_doh_columns_from_extra_doh
+    hour_ms = (Time.utc(2026, 8, 17, 12, 0, 0).to_f * 1000).to_i
+    @db.rollup_hour(hour_ms, provisional: false, engine: "fiber",
+      extra_doh: {"listener_handshake_ok" => 3, "listener_queries" => 21,
+                  "listener_conn_refused" => 1})
+    row = raw_stats_hourly(hour_ms)
+    assert_equal 3, row["doh_listener_handshake_ok"]
+    assert_equal 21, row["doh_listener_queries"]
+    assert_equal 1, row["doh_listener_conn_refused"]
+    assert_equal 0, row["doh_listener_handshake_fail"], "missing keys default to 0"
+  end
+
+  def test_rollup_hour_keeps_dot_and_doh_tallies_separate
+    hour_ms = (Time.utc(2026, 8, 17, 12, 0, 0).to_f * 1000).to_i
+    @db.rollup_hour(hour_ms, provisional: false, engine: "fiber",
+      extra_dot: {"listener_queries" => 5},
+      extra_doh: {"listener_queries" => 9})
+    row = raw_stats_hourly(hour_ms)
+    assert_equal 5, row["dot_listener_queries"]
+    assert_equal 9, row["doh_listener_queries"]
+  end
+
+  def test_rollup_hour_attributes_doh_to_current_engine_only
+    hour = Time.utc(2026, 8, 17, 12, 0, 0)
+    hour_ms = (hour.to_f * 1000).to_i
+    @db.insert_query(sample_row(ts: hour + 60, engine: "ractor", decision: "block_nxdomain"))
+    @db.insert_query(sample_row(ts: hour + 120, engine: "fiber", decision: "block_nxdomain"))
+    @db.rollup_hour(hour_ms, provisional: false, engine: "fiber",
+      extra_doh: {"listener_handshake_ok" => 4})
+    by_engine = raw_by_engine(hour_ms).to_h { |r| [r["engine"], r] }
+    assert_equal 4, by_engine["fiber"]["doh_listener_handshake_ok"]
+    assert_equal 0, by_engine["ractor"]["doh_listener_handshake_ok"]
+  end
+
+  def test_migrates_pre_existing_stats_tables_adding_doh_columns
+    path = File.join(@tmp, "pre_doh_stats.db")
+    raw = SQLite3::Database.new(path)
+    raw.execute(<<~SQL)
+      CREATE TABLE stats_hourly (
+        hour INTEGER PRIMARY KEY, total INTEGER NOT NULL DEFAULT 0,
+        blocked INTEGER NOT NULL DEFAULT 0, cached INTEGER NOT NULL DEFAULT 0,
+        avg_latency_ms REAL, p99_latency_ms REAL, provisional INTEGER NOT NULL DEFAULT 0 )
+    SQL
+    raw.execute("INSERT INTO stats_hourly (hour, total) VALUES (?, ?)", [3_600_000, 42])
+    raw.close
+
+    db2 = DB.new(path: path, retention_days: 30)
+    begin
+      cols = with_raw_db_at(path) { |db| db.execute("PRAGMA table_info(stats_hourly)").map { |c| c["name"] } }
+      DB::DOH_EVENTS.each { |e| assert_includes cols, "doh_#{e}" }
+      row = with_raw_db_at(path) { |db| db.execute("SELECT * FROM stats_hourly WHERE hour = 3600000").first }
+      assert_equal 42, row["total"], "existing row preserved"
+      assert_equal 0, row["doh_listener_queries"], "backfilled to 0"
+    ensure
+      db2.close
+    end
+  end
+
   # Phase 3 follow-up — rollup finalize.
 
   def test_tick_rollups_initial_only_rolls_current

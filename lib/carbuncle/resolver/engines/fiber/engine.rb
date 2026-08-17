@@ -68,9 +68,17 @@ module Carbuncle
                 listener = Listener.new(engine: self, id: lid, transport: spec[:transport], socket: sock, tls_context: tls_ctx)
                 task.async { listener.run(task) }
               end
+              # DoH binds inside the listener (async-http owns the endpoint), so
+              # these are not in @sockets. ADR-055.
+              doh_listen_specs.each do |spec|
+                lid = "doh-#{spec[:host]}-#{spec[:port]}"
+                listener = DohListener.new(engine: self, id: lid, host: spec[:host],
+                  port: spec[:port], path: spec[:path], tls: spec[:tls])
+                task.async { listener.run(task) }
+              end
               task.async { @control.run(task) } if @control
               task.async { refresh_loop } if should_refresh?
-              log(:info, "driver.started", engine: NAME, listener_count: @sockets.size)
+              log(:info, "driver.started", engine: NAME, listener_count: @sockets.size + doh_listen_specs.size)
             end
 
             log(:info, "driver.stopped", uptime_sec: monotonic - @started_at)
@@ -159,6 +167,16 @@ module Carbuncle
             @config.respond_to?(:query_log) ? @config.query_log : :blocked_only
           end
 
+          # Public because DohListener builds its endpoint itself (ADR-055).
+          # Same certificate as DoT, different ALPN, so the contexts cannot be
+          # shared — memoised separately (§6.0).
+          def doh_server_context(tls)
+            @doh_server_context ||= Carbuncle::Resolver::Shared::Tls.build_server_context(
+              cert_path: tls[:cert_path], key_path: tls[:key_path], chain_path: tls[:chain_path],
+              alpn_protocols: ["h2", "http/1.1"]
+            )
+          end
+
           def incr(key)
             @counters[key] += 1
           end
@@ -180,6 +198,11 @@ module Carbuncle
             @telemetry&.observe_dot((Time.now.to_f * 1000).to_i, key)
           end
 
+          # @param key [String] one of TelemetryDB::DOH_EVENTS
+          def observe_doh(key)
+            @telemetry&.observe_doh((Time.now.to_f * 1000).to_i, key)
+          end
+
           # engine_info for the Control Plane (mirrors the RactorEngine shape).
           def engine_info
             uptime_sec = @started_at_epoch_ms ? (Time.now.to_f * 1000 - @started_at_epoch_ms) / 1000.0 : 0.0
@@ -199,8 +222,13 @@ module Carbuncle
 
           private
 
+          # :doh specs never get a socket here — async-http binds them itself.
+          def doh_listen_specs
+            @doh_listen_specs ||= listen_specs.select { |spec| spec[:transport] == :doh }
+          end
+
           def build_listen_sockets
-            @sockets = listen_specs.map do |spec|
+            @sockets = listen_specs.reject { |spec| spec[:transport] == :doh }.map do |spec|
               sock = build_listen_socket(spec[:transport], spec[:host], spec[:port])
               listener_id = "#{spec[:transport]}-#{spec[:host]}-#{spec[:port]}"
               [spec, sock, listener_id]

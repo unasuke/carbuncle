@@ -297,6 +297,66 @@ class TestTelemetrySummary < Minitest::Test
     refute_match(/DoT in:/, out_text.string, "no DoT line when every counter is zero")
   end
 
+  # Phase 5 — DoH counters (ADR-058).
+
+  def test_doh_aggregation_and_queries_per_conn
+    seed do |db|
+      db.rollup_hour(@hour_ms, provisional: false, engine: "fiber",
+        extra_total: 900,
+        extra_dot: {"listener_handshake_ok" => 2, "listener_queries" => 8},
+        extra_doh: {"listener_handshake_ok" => 3, "listener_queries" => 30,
+                    "listener_conn_refused" => 2})
+    end
+
+    summary = S::TelemetrySummary.new(path: @path)
+    data = summary.summary(hours: 2, top: 5)
+    summary.close
+
+    dh = data[:period][:doh]
+    assert_equal 3, dh[:doh_listener_handshake_ok]
+    assert_equal 30, dh[:doh_listener_queries]
+    assert_equal 2, dh[:doh_listener_conn_refused]
+    assert_in_delta 10.0, dh[:queries_per_doh_conn], 0.01
+    # The DoT tally must not leak into the DoH ratio or vice versa.
+    assert_in_delta 4.0, data[:period][:dot][:queries_per_dot_conn], 0.01
+
+    assert_equal 3, data[:hourly].last[:doh_listener_handshake_ok]
+    assert_nil data[:hourly].first[:queries_per_doh_conn]
+
+    fiber = data[:by_engine].find { |e| e[:engine] == "fiber" }
+    assert_equal 3, fiber[:doh_listener_handshake_ok]
+  end
+
+  def test_doh_json_and_text_output
+    seed do |db|
+      db.rollup_hour(@hour_ms, provisional: false, engine: "fiber",
+        extra_doh: {"listener_handshake_ok" => 5, "listener_queries" => 20,
+                    "listener_handshake_fail" => 1, "listener_conn_refused" => 3})
+    end
+
+    out_json = StringIO.new
+    S::TelemetrySummary.run(["--db", @path, "--hours", "2", "--json"], out: out_json, err: StringIO.new)
+    parsed = JSON.parse(out_json.string)
+    assert_equal 5, parsed["period"]["doh"]["listener_handshake_ok"]
+    assert_in_delta 4.0, parsed["period"]["doh"]["queries_per_conn"], 0.01
+    assert_equal 20, parsed["hourly"].last["doh_listener_queries"]
+
+    out_text = StringIO.new
+    S::TelemetrySummary.run(["--db", @path, "--hours", "2"], out: out_text, err: StringIO.new)
+    assert_match(%r{DoH in:\s+20 queries over 5 conns \(4\.0 per conn\)\s+handshake fail 1\s+REFUSED 3}, out_text.string)
+  end
+
+  def test_doh_section_absent_when_no_doh_traffic
+    seed do |db|
+      db.rollup_hour(@hour_ms, provisional: false, engine: "fiber",
+        extra_dot: {"listener_handshake_ok" => 1, "listener_queries" => 1})
+    end
+    out_text = StringIO.new
+    S::TelemetrySummary.run(["--db", @path, "--hours", "2"], out: out_text, err: StringIO.new)
+    assert_match(/DoT in:/, out_text.string)
+    refute_match(/DoH in:/, out_text.string, "no DoH line when every counter is zero")
+  end
+
   private
 
   def seed

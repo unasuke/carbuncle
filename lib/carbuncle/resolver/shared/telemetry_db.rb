@@ -58,6 +58,14 @@ module Carbuncle
           listener_queries listener_conn_refused
         ].freeze
 
+        # Phase 5 DoH layer 2 (ADR-058). Same shape and same reasoning as
+        # DOT_EVENTS, minus the iterator half: there is no upstream DoH, so
+        # nothing would ever move those columns.
+        DOH_EVENTS = %w[
+          listener_handshake_ok listener_handshake_fail
+          listener_queries listener_conn_refused
+        ].freeze
+
         # cache values that count as "served from cache" in the rollup.
         CACHED_VALUES = %w[hit coalesced stale].freeze
 
@@ -78,6 +86,8 @@ module Carbuncle
           migrate_dnssec_columns!("stats_hourly_by_engine")
           migrate_dot_columns!("stats_hourly")
           migrate_dot_columns!("stats_hourly_by_engine")
+          migrate_doh_columns!("stats_hourly")
+          migrate_doh_columns!("stats_hourly_by_engine")
         end
 
         def close
@@ -129,7 +139,9 @@ module Carbuncle
         #   hour from the engine's in-memory tally (ADR-051). Same contract as
         #   extra_dnssec: never derived from the partition, unknown keys ignored,
         #   missing keys default to 0. Pass {} when no DoT path is in use.
-        def rollup_hour(hour_ms, engine:, provisional: false, extra_total: 0, extra_dnssec: {}, extra_dot: {})
+        # @param extra_doh [Hash{String=>Integer}] per-DOH_EVENTS counts, same
+        #   contract again (ADR-058).
+        def rollup_hour(hour_ms, engine:, provisional: false, extra_total: 0, extra_dnssec: {}, extra_dot: {}, extra_doh: {})
           table = partition_name(hour_ms)
           ensure_partition!(table)
           binds = BLOCKED_DECISIONS + CACHED_VALUES + [hour_ms, hour_ms + 3_600_000]
@@ -149,13 +161,15 @@ module Carbuncle
           total = partition_total + extra_total
           dnssec = DNSSEC_STATES.map { |s| extra_dnssec[s] || 0 }
           dot = DOT_EVENTS.map { |e| extra_dot[e] || 0 }
+          doh = DOH_EVENTS.map { |e| extra_doh[e] || 0 }
 
-          @db.execute(<<~SQL, [hour_ms, total, blocked, cached, avg_latency_ms, nil, provisional ? 1 : 0, *dnssec, *dot])
+          @db.execute(<<~SQL, [hour_ms, total, blocked, cached, avg_latency_ms, nil, provisional ? 1 : 0, *dnssec, *dot, *doh])
             INSERT INTO stats_hourly
               (hour, total, blocked, cached, avg_latency_ms, p99_latency_ms, provisional,
                dnssec_secure, dnssec_insecure, dnssec_bogus, dnssec_indeterminate,
-               #{DOT_EVENTS.map { |e| "dot_#{e}" }.join(", ")})
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, #{DOT_EVENTS.map { "?" }.join(", ")})
+               #{DOT_EVENTS.map { |e| "dot_#{e}" }.join(", ")},
+               #{DOH_EVENTS.map { |e| "doh_#{e}" }.join(", ")})
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, #{DOT_EVENTS.map { "?" }.join(", ")}, #{DOH_EVENTS.map { "?" }.join(", ")})
             ON CONFLICT(hour) DO UPDATE SET
               total                = excluded.total,
               blocked              = excluded.blocked,
@@ -167,10 +181,11 @@ module Carbuncle
               dnssec_insecure      = excluded.dnssec_insecure,
               dnssec_bogus         = excluded.dnssec_bogus,
               dnssec_indeterminate = excluded.dnssec_indeterminate,
-              #{DOT_EVENTS.map { |e| "dot_#{e} = excluded.dot_#{e}" }.join(",\n              ")}
+              #{DOT_EVENTS.map { |e| "dot_#{e} = excluded.dot_#{e}" }.join(",\n              ")},
+              #{DOH_EVENTS.map { |e| "doh_#{e} = excluded.doh_#{e}" }.join(",\n              ")}
           SQL
 
-          rollup_hour_by_engine(table, hour_ms, provisional, extra_total, engine, extra_dnssec, extra_dot)
+          rollup_hour_by_engine(table, hour_ms, provisional, extra_total, engine, extra_dnssec, extra_dot, extra_doh)
         end
 
         # Per-engine breakdown of the same hour window into stats_hourly_by_engine.
@@ -178,7 +193,7 @@ module Carbuncle
         # blocked_only allow count, which is not in queries_*) to the *current*
         # engine's row — exact for a single-engine run, an approximation only if
         # engines were switched within this wall-clock hour.
-        def rollup_hour_by_engine(table, hour_ms, provisional, extra_total, current_engine, extra_dnssec = {}, extra_dot = {})
+        def rollup_hour_by_engine(table, hour_ms, provisional, extra_total, current_engine, extra_dnssec = {}, extra_dot = {}, extra_doh = {})
           binds = BLOCKED_DECISIONS + CACHED_VALUES + [hour_ms, hour_ms + 3_600_000]
           agg = {}
           @db.execute(<<~SQL, binds).each do |eng, c, blocked, cached, avg_latency_ms|
@@ -202,16 +217,19 @@ module Carbuncle
           cur[:total] += extra_total
           cur[:dnssec] = DNSSEC_STATES.map { |s| extra_dnssec[s] || 0 }
           cur[:dot] = DOT_EVENTS.map { |e| extra_dot[e] || 0 }
+          cur[:doh] = DOH_EVENTS.map { |e| extra_doh[e] || 0 }
 
           agg.each do |eng, a|
             dnssec = a[:dnssec] || [0, 0, 0, 0]
             dot = a[:dot] || Array.new(DOT_EVENTS.size, 0)
-            @db.execute(<<~SQL, [hour_ms, eng, a[:total], a[:blocked], a[:cached], a[:avg], nil, provisional ? 1 : 0, *dnssec, *dot])
+            doh = a[:doh] || Array.new(DOH_EVENTS.size, 0)
+            @db.execute(<<~SQL, [hour_ms, eng, a[:total], a[:blocked], a[:cached], a[:avg], nil, provisional ? 1 : 0, *dnssec, *dot, *doh])
               INSERT INTO stats_hourly_by_engine
                 (hour, engine, total, blocked, cached, avg_latency_ms, p99_latency_ms, provisional,
                  dnssec_secure, dnssec_insecure, dnssec_bogus, dnssec_indeterminate,
-                 #{DOT_EVENTS.map { |e| "dot_#{e}" }.join(", ")})
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, #{DOT_EVENTS.map { "?" }.join(", ")})
+                 #{DOT_EVENTS.map { |e| "dot_#{e}" }.join(", ")},
+                 #{DOH_EVENTS.map { |e| "doh_#{e}" }.join(", ")})
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, #{DOT_EVENTS.map { "?" }.join(", ")}, #{DOH_EVENTS.map { "?" }.join(", ")})
               ON CONFLICT(hour, engine) DO UPDATE SET
                 total                = excluded.total,
                 blocked              = excluded.blocked,
@@ -223,7 +241,8 @@ module Carbuncle
                 dnssec_insecure      = excluded.dnssec_insecure,
                 dnssec_bogus         = excluded.dnssec_bogus,
                 dnssec_indeterminate = excluded.dnssec_indeterminate,
-                #{DOT_EVENTS.map { |e| "dot_#{e} = excluded.dot_#{e}" }.join(",\n                ")}
+                #{DOT_EVENTS.map { |e| "dot_#{e} = excluded.dot_#{e}" }.join(",\n                ")},
+                #{DOH_EVENTS.map { |e| "doh_#{e} = excluded.doh_#{e}" }.join(",\n                ")}
             SQL
           end
         end
@@ -423,6 +442,16 @@ module Carbuncle
           existing = @db.execute("PRAGMA table_info(#{table})").map { |col| col[1] }
           DOT_EVENTS.each do |event|
             column = "dot_#{event}"
+            next if existing.include?(column)
+            @db.execute("ALTER TABLE #{table} ADD COLUMN #{column} INTEGER NOT NULL DEFAULT 0")
+          end
+        end
+
+        # And the same again for doh_* (ADR-058).
+        def migrate_doh_columns!(table)
+          existing = @db.execute("PRAGMA table_info(#{table})").map { |col| col[1] }
+          DOH_EVENTS.each do |event|
+            column = "doh_#{event}"
             next if existing.include?(column)
             @db.execute("ALTER TABLE #{table} ADD COLUMN #{column} INTEGER NOT NULL DEFAULT 0")
           end
