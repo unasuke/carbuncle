@@ -120,6 +120,44 @@ class TestTlsContext < Minitest::Test
     end
   end
 
+  # === ALPN (ADR-055) ====================================================
+  #
+  # DoT and DoH advertise different protocol sets from the same certificate, so
+  # the selection callback is parameterised and the two contexts must not be
+  # shared.
+
+  def alpn_pick(ctx, offered)
+    ctx.alpn_select_cb.call(offered)
+  end
+
+  def test_server_context_defaults_to_dot_alpn
+    TlsFixtures.with_cert_files(@fix) do |cert_path, key_path|
+      ctx = T.build_server_context(cert_path: cert_path, key_path: key_path)
+      assert_equal "dot", alpn_pick(ctx, ["dot"])
+      assert_equal "dot", alpn_pick(ctx, ["h2", "dot"])
+    end
+  end
+
+  def test_server_context_can_advertise_http_protocols
+    TlsFixtures.with_cert_files(@fix) do |cert_path, key_path|
+      ctx = T.build_server_context(cert_path: cert_path, key_path: key_path,
+        alpn_protocols: ["h2", "http/1.1"])
+      assert_equal "h2", alpn_pick(ctx, ["h2", "http/1.1"])
+      assert_equal "http/1.1", alpn_pick(ctx, ["http/1.1"])
+      # Our preference order wins, not the client's.
+      assert_equal "h2", alpn_pick(ctx, ["http/1.1", "h2"])
+    end
+  end
+
+  def test_server_context_falls_back_when_no_protocol_matches
+    # ALPN is optional for DoT (RFC 7858 does not mandate it); refusing the
+    # handshake on a mismatch would be a regression.
+    TlsFixtures.with_cert_files(@fix) do |cert_path, key_path|
+      ctx = T.build_server_context(cert_path: cert_path, key_path: key_path)
+      assert_equal "h2", alpn_pick(ctx, ["h2"])
+    end
+  end
+
   # === certificate chain (root -> intermediate -> leaf) ==================
   #
   # `tailscale cert` / certbot write a full chain into one PEM file, but

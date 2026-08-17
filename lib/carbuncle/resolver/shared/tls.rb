@@ -46,10 +46,8 @@ module Carbuncle
           ctx
         end
 
-        # Build a server SSLContext for an inbound DoT listener. ALPN "dot" is
-        # offered but not required (RFC 7858 does not mandate ALPN).
+        # Build a server SSLContext for an inbound TLS listener (DoT or DoH).
         #
-        # @return [OpenSSL::SSL::SSLContext]
         # The server must present its intermediates: a client is not obliged to
         # go find them (RFC 8446 §4.4.2). Both layouts an operator is likely to
         # have are accepted:
@@ -64,7 +62,13 @@ module Carbuncle
         # Both may be set; the results are concatenated. Duplicates (and the
         # leaf reappearing in chain_path) are dropped so pointing both keys at
         # the same fullchain file cannot produce a doubled chain.
-        def build_server_context(cert_path:, key_path:, chain_path: nil)
+        # `alpn_protocols` is what this listener advertises, most-preferred
+        # first: ["dot"] for DoT, ["h2", "http/1.1"] for DoH (ADR-055). It has
+        # to be per-transport, so a single memoised context cannot be shared
+        # between the two — the wrong ALPN set would break one of them.
+        #
+        # @return [OpenSSL::SSL::SSLContext]
+        def build_server_context(cert_path:, key_path:, chain_path: nil, alpn_protocols: ["dot"])
           ctx = OpenSSL::SSL::SSLContext.new
           ctx.min_version = OpenSSL::SSL::TLS1_2_VERSION
           disable_renegotiation(ctx)
@@ -81,9 +85,12 @@ module Carbuncle
           ctx.cert = leaf
           ctx.extra_chain_cert = chain unless chain.empty?
           ctx.key = OpenSSL::PKey.read(File.read(key_path))
-          # Accept "dot" when offered; allow connections that send no ALPN.
+          # Pick our most-preferred protocol that the client also offered. No
+          # intersection still selects something rather than aborting: ALPN is
+          # optional for DoT (RFC 7858 §3.1 does not require it), and failing
+          # the handshake over it would be a regression.
           ctx.alpn_select_cb = lambda do |protocols|
-            protocols.include?("dot") ? "dot" : protocols.first
+            (alpn_protocols & protocols).first || protocols.first
           end
           ctx
         end
