@@ -253,7 +253,10 @@ module Carbuncle
         end
 
         # @param state [State]
-        # @param bytes [String] 18 bytes (2 TxID + 2 source port + rest 0x20 entropy)
+        # @param bytes [String] 18 bytes: 2 TxID + 2 reserved + rest 0x20 entropy.
+        #   Bytes 2..3 were meant for the source port but are unused: drivers leave
+        #   the port to the kernel (a fresh unbound socket per query). Kept so the
+        #   0x20 entropy offset does not move (ADR-059).
         def self.apply_random_bytes(state, bytes)
           raise ArgumentError, "need >= 4 random bytes" if bytes.bytesize < 4
           tx = bytes.byteslice(0, 2).unpack1("n")

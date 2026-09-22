@@ -321,7 +321,7 @@ end
 | `[:query_ns, ns_addr, packet_bytes]` | UDP/TCP で送信し応答 bytes を取得 | `apply_response(state, bytes, source)` |
 | `[:cache_lookup, cache_key]` | キャッシュ参照 (hit/miss) | `apply_cache_hit(state, entry_or_nil)` |
 | `[:need_dnssec, payload]` | Validator に検証を依頼 | `apply_dnssec_result(state, result)` |
-| `[:random_bytes, n]` | 暗号論的乱数 n バイト (TxID / source port / 0x20 / DNS Cookie) | `apply_random_bytes(state, bytes)` |
+| `[:random_bytes, n]` | 暗号論的乱数 n バイト (TxID / 0x20。source port 用の 2 byte は予約のみで未使用、ADR-059) | `apply_random_bytes(state, bytes)` |
 | `[:now]` | 単調増加でない wall clock (秒精度で OK) | `apply_clock(state, time)` |
 | `[:done, response_message]` | クライアントへ応答してループ終了 | (なし) |
 | `[:fail, rcode_symbol]` | SERVFAIL/REFUSED 等の失敗応答を生成して終了 | (なし) |
@@ -1023,7 +1023,8 @@ DNS resolver は「攻撃者が内容を制御できる入力 (権威サーバ�
 
 7.5 で挙げた対策をセキュリティ要件として再掲・整理する。すべて純粋層または Iterator が担う。
 
-- **TxID randomization** (`SecureRandom`)、**source port randomization** (Iterator ごとに ephemeral port を都度 randomize)
+- **TxID randomization** (`SecureRandom`)、**source port randomization** (クエリごとに未 bind の UDP socket を作り、ephemeral port の選択をカーネルに任せる。ADR-059)
+- **応答の送信元照合**: 上流 UDP socket は NS の (address, port) に `connect()` し、それ以外からのデータグラムをカーネルで破棄する (ADR-059)
 - **0x20 case randomization**: query 名のケースをランダム化し、off-path 攻撃者の推測難度を上げる
 - **DNS Cookies** (RFC 7873): off-path スプーフィングへの追加防御。Phase 4
 - **bailiwick check**: 応答に含まれる RR が、問い合わせたゾーンの権限範囲内かを純粋層で厳格に検証。範囲外データはキャッシュに入れない。これはキャッシュ汚染の主要防御線
@@ -2062,6 +2063,21 @@ coalescing のメカニズムは Ractor (中央 Ractor) と Fiber (`Async::Condi
 **許容した制限**: `doh_listener_handshake_fail` は常に 0 (ADR-057)。列を残したのは、将来 async-http が失敗を公開したときに additive な変更なしで埋められるようにするため。
 
 **関連**: ADR-051 (先行事例と訂正)、ADR-057、`Shared::TelemetryDB::DOH_EVENTS`、`docs/telemetry-schema.md` §4。
+
+### ADR-059: 上流 UDP socket は NS に `connect()` する / source port はカーネルに任せる
+
+**背景**: §9.3.3 は「source port randomization」を対策として挙げ、`[:random_bytes, 18]` の内訳にも source port 用の 2 byte が入っていた。実装を確認すると、3 driver (Fiber / Ractor / SyncDriver) はいずれもクエリごとに未 bind の `UDPSocket` を作って `send(packet, 0, ip, port)` → `recvfrom` しているだけで、2 byte は `apply_random_bytes` で読み飛ばされていた。ポートは結果としてカーネルがクエリごとにランダムに選んでいた (Linux `udp_lib_get_port` は乱数起点で ephemeral range を走査する) ので randomization 自体は成立していたが、その隣に穴があった: socket が **unconnected** なので `recvfrom` は**任意の送信元**のデータグラムを受け取り、`apply_response(state, bytes, source)` の `source` も未使用 (しかも driver が渡すのは送信先アドレスで実際の送信元ではない)。つまり応答の送信元 (address, port) を誰も照合していなかった。RFC 5452 §9.1 が前提にしている「送信元アドレス一致」が無いため、off-path 攻撃者は NS の IP を詐称する必要すらなく、BCP38 の ingress filtering が効く網内からでも自分の IP のまま ephemeral port に投げ込めば、残る防壁は TxID 16 bit + 0x20 + bailiwick だけだった。
+
+**決定**:
+- 3 driver の `udp_send_recv` (と `test/support/smart_driver.rb` の同等箇所) は `send` の前に `sock.connect(ip, port)` する。宛先以外の (address, port) からのデータグラムはカーネルが捨て、`apply_response` には届かない。検証を pure 層でなくカーネルに置くのは、pure 層が見るのは 1 データグラムだけで「先に届いた偽物を捨てて本物を待つ」ことができないため (pure 層で弾くと `retry_or_fallback` で本物ごと失う)。
+- source port は引き続き**カーネルに任せる** (クエリごとに新しい未 bind socket、往復後に close)。ユーザランドで乱数ポートに `bind` し直す実装はしない — 衝突時の再試行が要り、カーネルの選択より良くなる根拠がない。
+- `[:random_bytes, 18]` の 2..3 byte 目は**予約 (未使用)** として残す。n を 16 に詰めると 0x20 エントロピーのオフセットがずれ、固定バイト列を与えるテストの期待ケースが変わるため。
+
+**副次効果**: connected UDP では ICMP port unreachable が `ECONNREFUSED` として見えるので、死んだ NS に対して `upstream_timeout_ms` を待ち切らず即 `nil` (→ `retry_or_fallback`) になる。
+
+**訂正**: §9.3.3 の「Iterator ごとに ephemeral port を都度 randomize」、§4 Effect descriptor 表の「TxID / source port / 0x20 / DNS Cookie」、phase0 spec §6.2 の「source port 2 byte」は実態と異なっていた (ポートは Iterator ごとではなくクエリごとで、決めているのはカーネル。DNS Cookie は未実装で effect も使っていない)。いずれも本 ADR に合わせて書き換えた。
+
+**関連**: RFC 5452 §9.1 / §10、RFC 6056、§9.3.3、`Pure::Iterative.apply_random_bytes`、`test/reference/test_upstream_udp_send_recv.rb`。
 
 ### ADR-054: `dot_max_concurrent_handshakes` は上限ではなくスロットル
 

@@ -591,7 +591,10 @@ module Carbuncle
           def self.udp_send_recv(addr, packet, timeout_ms)
             ip, port = unwrap_addr(addr)
             sock = UDPSocket.new(ip.ipv6? ? Socket::AF_INET6 : Socket::AF_INET)
-            sock.send(packet, 0, ip.to_s, port)
+            # Connected so the kernel drops datagrams not from (ip, port); an
+            # unconnected socket accepts a reply from any source (ADR-059).
+            sock.connect(ip.to_s, port)
+            sock.send(packet, 0)
             ready, = IO.select([sock], nil, nil, timeout_ms / 1000.0)
             return nil unless ready
             data, = sock.recvfrom(4096)

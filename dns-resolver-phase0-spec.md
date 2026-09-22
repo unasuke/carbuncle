@@ -297,7 +297,7 @@ end
 
 1. `initial` 直後: `[:cache_lookup, Cache::Key.new(qname_lc, qtype, qclass)]`
 2. `apply_cache_hit(state, nil)` 後 (cache miss): `[:now]`
-3. `apply_clock(state, now)` 後: `[:random_bytes, 18]` (TxID 2 byte + source port 2 byte + 0x20 のための 14 byte 程度 ≒ ラベル長による)
+3. `apply_clock(state, now)` 後: `[:random_bytes, 18]` (TxID 2 byte + 予約 2 byte + 0x20 のための 14 byte 程度 ≒ ラベル長による。予約 2 byte は当初 source port 用だったが未使用、source port はカーネルが選ぶ — design ADR-059)
 4. `apply_random_bytes(state, bytes)` 後: `[:query_ns, addr, packet_bytes]`
 5. 以降は `:query_ns` ⇄ `apply_response` のループ。新たな NS 候補を確定するたびに必要なら `[:random_bytes, _]` を再要求する
 
