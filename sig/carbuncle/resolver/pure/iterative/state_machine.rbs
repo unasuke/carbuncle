@@ -88,7 +88,7 @@ module Carbuncle
         def self.fail_response: (State, Symbol) -> Wire::Message
         def self.fail_response_for_query: (Wire::Message, Symbol) -> Wire::Message
         def self.block_response: (query: Wire::Message, decision: Symbol) -> Wire::Message
-        def self.response_skeleton: (Wire::Message, rcode: Integer, ?answers: Array[untyped], ?authority: Array[untyped], ?additional: Array[untyped], ?ad: Integer, ?edns_options: Array[untyped]) -> Wire::Message
+        def self.response_skeleton: (Wire::Message, rcode: Integer, ?answers: Array[untyped], ?authority: Array[untyped], ?additional: Array[untyped], ?ad: Integer, ?aa: Integer, ?edns_options: Array[untyped]) -> Wire::Message
         def self.outgoing_question: (State) -> [String, Integer]
         def self.intermediate_stage?: (State) -> bool
       end

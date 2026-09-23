@@ -66,6 +66,7 @@ Future versions may add values. Consumers MUST treat unknown values as `allow`-e
 | `miss`      | resolved upstream (cache empty or expired)                               |
 | `coalesced` | a concurrent in-flight request for the same (qname, qtype, qclass) was reused |
 | `stale`     | serve-stale path (cached entry past TTL but within stale window)         |
+| `local`     | answered from an RFC 6303 locally served zone (design doc ADR-060); never went upstream |
 
 The `CACHED_VALUES` constant (`hit`, `coalesced`, `stale`) is what counts toward `stats_hourly.cached`.
 

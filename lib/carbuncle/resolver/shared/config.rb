@@ -31,7 +31,7 @@ module Carbuncle
           :cache_max_entries, :refresh_interval, :log_level, :control_socket,
           :engine, :telemetry_db_path, :telemetry_retention_days, :query_log,
           :control_token_file, :policy_sources, :policy_allowlist, :policy_block_mode,
-          :dnssec, :upstream, :doh_path
+          :dnssec, :upstream, :doh_path, :local_zones
 
         # DNSSEC validation is enabled only when `dnssec.trust_anchor` is set
         # (Phase 4 / ADR-036). managed_keys_path holds the RFC 5011 read-write
@@ -57,7 +57,8 @@ module Carbuncle
           cache_max_entries:, refresh_interval:, log_level:, control_socket:, engine:,
           telemetry_db_path: nil, telemetry_retention_days: 30, query_log: :blocked_only,
           control_token_file: nil, policy_sources: nil, policy_allowlist: nil,
-          policy_block_mode: nil, dnssec: nil, upstream: nil, doh_path: DEFAULT_DOH_PATH)
+          policy_block_mode: nil, dnssec: nil, upstream: nil, doh_path: DEFAULT_DOH_PATH,
+          local_zones: Carbuncle::Resolver::Pure::LocalZones::DEFAULT)
           @raw = raw
           @listen_specs = listen_specs.freeze
           @limits = limits
@@ -82,6 +83,7 @@ module Carbuncle
           @policy_allowlist = policy_allowlist
           @policy_block_mode = policy_block_mode
           @doh_path = doh_path
+          @local_zones = local_zones
           @dnssec = dnssec || Dnssec.new(trust_anchor: nil, managed_keys_path: nil, enabled: false)
           @upstream = upstream || Upstream.new(mode: :iterative, forwarders: [].freeze)
         end
@@ -105,7 +107,8 @@ module Carbuncle
           control: {required: false, type: Hash},
           dnssec: {required: false, type: Hash},
           telemetry: {required: false, type: Hash},
-          upstream: {required: false, type: Hash}
+          upstream: {required: false, type: Hash},
+          local_zones: {required: false, type: Hash}
         })
 
         # @param path [String]
@@ -183,8 +186,35 @@ module Carbuncle
             policy_block_mode: policy_inputs[:block_mode],
             dnssec: build_dnssec(hash[:dnssec] || {}, overrides),
             upstream: build_upstream(hash[:upstream] || {}, overrides),
-            doh_path: doh_path
+            doh_path: doh_path,
+            local_zones: build_local_zones(hash[:local_zones] || {})
           )
+        end
+
+        # RFC 6303 locally served zones (ADR-060). On by default; `rfc6303:
+        # false` turns them all off and `disable:` hands individual zones back
+        # to normal resolution (e.g. 168.192.in-addr.arpa when a forwarded-to
+        # router serves LAN PTRs). A `disable` entry that is not an RFC 6303
+        # zone is an error rather than a silent no-op, since a typo there
+        # would otherwise leave the zone served.
+        def self.build_local_zones(block)
+          errors = []
+          enabled = block.fetch(:rfc6303, true)
+          unless enabled == true || enabled == false
+            errors << {path: "local_zones.rfc6303", message: "must be true or false"}
+          end
+          raw = block[:disable] || []
+          if raw.is_a?(Array)
+            disabled = raw.map { |z| Carbuncle::Resolver::Pure::LocalZones.normalize(z) }
+            disabled.each_with_index do |z, i|
+              next if Carbuncle::Resolver::Pure::LocalZones::ZONES.include?(z)
+              errors << {path: "local_zones.disable[#{i}]", message: "not an RFC 6303 zone: #{raw[i]}"}
+            end
+          else
+            errors << {path: "local_zones.disable", message: "must be a list of zone names"}
+          end
+          raise ValidationError.new(errors) unless errors.empty?
+          Carbuncle::Resolver::Pure::LocalZones.build(enabled: enabled, disabled: disabled)
         end
 
         # Phase 5 DoT (ADR-044). Build the upstream forwarding config. mode

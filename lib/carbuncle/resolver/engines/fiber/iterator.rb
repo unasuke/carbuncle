@@ -33,6 +33,7 @@ module Carbuncle
           FWD = Carbuncle::Resolver::Pure::Forwarding
           FP = Carbuncle::Resolver::Shared::ForwarderPool
           TLS = Carbuncle::Resolver::Shared::Tls
+          LZ = Carbuncle::Resolver::Pure::LocalZones
 
           def initialize(engine:)
             @engine = engine
@@ -67,6 +68,15 @@ module Carbuncle
               meta[:decision] = decision.to_s
               meta[:rcode] = blocked.header.rcode
               return [W.encode(blocked), meta]
+            end
+
+            # RFC 6303 (ADR-060): answered before the cache, upstream and the
+            # DNSSEC pass, and in forwarding mode too — the point is that these
+            # names never leave the resolver.
+            if (local = LZ.answer(@engine.local_zones, query))
+              meta[:cache] = "local"
+              meta[:rcode] = local.header.rcode
+              return [W.encode(local), meta]
             end
 
             if @engine.dnssec_enabled? && (synth = aggressive_consult(query))

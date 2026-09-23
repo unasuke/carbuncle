@@ -69,6 +69,17 @@ policy:
     - {type: adblock, path: /etc/carbuncle/blocklist-adblock.txt}
     - /etc/carbuncle/blocklist-plain.txt
 
+# RFC 6303 locally served zones: reverse lookups for private / loopback /
+# link-local / documentation address space (10/8, 192.168/16, fe80::/10, ...)
+# are answered here with an authoritative NXDOMAIN instead of leaking to the
+# public AS112 servers. On by default; the full zone list is in design doc
+# ADR-060. Disable a zone when something upstream really does serve it — e.g.
+# a forwarded-to home router that knows your LAN's PTR records.
+# local_zones:
+#   rfc6303: true               # false turns every zone off
+#   disable:
+#     - 168.192.in-addr.arpa
+
 logging:
   level: info              # debug | info | warn | error
   query_log: blocked_only  # blocked_only (privacy default) | full

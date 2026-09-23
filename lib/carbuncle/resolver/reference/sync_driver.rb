@@ -26,7 +26,10 @@ module Carbuncle
         # @param upstream [Shared::Config::Upstream, nil] forwarding config; when
         #   mode is :forwarding, queries are forwarded over DoT instead of being
         #   resolved iteratively (Phase 5 / ADR-044).
-        def initialize(listen:, root_hints:, limits:, policy_snapshot:, cache:, logger:, block_mode: :nxdomain, upstream_port_map: nil, trust_anchors: nil, upstream: nil)
+        # @param local_zones [Hash{String=>true}] RFC 6303 zones answered
+        #   locally (ADR-060); Pure::LocalZones.build(enabled: false) turns
+        #   them off.
+        def initialize(listen:, root_hints:, limits:, policy_snapshot:, cache:, logger:, block_mode: :nxdomain, upstream_port_map: nil, trust_anchors: nil, upstream: nil, local_zones: Pure::LocalZones::DEFAULT)
           host, port = listen.split(":")
           @listen_host = host
           @listen_port = Integer(port)
@@ -39,6 +42,7 @@ module Carbuncle
           @upstream_port_map = upstream_port_map
           @trust_anchors = trust_anchors
           @upstream = upstream
+          @local_zones = local_zones
           @aggressive = trust_anchors ? Pure::DNSSEC::AggressiveCache.new(capacity: 10_000) : nil
           @stop = false
           @udp_sock = nil
@@ -257,6 +261,10 @@ module Carbuncle
             @logger.info("query.blocked", qname: q.qname, qtype: q.qtype, decision: decision.to_s)
             blocked = Pure::Iterative.block_response(query: query, decision: decision)
             return Pure::Wire.encode(blocked)
+          end
+
+          if (local = Pure::LocalZones.answer(@local_zones, query))
+            return Pure::Wire.encode(local)
           end
 
           Pure::Wire.encode(resolve(query))

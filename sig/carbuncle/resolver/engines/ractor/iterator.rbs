@@ -12,7 +12,10 @@ module Carbuncle
             telemetry: ::Ractor?,
             initial_snapshot: Carbuncle::Resolver::Pure::Policy::Snapshot,
             ?wl_capacity: Integer,
-            listeners: Hash[String, ::Ractor]
+            ?validators: Array[::Ractor],
+            ?trust_anchors: untyped,
+            ?forwarders: Array[untyped],
+            ?local_zones: Hash[String, true]
           ) -> ::Ractor
 
           def self?.handle_request: (
@@ -23,8 +26,13 @@ module Carbuncle
             Array[Carbuncle::Resolver::Pure::Iterative::NSCandidate],
             ::Ractor,
             ::Ractor?,
-            ::Ractor?
-          ) -> String
+            ::Ractor?,
+            ?Array[::Ractor],
+            ?untyped,
+            ?untyped,
+            ?Array[untyped],
+            ?Hash[String, true]
+          ) -> [String, Hash[Symbol, untyped]]
 
           def self?.monotonic: () -> Float
           def self?.unwrap_addr: (untyped) -> [IPAddr, Integer]

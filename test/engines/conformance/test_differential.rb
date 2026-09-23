@@ -32,6 +32,15 @@ class TestConformanceDifferential < Minitest::Test
     {desc: "multi-question -> FORMERR", qname: "multi.example.com.", qtype: W::TYPE[:A], qd_count: 2}
   ].freeze
 
+  # RFC 6303 (ADR-060). The root hint points at 127.0.0.1:53 where nothing
+  # answers, so any of these leaking upstream shows up as a SERVFAIL.
+  LOCAL_ZONE_CASES = [
+    {desc: "RFC 1918 PTR -> AA NXDOMAIN", qname: "1.0.168.192.in-addr.arpa.", qtype: W::TYPE[:PTR]},
+    {desc: "::1 PTR -> AA NXDOMAIN", qname: "1.#{(["0"] * 31).join(".")}.ip6.arpa.", qtype: W::TYPE[:PTR]},
+    {desc: "apex SOA", qname: "10.in-addr.arpa.", qtype: W::TYPE[:SOA]},
+    {desc: "apex NODATA", qname: "d.f.ip6.arpa.", qtype: W::TYPE[:A]}
+  ].freeze
+
   def setup
     @sync_driver, @sync_port, @sync_thread = start_sync_driver
     @fiber_engine, @fiber_port, @fiber_thread = start_fiber_engine
@@ -58,6 +67,21 @@ class TestConformanceDifferential < Minitest::Test
           "rcode mismatch for #{c[:desc]} — sync=#{sync.header.rcode}, #{label}=#{resp.header.rcode}"
         assert_equal sync.header.ad, resp.header.ad,
           "AD bit mismatch for #{c[:desc]} — sync=#{sync.header.ad}, #{label}=#{resp.header.ad}"
+      end
+    end
+  end
+
+  def test_local_zone_cases_match_across_drivers
+    LOCAL_ZONE_CASES.each do |c|
+      sync = ask(@sync_port, c)
+      assert_equal 1, sync.header.aa, "sync not authoritative for #{c[:desc]}"
+      refute_equal W::RCODE[:servfail], sync.header.rcode, "sync went upstream for #{c[:desc]}"
+
+      [["fiber", ask(@fiber_port, c)], ["ractor", ask(@ractor_port, c)]].each do |label, resp|
+        assert_equal sync.header.rcode, resp.header.rcode, "rcode mismatch for #{c[:desc]} (#{label})"
+        assert_equal sync.header.aa, resp.header.aa, "AA mismatch for #{c[:desc]} (#{label})"
+        assert_equal sync.answers, resp.answers, "answer mismatch for #{c[:desc]} (#{label})"
+        assert_equal sync.authority, resp.authority, "authority mismatch for #{c[:desc]} (#{label})"
       end
     end
   end

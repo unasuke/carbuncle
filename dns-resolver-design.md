@@ -769,6 +769,7 @@ YAML で起動時にロード。本書では **トップレベルセクション
 | `telemetry` | telemetry DB パス、retention 日数 |
 | `limits` | §9.5 Limits v0 を上書きしたい場合の値。省略時は v0 |
 | `logging` | ログ出力先、レベル、形式 (§9.x ログ設計) |
+| `local_zones` | RFC 6303 のローカル応答ゾーン (`rfc6303` で全体 on/off、`disable` でゾーン単位の除外)。ADR-060 |
 
 **hot-reload 範囲**: `policy` / `logging` / `telemetry.retention_days` のみ Control Plane 経由で hot reload 可。それ以外 (`engine` / `listen` / `cache` サイズ / `dnssec.enabled` / `upstream` の構造変更 / Ractor pool 数) は restart-only とし、`set_config` は受付時に弾く。
 
@@ -2078,6 +2079,24 @@ coalescing のメカニズムは Ractor (中央 Ractor) と Fiber (`Async::Condi
 **訂正**: §9.3.3 の「Iterator ごとに ephemeral port を都度 randomize」、§4 Effect descriptor 表の「TxID / source port / 0x20 / DNS Cookie」、phase0 spec §6.2 の「source port 2 byte」は実態と異なっていた (ポートは Iterator ごとではなくクエリごとで、決めているのはカーネル。DNS Cookie は未実装で effect も使っていない)。いずれも本 ADR に合わせて書き換えた。
 
 **関連**: RFC 5452 §9.1 / §10、RFC 6056、§9.3.3、`Pure::Iterative.apply_random_bytes`、`test/reference/test_upstream_udp_send_recv.rb`。
+
+### ADR-060: RFC 6303 のローカル応答ゾーン (locally served zones) を既定で有効にする
+
+**背景**: `1.0.168.192.in-addr.arpa PTR` のようなプライベート / loopback / link-local / 文書用アドレスの逆引きは、ほかの名前と同じく root から iterative に解決され、最終的に AS112 のサーバーへ届いていた。これらの名前はグローバルな意味を持たないので、外に出すこと自体が無駄な往復であり、LAN の構成を公開網へ漏らすことでもある。RFC 6303 §3 は iterative resolver に対し、§4 のゾーンを空ゾーンとしてローカルに応答することを求めている。
+
+**決定**:
+- `Pure::LocalZones` に RFC 6303 §4.1〜§4.6 の 33 ゾーンを固定リストとして持つ (RFC 1918 の 18 ゾーン、RFC 5735/5737 の 7 ゾーン、`::` / `::1`、`d.f.ip6.arpa`、link-local 4 ゾーン、`8.b.d.0.1.0.0.2.ip6.arpa`)。応答は §3 の空ゾーンそのもの: apex より下は AA=1 の NXDOMAIN、apex では SOA / NS / ANY に答え、それ以外は NODATA。負応答の authority には必ず SOA を入れる (RFC 2308 の negative cache 用)。SOA / NS は §3 の推奨値どおり (NS = ゾーン名、MNAME = NS の target、RNAME = `nobody.invalid.`、TTL と negTTL はどちらも 10800)。class IN のみを対象にする。
+- 判定位置は 3 driver (SyncDriver / Fiber / Ractor) とも **policy 判定の直後、aggressive NSEC・cache・upstream・DNSSEC 2nd pass より前**。blocklist が同じ名前を載せていれば policy が先に勝つ。DNSSEC 検証は通さず、AD は立てない。外で解決した場合、AS112 へ委任されているゾーン (例: `10.in-addr.arpa`) は DS が無いので insecure になり、委任されていないゾーンは親の署名付き NXDOMAIN (secure) になる。後者の AD は失うことになるが、RFC 6303 がローカル応答を求めているのはまさにこの問い合わせを外へ出さないためなので、それを受け入れる。
+- **forwarding モードでも適用する** (Unbound の既定と同じ)。上流が公開 DoT resolver である場合に、プライベートな逆引きを渡さないため。LAN の PTR を知っている家庭用ルーターなどへ forward している場合は、該当ゾーンを `disable` する。
+- 設定は `local_zones.rfc6303` (bool、既定 true) で全体を切り、`local_zones.disable` (ゾーン名の配列) でゾーン単位に外す。RFC 6303 §3 の「無効化の手段を MUST、ゾーン単位を SHOULD」に対応する。`disable` に §4 に無いゾーンを書くと起動エラーにする。typo をしたまま黙ってそのゾーンが応答され続けるのを防ぐため。restart-only (`set_config` の `HOT_RELOADABLE` には入れない)。
+- telemetry は `decision = allow`、`cache = local` (control/schema/README.md §4.2 に追記。列挙値の追加なので contract_version は据え置き)。ブロックではないので `queries_blocked` も `stats_hourly.blocked` も数えず、`blocked_only` ログにも載らない。LAN 機器の PTR 引きは頻繁なので、ログに載せると埋もれるだけになる。
+
+**スコープ外**:
+- SOA / NS の値を設定で変える手段 (§3 は SHOULD)。既定値で困る事例がないため入れていない。
+- IANA "Locally-Served DNS Zones" registry に RFC 6303 以後に追加されたゾーン (`64.100.in-addr.arpa`〜`127.100.in-addr.arpa` (RFC 6598)、`home.arpa` (RFC 8375) など)。RFC 6303 §4 の初期リストだけを実装した。
+- `carbuncle-resolve` (一回きりのデバッグ用 CLI) は `SyncDriver#resolve` を直接呼ぶので、この判定を通らない。実際に AS112 から何が返るかを見る用途にはこのほうが都合がよい。
+
+**関連**: RFC 6303 §3 / §4、RFC 2308、RFC 7534 (AS112)、`Pure::LocalZones`、`test/pure/local_zones/test_local_zones.rb`、`test/engines/conformance/test_differential.rb`。
 
 ### ADR-054: `dot_max_concurrent_handshakes` は上限ではなくスロットル
 

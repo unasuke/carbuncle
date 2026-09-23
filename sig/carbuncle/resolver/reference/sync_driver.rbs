@@ -27,7 +27,9 @@ module Carbuncle
           logger: Shared::JsonLogger,
           ?block_mode: Symbol,
           ?upstream_port_map: Hash[String, Integer]?,
-          ?trust_anchors: untyped
+          ?trust_anchors: untyped,
+          ?upstream: untyped,
+          ?local_zones: Hash[String, true]
         ) -> void
 
         def start: () -> void

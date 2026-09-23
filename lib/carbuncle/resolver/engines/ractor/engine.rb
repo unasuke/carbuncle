@@ -110,7 +110,8 @@ module Carbuncle
                 wl_capacity: wl_cache_size,
                 validators: validators.ractors,
                 trust_anchors: trust_anchors,
-                forwarders: dot_forwarders
+                forwarders: dot_forwarders,
+                local_zones: local_zones
               )
             end
             @ractors[:iterators] = iterators
@@ -398,6 +399,12 @@ module Carbuncle
           # Phase 5 DoT (ADR-044). Ordered DoT upstreams when forwarding mode is
           # on, else []. Config::Forwarder Data objects are frozen/shareable so
           # they can be handed to each Iterator Ractor.
+          # RFC 6303 locally served zones (ADR-060). Test doubles that predate
+          # the setting get the RFC default.
+          def local_zones
+            @config.respond_to?(:local_zones) ? @config.local_zones : Carbuncle::Resolver::Pure::LocalZones::DEFAULT
+          end
+
           def forwarders
             up = @config.respond_to?(:upstream) ? @config.upstream : nil
             up&.forwarding? ? up.forwarders : [].freeze

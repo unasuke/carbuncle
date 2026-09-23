@@ -30,6 +30,7 @@ module Carbuncle
         attr_reader policy_block_mode: Symbol?
         attr_reader dnssec: Dnssec
         attr_reader upstream: Upstream
+        attr_reader local_zones: Hash[String, true]
 
         class Dnssec < Data
           attr_reader trust_anchor: String?
@@ -78,7 +79,9 @@ module Carbuncle
           ?policy_allowlist: Hash[Symbol, untyped]?,
           ?policy_block_mode: Symbol?,
           ?dnssec: Dnssec?,
-          ?upstream: Upstream?
+          ?upstream: Upstream?,
+          ?doh_path: String,
+          ?local_zones: Hash[String, true]
         ) -> void
 
         class ValidationError < StandardError
@@ -90,6 +93,7 @@ module Carbuncle
         def self.validate!: (Hash[Symbol, untyped]) -> Hash[Symbol, untyped]
         def self.build: (Hash[Symbol, untyped], ?overrides: Hash[Symbol, untyped]) -> Config
         def self.build_dnssec: (Hash[Symbol, untyped], Hash[Symbol, untyped]) -> Dnssec
+        def self.build_local_zones: (Hash[Symbol, untyped]) -> Hash[String, true]
         def self.build_upstream: (Hash[Symbol, untyped], Hash[Symbol, untyped]) -> Upstream
         def self.build_forwarder: (untyped, Integer, Array[Hash[Symbol, String]]) -> Forwarder?
         def self.build_dot_tls: (Hash[Symbol, untyped]?) -> Hash[Symbol, String]

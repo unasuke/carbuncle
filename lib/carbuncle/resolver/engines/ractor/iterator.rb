@@ -26,8 +26,8 @@ module Carbuncle
         #   to Listener  ResolveReply
         module Iterator
           # @return [::Ractor]
-          def self.spawn(id:, limits:, root_hints:, cache:, fetch_limiter:, telemetry:, initial_snapshot:, wl_capacity: 1000, validators: [].freeze, trust_anchors: nil, forwarders: [].freeze)
-            ::Ractor.new(id, limits, root_hints, cache, fetch_limiter, telemetry, initial_snapshot, wl_capacity, validators, trust_anchors, forwarders, name: "iterator-#{id}") do |iter_id, lim, hints, cache_r, fl_r, tel_r, snap, wl_cap, validator_ractors, anchors, fwds|
+          def self.spawn(id:, limits:, root_hints:, cache:, fetch_limiter:, telemetry:, initial_snapshot:, wl_capacity: 1000, validators: [].freeze, trust_anchors: nil, forwarders: [].freeze, local_zones: Carbuncle::Resolver::Pure::LocalZones::DEFAULT)
+            ::Ractor.new(id, limits, root_hints, cache, fetch_limiter, telemetry, initial_snapshot, wl_capacity, validators, trust_anchors, forwarders, local_zones, name: "iterator-#{id}") do |iter_id, lim, hints, cache_r, fl_r, tel_r, snap, wl_cap, validator_ractors, anchors, fwds, lzones|
               snapshot = snap
               wl_cache = Carbuncle::Resolver::Engines::Ractor::WorkerLocalCache.new(capacity: wl_cap)
               # RFC 8198 aggressive negative cache, worker-local like wl_cache
@@ -43,7 +43,7 @@ module Carbuncle
                 break if msg == :stop
                 case msg
                 when Carbuncle::Resolver::Engines::Ractor::Messages::ResolveRequest
-                  reply_bytes, meta = ::Carbuncle::Resolver::Engines::Ractor::Iterator.handle_request(msg, snapshot, wl_cache, lim, hints, cache_r, fl_r, tel_r, validator_ractors, anchors, agg_cache, fwds)
+                  reply_bytes, meta = ::Carbuncle::Resolver::Engines::Ractor::Iterator.handle_request(msg, snapshot, wl_cache, lim, hints, cache_r, fl_r, tel_r, validator_ractors, anchors, agg_cache, fwds, lzones)
                   listener = listener_pool[msg.listener_id]
                   if listener
                     listener << Carbuncle::Resolver::Engines::Ractor::Messages::ResolveReply.new(
@@ -77,7 +77,7 @@ module Carbuncle
           # @return [Array(String, Hash)] (encoded response bytes, meta Hash)
           #   meta carries decision / cache / dnssec_state / upstream / rcode
           #   for the Listener to build the telemetry row.
-          def self.handle_request(req, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, validators = [].freeze, trust_anchors = nil, agg_cache = nil, forwarders = [].freeze)
+          def self.handle_request(req, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, validators = [].freeze, trust_anchors = nil, agg_cache = nil, forwarders = [].freeze, local_zones = Pure::LocalZones::DEFAULT)
             tel_r << [:increment, :queries_received] if tel_r
             meta = {decision: "allow", cache: "miss", dnssec_state: nil, upstream: nil, rcode: 0}
             query = req.query
@@ -98,6 +98,13 @@ module Carbuncle
               meta[:decision] = decision.to_s
               meta[:rcode] = blocked.header.rcode
               return [Pure::Wire.encode(blocked), meta]
+            end
+
+            # RFC 6303 (ADR-060): same placement as the FiberEngine.
+            if (local = Pure::LocalZones.answer(local_zones, query))
+              meta[:cache] = "local"
+              meta[:rcode] = local.header.rcode
+              return [Pure::Wire.encode(local), meta]
             end
 
             dnssec_on = !trust_anchors.nil? && !trust_anchors.empty?

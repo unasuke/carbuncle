@@ -1,0 +1,17 @@
+module Carbuncle
+  module Resolver
+    module Pure
+      module LocalZones
+        ZONES: Array[String]
+        TTL: Integer
+        RNAME: String
+        DEFAULT: Hash[String, true]
+
+        def self.build: (?enabled: bool, ?disabled: Array[String]) -> Hash[String, true]
+        def self.normalize: (untyped name) -> String
+        def self.match: (Hash[String, true] zones, String qname) -> String?
+        def self.answer: (Hash[String, true] zones, Wire::Message query) -> Wire::Message?
+      end
+    end
+  end
+end

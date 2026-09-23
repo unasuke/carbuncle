@@ -148,6 +148,12 @@ module Carbuncle
             @trust_anchors ||= Carbuncle::Resolver::Pure::DNSSEC::TrustAnchor.load_file(@config.dnssec.trust_anchor)
           end
 
+          # RFC 6303 locally served zones (ADR-060). Test doubles that predate
+          # the setting get the RFC default.
+          def local_zones
+            @config.respond_to?(:local_zones) ? @config.local_zones : Carbuncle::Resolver::Pure::LocalZones::DEFAULT
+          end
+
           # Phase 5 DoT (ADR-044). Forwarding mode + the ordered upstream list.
           def forwarding?
             @config.respond_to?(:upstream) && @config.upstream&.forwarding? || false

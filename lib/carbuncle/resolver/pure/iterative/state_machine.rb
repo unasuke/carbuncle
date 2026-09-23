@@ -451,12 +451,12 @@ module Carbuncle
 
         # ---------- private-ish helpers ----------
 
-        def self.response_skeleton(query, rcode:, answers: [], authority: [], additional: [], ad: 0, edns_options: [])
+        def self.response_skeleton(query, rcode:, answers: [], authority: [], additional: [], ad: 0, aa: 0, edns_options: [])
           q = query.questions.first
           questions = [Question.new(qname: q.qname.downcase, qtype: q.qtype, qclass: q.qclass)]
           header = Wire::Header.new(
             id: query.header.id,
-            qr: 1, opcode: query.header.opcode, aa: 0, tc: 0, rd: query.header.rd, ra: 1,
+            qr: 1, opcode: query.header.opcode, aa: aa, tc: 0, rd: query.header.rd, ra: 1,
             z: 0, ad: ad, cd: query.header.cd, rcode: rcode,
             qd_count: questions.length,
             an_count: answers.length,
