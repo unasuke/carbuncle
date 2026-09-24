@@ -288,8 +288,9 @@ journalctl -u carbuncle-resolver --since "-1h" -o cat \
 
 `debug` の `*_handshake_ok` はネゴった `tls_version`/`cipher` を含むので、
 `logging.level: debug` に一時的に上げれば「実際にどの TLS バージョンで繋がって
-いるか」を確認できる。長期トレンド（時間別カウンタ）はこのイベント層の上に別途
-積む予定（現状は未実装）。
+いるか」を確認できる。長期トレンドはこのイベント層と 1 対 1 の時間別カウンタ
+（`stats_hourly` の `dot_*` 列、ADR-051）で見る。読み方は `docs/telemetry-schema.md`
+の「DoT カウンタの読み方」を参照。
 
 ## トラブルシュート
 

@@ -79,7 +79,22 @@ CREATE TABLE IF NOT EXISTS stats_hourly (
   dnssec_secure        INTEGER NOT NULL DEFAULT 0,
   dnssec_insecure      INTEGER NOT NULL DEFAULT 0,
   dnssec_bogus         INTEGER NOT NULL DEFAULT 0,
-  dnssec_indeterminate INTEGER NOT NULL DEFAULT 0
+  dnssec_indeterminate INTEGER NOT NULL DEFAULT 0,
+  -- Additive in Phase 5 (still contract v1). Per-hour encrypted-transport
+  -- counters, one column per event (ADR-051 / ADR-058). Same in-memory per-hour
+  -- tally as dnssec_*; added to existing DBs via ALTER TABLE. See README §4.8.
+  dot_iterator_handshake_ok   INTEGER NOT NULL DEFAULT 0,
+  dot_iterator_handshake_fail INTEGER NOT NULL DEFAULT 0,
+  dot_iterator_query_fail     INTEGER NOT NULL DEFAULT 0,
+  dot_iterator_all_failed     INTEGER NOT NULL DEFAULT 0,
+  dot_listener_handshake_ok   INTEGER NOT NULL DEFAULT 0,
+  dot_listener_handshake_fail INTEGER NOT NULL DEFAULT 0,
+  dot_listener_queries        INTEGER NOT NULL DEFAULT 0,
+  dot_listener_conn_refused   INTEGER NOT NULL DEFAULT 0,
+  doh_listener_handshake_ok   INTEGER NOT NULL DEFAULT 0,
+  doh_listener_handshake_fail INTEGER NOT NULL DEFAULT 0,
+  doh_listener_queries        INTEGER NOT NULL DEFAULT 0,
+  doh_listener_conn_refused   INTEGER NOT NULL DEFAULT 0
 );
 
 -- ---------------------------------------------------------------------------
@@ -106,5 +121,20 @@ CREATE TABLE IF NOT EXISTS stats_hourly_by_engine (
   dnssec_insecure      INTEGER NOT NULL DEFAULT 0,
   dnssec_bogus         INTEGER NOT NULL DEFAULT 0,
   dnssec_indeterminate INTEGER NOT NULL DEFAULT 0,
+  -- Additive in Phase 5 (still contract v1). Per-hour encrypted-transport
+  -- counters, one column per event (ADR-051 / ADR-058). Same in-memory per-hour
+  -- tally as dnssec_*; added to existing DBs via ALTER TABLE. See README §4.8.
+  dot_iterator_handshake_ok   INTEGER NOT NULL DEFAULT 0,
+  dot_iterator_handshake_fail INTEGER NOT NULL DEFAULT 0,
+  dot_iterator_query_fail     INTEGER NOT NULL DEFAULT 0,
+  dot_iterator_all_failed     INTEGER NOT NULL DEFAULT 0,
+  dot_listener_handshake_ok   INTEGER NOT NULL DEFAULT 0,
+  dot_listener_handshake_fail INTEGER NOT NULL DEFAULT 0,
+  dot_listener_queries        INTEGER NOT NULL DEFAULT 0,
+  dot_listener_conn_refused   INTEGER NOT NULL DEFAULT 0,
+  doh_listener_handshake_ok   INTEGER NOT NULL DEFAULT 0,
+  doh_listener_handshake_fail INTEGER NOT NULL DEFAULT 0,
+  doh_listener_queries        INTEGER NOT NULL DEFAULT 0,
+  doh_listener_conn_refused   INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (hour, engine)
 );
