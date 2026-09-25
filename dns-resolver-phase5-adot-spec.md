@@ -757,7 +757,7 @@ design doc §9.3 (攻撃面) に追記する。
 
 ## Current Status
 
-**Implementation in progress.** 実装者は作業しながらこの節を必ず更新すること
+**Implementation complete.** 残りは本番での有効化と暗号化率の記録 (ユーザー作業)。 実装者は作業しながらこの節を必ず更新すること
 (Implementors MUST keep this section updated as they work)。
 
 ### Checklist
@@ -778,9 +778,9 @@ design doc §9.3 (攻撃面) に追記する。
       `observe_adot`)
 - [x] 5. control plane 7 項目 + `control/openapi.yaml`
 - [x] 5. `carbuncle-telemetry` の `ADoT:` 行 (`adot_columns?`)
-- [ ] 6. `docs/adot.md` + §7.7 の更新対象
-- [ ] 6. design doc: ADR-061〜064、ADR-044 訂正ノート、§8.1 / §9.3 / §9.5
-- [ ] `bundle exec rake` green (各コミットで)
+- [x] 6. `docs/adot.md` + §7.7 の更新対象
+- [x] 6. design doc: ADR-061〜064、ADR-044 訂正ノート、§8.1 / §9.3 / §9.5
+- [x] `bundle exec rake` green (各コミットで)
 - [ ] 本番で有効化し、1 日後の暗号化率を Updates に記録
 
 ### Updates
@@ -855,3 +855,9 @@ design doc §9.3 (攻撃面) に追記する。
   `carbuncle-telemetry` に `ADoT:` 行 (どれかが 0 でないときだけ)。control plane の 7 項目は
   step 4 で `Engine#stats` にマージ済みで、ここで `control/openapi.yaml` に追記した。
   Ractor の writer は `extra_adot` を渡さない (既定の `{}` で 0)。
+- 2026-09-26: step 5 コミット (10b3712)。step 6 完了。`docs/adot.md` を新設し、`docs/dot.md`・
+  `docs/telemetry-schema.md`・`control/schema/README.md`・`v1.sql`・`docs/control-plane.md`・
+  `docs/resolver.example.yaml`・`docs/operations.md` を更新。design doc に ADR-061〜064、
+  ADR-044 の訂正ノート (Google Public DNS の ADoT 公表は 2024-03 の Google Online Security
+  Blog で確認)、§8.1 / §9.3.9 / §9.5 / §14 (RFC 9539) を追記。
+- 2026-09-26: 実装完了。残る本番確認 (§7.6) はユーザーが行う。

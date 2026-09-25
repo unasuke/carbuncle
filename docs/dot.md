@@ -4,6 +4,9 @@ Phase 5 で追加された双方向 DoT の運用ガイド。設定スキーマ�
 `lib/carbuncle/resolver/shared/config.rb`、内部設計は `dns-resolver-design.md`
 の ADR-044〜048 を参照。
 
+> iterative 解決で**権威サーバ**へのクエリを DoT にする (RFC 9539) のは別機能。
+> `docs/adot.md` を参照。
+
 carbuncle の DoT は 2 方向ある:
 
 1. **上り（フォワーディング）**: carbuncle が未キャッシュ・未ブロックのクエリを

@@ -166,7 +166,7 @@ WantedBy=multi-user.target
   して `SystemCallFilter` を補完する想定。サンドボックスを足して落ちたら、まず
   `journalctl` の `EPERM` / `seccomp` を疑い、`systemd-analyze syscall-filter` で
   確認する。
-- `ReadWritePaths` は SQLite (`/var/lib/carbuncle`) と control socket (`/run/carbuncle`)
+- `ReadWritePaths` は SQLite と ADoT の状態ファイル (`/var/lib/carbuncle`) と control socket (`/run/carbuncle`)
   の 2 つだけ。`ProtectSystem=strict` で他は read-only。
 
 #### 3.3.1 fd 上限 (`LimitNOFILE`)
@@ -179,12 +179,13 @@ Phase 5 以降、inbound の TCP / DoT 接続は**クエリ 1 件で閉じずに
 | DoT 接続 | listener あたり最大 `dot_max_connections` (既定 512) |
 | 平文 TCP 接続 | listener あたり最大 `tcp_max_connections` (既定 256) |
 | DoH 接続 | listener あたり最大 `doh_max_connections` (既定 256) |
+| 上流 ADoT 接続 | 最大 `adot_max_sessions` (既定 256、`upstream.adot` 有効時のみ。`docs/adot.md`) |
 | 上流ソケット | 反復解決の並行フェッチ + DoT プール |
 | listen ソケット / control socket | 数個 |
 | SQLite | db + wal + shm の 3 個 |
 
 systemd の既定 (`DefaultLimitNOFILE`、多くのディストロで soft 1024) では既定値の
-合計 1024 (DoT 512 + 平文 TCP 256 + DoH 256) に対して余裕が無い。**fd が尽きると `accept` が `EMFILE` で失敗し、
+合計 1024 (DoT 512 + 平文 TCP 256 + DoH 256)、ADoT を有効にすればさらに 256 に対して余裕が無い。**fd が尽きると `accept` が `EMFILE` で失敗し、
 `*_max_connections` に達する前に頭打ちになる** — 上限が上限として機能しなくなる。
 そのため unit で `LimitNOFILE=8192` を明示している。
 

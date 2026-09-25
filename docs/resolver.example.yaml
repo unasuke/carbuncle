@@ -54,6 +54,16 @@ listen:
 #     - {address: 1.1.1.1, port: 853, auth_name: cloudflare-dns.com, profile: strict}
 #     - {address: 9.9.9.9, port: 853, auth_name: dns.quad9.net, profile: strict}
 
+# Opportunistic DoT to authoritative servers (Phase 5, RFC 9539). In iterative
+# mode, send queries to an authoritative server over DoT once it has been seen
+# to answer on 853, and over Do53 otherwise. Unauthenticated: protects against
+# passive eavesdropping only. engine: fiber and mode: iterative are required
+# (anything else is a startup error). See docs/adot.md.
+# upstream:
+#   adot:
+#     enabled: true
+#     state_path: /var/lib/carbuncle/adot-state.json  # optional; defaults next to telemetry.db_path
+
 cache:
   max_entries: 100000      # central LRU size; drop to ~50000 on a 2 GB Pi
   worker_local_size: 1000  # per-worker local cache

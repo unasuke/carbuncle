@@ -789,6 +789,9 @@ listen:
 upstream:
   mode: iterative           # or "forwarding"
   forwarders: []
+  adot:                     # RFC 9539 opportunistic DoT to authoritatives (ADR-061)
+    enabled: false          # fiber + iterative only; otherwise a startup error
+    state_path: /var/lib/carbuncle/adot-state.json   # optional (ADR-064)
 
 cache:
   max_entries: 100000
@@ -1091,6 +1094,8 @@ Ractor 構成では、暴走した Iterator / Validator Ractor を Supervisor �
 - telemetry DB は resolver 専用 UID のみアクセス可。retention 期間 (デフォルト 30 日) を超えたデータは削除。
 - QNAME minimization により upstream への問い合わせ内容の露出を最小化。
 - Phase 5 の DoT/DoQ upstream は、upstream 経路上の盗聴に対するクライアント側プライバシー対策でもある。
+- iterative 解決では、権威サーバが 853 で DoT を受けていれば carbuncle → 権威の区間も暗号化する (RFC 9539、ADR-061)。証明書を検証しない opportunistic な方式なので、防げるのは受動的な盗聴だけで、ダウングレードと MITM は防げない。初回・失敗時・接続上限の枯渇時は Do53 で送るので、その割合は `adot_*` 列の暗号化率がそのまま示す (ADR-063)。
+- ADoT は referral の glue、つまり攻撃者が選べる IP の 853 へ外向き接続を張る。状態表 (`adot_max_servers`) を溢れさせて失敗の記録を追い出せば同じ IP を再び probe させられるが、頻度は `adot_max_concurrent_probes` / `adot_probe_queue_max` で頭打ちで、同じ IP には既に Do53 が飛んでいる。増えるのは SYN と ClientHello だけで増幅にはならないので受容する (ADR-061)。
 
 ### 9.4 家庭内運用の SPOF 対策
 
@@ -1149,6 +1154,11 @@ ADR-006 の方針に対応する具体値。**Unbound の既定値を出発点�
 | 同一 NS への同時 in-flight | 4 | Engine | fetch limit。water torture 緩和 |
 | Per-upstream タイムアウト | 1500 ms | Engine | 個々の NS への 1 回問い合わせ。失敗時は別 NS にフォールバック |
 | Total resolve タイムアウト | 5000 ms | Engine | クライアントへの応答最終期限。超過は SERVFAIL |
+| ADoT persistence / damping | 3 日 / 1 日 | Engine (Fiber) | RFC 9539 Table 1。成功・失敗を覚えておく期間 (ADR-061) |
+| ADoT probe / 前景の接続タイムアウト | 4000 / 1500 ms | Engine (Fiber) | probe は RFC の 4 秒、前景は解決を待たせるので Do53 と同じ |
+| ADoT 接続数 (サーバあたり / 総数) | 2 / 256 | Engine (Fiber) | サーバあたりは待つ、総数はアイドルを閉じるか Do53 |
+| ADoT probe (同時 / 待ち行列) | 16 / 256 | Engine (Fiber) | 溢れた probe は捨てる |
+| ADoT 状態表のエントリ数 | 10,000 | Engine (Fiber) | LRU。glue で埋められるメモリの上限 |
 
 `Pure::Iterative` / `Pure::Wire` / `Pure::DNSSEC` の上限は **両 Engine で必ず同一に効く**。Engine 層の上限 (rate / fetch / timeout) は Engine の状態が必要なので Engine 側に置くが、設定値は両 Engine 共通の `limits` config から渡す。
 
@@ -1917,6 +1927,8 @@ coalescing のメカニズムは Ractor (中央 Ractor) と Fiber (`Async::Condi
 
 **背景**: 既存リゾルバは純粋反復解決のみで `upstream:` 設定キーは未実装。Phase 5 の DoT (RFC 7858) は upstream 経路の盗聴に対するプライバシー対策が目的で、その実用形態は権威への ADoT (実デプロイ皆無) ではなく設定上流への転送 (stub→recursive over TLS)。よって carbuncle に転送モードを新設する必要がある。
 
+**2026-09-25 訂正**: 「権威への ADoT は実デプロイ皆無」は、この ADR を書いた時点 (2026-06) で既に誤りだった。RFC 9539 (unilateral opportunistic な権威向け暗号化) は 2024-02 に出ており、Google Public DNS は 2024-03 に RFC 9539 に沿った ADoT を運用していると公表している (Google Online Security Blog "Google Public DNS's approach to fight against cache poisoning attacks"。外向きトラフィックの約 6%)。転送モードを先に作った結論は変わらない — 設定した上流への DoT は ADoT と別の用途で、ADoT は相手の対応次第でしか効かない。権威向けは ADR-061 で iterative モードに追加した。
+
 **決定**: `upstream.mode: forwarding` を opt-in で追加 (既定 `iterative`)。フォワーディングは `Pure::Iterative` の state machine を**経由しない** — 委譲ウォーク (zone cut / QMin / glue / sidequery) 専用の state machine に退化クエリを通すのは不適切なため。各 Iterator の `handle`/`handle_request` の層構造 (1 formerr → 2 policy → 3 aggressive NSEC → 4 解決 → 5 finalize_dnssec → 6 encode) のうち **step 4 のみ** を `run_forwarder` に差し替え、policy/cache/DNSSEC/telemetry のラッパは共有。クライアントキーの cache 参照 + coalescing は step 4 の内部にあるため、`run_forwarder` は各エンジンの cache coalescing プリミティブ (Fiber::Cache の lookup/resolve/fail、CacheRactor の :get/:put/:iterate_failed) を run_state_machine と共有して実装。`Shared::ForwarderPool` が上流の順次試行 + フォールバックを担う。`Pure::Forwarding.build_query`/`parse_response`/`relay_response`/`response_from_entry` が純粋なパケット組み立て・照合・応答再構築を担当。応答ヘッダは id=client・qr=1・ra=1・aa=0・ad=0 (ON 時は finalize が AD 設定) で上流の rcode/セクションを伝送。
 
 **関連**: `Pure::Forwarding`、`Shared::ForwarderPool`、各エンジンの `run_forwarder`、`Shared::Config::Upstream`/`Forwarder`、ADR-045〜048。
@@ -2100,6 +2112,60 @@ coalescing のメカニズムは Ractor (中央 Ractor) と Fiber (`Async::Condi
 
 **関連**: RFC 6303 §3 / §4、RFC 2308、RFC 7534 (AS112)、`Pure::LocalZones`、`test/pure/local_zones/test_local_zones.rb`、`test/engines/conformance/test_differential.rb`。
 
+### ADR-061: 権威サーバへの opportunistic DoT (RFC 9539)
+
+**背景**: iterative 解決の carbuncle → 権威の区間は平文で、経路上の受動的な盗聴者にクエリが見える。RFC 9539 は、事前の合意も認証も無しに、NS の IP の 853 へ DoT (か DoQ) を試して使えれば使う方式を定めている。Google Public DNS などが運用しており、権威側も一部 (root の b / h、Knot / NSD / BIND の DoT) が対応している。
+
+**決定**:
+- **DoT のみ**。ADoQ は Ruby に実用的な QUIC スタックが無い (RFC 9539 §4.4 はどちらか一方で要件を満たす)。
+- **engine 側の bolt-on**。`Pure::Iterative` の `[:query_ns, addr, packet, transport]` は変えず、Fiber の `:query_ns` 処理の中で `Engines::Fiber::Adot` が送り方を決める。判定は純粋層の `Pure::Adot.decide` (DoT のみ / Do53 + probe / Do53 のみ)。DoT の失敗は同じ呼び出しの中で Do53 に送り直すので、state machine が `nil` を受け取るのは Do53 も失敗したときだけで、`retry_or_fallback` の意味が変わらない。RFC 自身が「既存の Do53 処理へのフック」として書いている。
+- **probe は応答まで確認する**。状態の無いサーバには Do53 ですぐ送り、並行して同じクエリを DoT でも送る。ハンドシェイクだけでなく、TxID と question が一致する応答が返って初めて success にする (853 で TLS は話すが DNS を返さないサーバを除くため)。rcode は見ない。解決は probe を待たない。
+- **success のサーバには DoT のみ** (persistence 3 日)。不正な応答 (照合失敗) も含め、失敗したら fail にして同じサーバへ Do53 で送り直す。相手がアイドル接続を閉じたのは失敗にしない (`DotPool` が 1 回だけ張り直す)。fail / timeout のサーバは damping (1 日) の間 probe しない。
+- **timeout を 2 つに分ける**。probe の connect + ハンドシェイクは RFC の 4 秒。success のサーバへ前景で張る接続は解決を直接待たせるので `upstream_timeout_ms` と同じ 1.5 秒。
+- **混雑時も平文に落とさない**。サーバあたりの接続 (2 本) が使用中なら空くまで待つ (RFC §4.6.1 は success のサーバに Do53 を送らないよう求めている)。総接続数 (256) が上限ならアイドルの最古を閉じ、閉じられるものが無いときだけそのクエリを Do53 で送る (§4.6.10)。probe は同時 16、待ち行列 256 で、溢れたら捨てる。
+- **SNI を送らず、どんな証明書も受け入れる** (§4.6.3.3 / §4.6.3.4)。`Shared::Tls` の opportunistic プロファイルに `auth_name: nil` を渡すだけで済む。ALPN は `dot`。
+- 状態は **IP 単位** (§4.2)、上限付きの LRU。宛先アドレスの種別 (RFC 1918 など) では区別しない。
+
+**スコープ外**: ADoQ、EDNS padding (RFC 7830 / 8467、§4.6.8.1 の SHOULD。`Pure::Wire` に EDNS option の書き込みが無い)、TLS 1.3 early data、セッション再開チケット、pipelining、送信元 IP ごとの状態表、keepalive 用の合成クエリ。
+
+**受容したリスク**: 能動的攻撃者 (853 を落とせば Do53 に戻る、証明書を検証しないので MITM できる)。初回・damping 中・枯渇時の平文。glue で任意の IP:853 へ接続させられること (§9.3.9)。
+
+**関連**: RFC 9539、`dns-resolver-phase5-adot-spec.md`、`Pure::Adot`、`Engines::Fiber::Adot`、`Engines::Fiber::DotPool`、ADR-045 (訂正ノート)、ADR-062〜064。
+
+### ADR-062: ADoT は FiberEngine 限定
+
+**背景**: ADR-056 (DoH) に続き、エンジン等価性 (§5.1) の例外になるかどうか。
+
+**決定**: FiberEngine だけに入れる。Ractor に入れるには、状態表を共有する専用 Ractor (FetchLimiter 型) と上流 DoT の接続プール (ADR-045 で fast-follow のまま) の両方が要り、本番が Fiber である現状では見合わない。SyncDriver にも入れない — conformance の oracle で、ADoT は応答内容を変えないので oracle 側に持つ意味がない。`engine` が fiber 以外 (省略時の ractor を含む) か `mode: forwarding` で `upstream.adot.enabled: true` なら起動時の設定エラーにする。黙って Do53 で動かすと「有効にしたつもりで平文」になるため。conformance は「ADoT 有効の Fiber」と SyncDriver の Pass/Fail 一致を、probe 中と DoT のみの両方で見る。
+
+**関連**: ADR-056、`Shared::Config.build_adot`、`test/engines/conformance/test_upstream_differential.rb`。
+
+### ADR-063: ADoT 観測性 — `adot_*` 6 列 + control plane
+
+**背景**: ADoT の効果は「上流クエリのうち何 % を暗号化できたか」で測る (RFC 9539 §6.2 が実装者に報告を求めている値)。本番の `query_log: blocked_only` では allow 行が残らないので、`queries_*` からは出せない。
+
+**決定**:
+- ADR-051 / ADR-058 と同じ配線で `stats_hourly` / `stats_hourly_by_engine` に 6 列を足す: `adot_sent_encrypted` / `adot_sent_cleartext` / `adot_handshake_ok` / `adot_handshake_fail` / `adot_probe_ok` / `adot_fallback`。`migrate_adot_columns!` で additive に追加するので contract v1 のまま。
+- **数えるのは「ワイヤに書いた回数」**。平文で送った時点で漏れているので、応答が返ったかどうかは関係ない。EOF で張り直して 2 回書けば 2、probe で両方に送れば両方に 1。暗号化率 `sent_encrypted / (sent_encrypted + sent_cleartext)` と `queries_per_adot_conn` は reader が導出する。**`total` を混ぜない** (ADR-051 の訂正と同じ理由)。
+- **`dot_iterator_*` は流用しない**。forwarding の意味で定義されている。
+- **無効時は数えない**。列名の `adot_` と意味を一致させるため。有効化前の比較値は取れないが、有効化直後はほぼ 0% から始まるので推移で読める。
+- `reason` で分割しない (ADR-051 と同じ)。理由は JSON イベント `iterator.adot_*` で見る。probe の成功 (`adot_probe_ok`) は info、失敗は debug (大多数の権威は 853 を開けていないので失敗が正常系)。qname はどのイベントにも入れない。
+- 状態表の今の姿は時間別カウンタで表せないので、control plane の `stats` に 7 項目を足す: サーバ数 (success / fail / timeout)、開いている接続数、待ち行列の probe 数、捨てた probe の累計、総接続数の枯渇で Do53 に回した累計。
+
+**関連**: ADR-041 / ADR-051 / ADR-058、`Shared::TelemetryDB::ADOT_EVENTS`、`docs/telemetry-schema.md`、`docs/adot.md`。
+
+### ADR-064: ADoT の状態ファイル
+
+**背景**: RFC 9539 §4.5 は status / initiated / completed / last-response を再起動越しに保持するよう求める。保持しないと再起動のたびに全サーバを probe し直し、damping 中だった非対応サーバにも接続する。
+
+**決定**:
+- JSON ファイル (`upstream.adot.state_path`、省略時は telemetry DB と同じディレクトリの `adot-state.json`、どちらも無ければ in-memory のみ)。形式は `{"version": 1, "servers": {"<ip>": {"dot": {...}}}}` で、トランスポートでネストして将来の ADoQ に備える。status が null のエントリは書かない。LRU 順に書き、読み込みで順序を復元する。
+- **時刻は wall-clock の epoch ms**。monotonic は再起動で起点が変わる。時計が巻き戻ると経過時間が負になるが「まだ期限内」と読まれるだけで安全側に倒れる。接続の打ち切りは engine が monotonic の deadline で行い、RFC の pending timeout を wall-clock で測ることはしない。
+- 5 分ごと (変更があったときだけ) と停止時に書く。`<path>.tmp` に書いて rename する (RFC 5011 の管理状態は直接上書きしていて、途中のクラッシュで壊れうる)。停止時に進行中だった probe の結果は記録しない (打ち切りを失敗と記録すると damping の 1 日そのサーバを試さなくなる)。
+- 読めない・壊れている・version が違う → warn (`iterator.adot_state_load_failed`) を出して空から始める。状態はキャッシュなので起動は止めない。個々の不正なエントリはそれだけ捨てる。書き込み失敗も warn で続行し、起動時にパスの検査はしない。全サーバをリセットしたければファイルを消して再起動する。
+
+**関連**: RFC 9539 §4.5、`Engines::Fiber::AdotStateStore`、ADR-036。
+
 ### ADR-054: `dot_max_concurrent_handshakes` は上限ではなくスロットル
 
 **背景**: ADR-047 で置かれた 3 つ目の未使用 limits。ADR-052 で `dot_max_connections` がハンドシェイク中の接続も数えるようになり部分的に代替されていたが、**守っている資源が違う**。`dot_max_connections` は fd とメモリを抑える。ハンドシェイクが抑えるべきなのは **CPU とリアクタの応答性**で、TLS ハンドシェイクはこの listener がやる唯一の高コスト処理 (単一リアクタスレッド上の非対称暗号) である。512 本が一斉にハンドシェイクを始めれば、接続数の上限には引っかからないまま、確立済み接続のクエリが待たされる。
@@ -2189,6 +2255,7 @@ sudo journalctl -u carbuncle-resolver --since "-7d" -o cat \
 - 8914 (Extended DNS Errors)
 - 9156 (QNAME minimization)
 - 9250 (DoQ)
+- 9539 (unilateral opportunistic encrypted recursive-to-authoritative DNS, ADR-061)
 
 ### 既存実装
 

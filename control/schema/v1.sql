@@ -81,7 +81,7 @@ CREATE TABLE IF NOT EXISTS stats_hourly (
   dnssec_bogus         INTEGER NOT NULL DEFAULT 0,
   dnssec_indeterminate INTEGER NOT NULL DEFAULT 0,
   -- Additive in Phase 5 (still contract v1). Per-hour encrypted-transport
-  -- counters, one column per event (ADR-051 / ADR-058). Same in-memory per-hour
+  -- counters (ADR-051 / ADR-058 / ADR-063). Same in-memory per-hour
   -- tally as dnssec_*; added to existing DBs via ALTER TABLE. See README §4.8.
   dot_iterator_handshake_ok   INTEGER NOT NULL DEFAULT 0,
   dot_iterator_handshake_fail INTEGER NOT NULL DEFAULT 0,
@@ -94,7 +94,14 @@ CREATE TABLE IF NOT EXISTS stats_hourly (
   doh_listener_handshake_ok   INTEGER NOT NULL DEFAULT 0,
   doh_listener_handshake_fail INTEGER NOT NULL DEFAULT 0,
   doh_listener_queries        INTEGER NOT NULL DEFAULT 0,
-  doh_listener_conn_refused   INTEGER NOT NULL DEFAULT 0
+  doh_listener_conn_refused   INTEGER NOT NULL DEFAULT 0,
+  -- ADoT (RFC 9539, ADR-063): queries sent to authoritative servers.
+  adot_sent_encrypted         INTEGER NOT NULL DEFAULT 0,
+  adot_sent_cleartext         INTEGER NOT NULL DEFAULT 0,
+  adot_handshake_ok           INTEGER NOT NULL DEFAULT 0,
+  adot_handshake_fail         INTEGER NOT NULL DEFAULT 0,
+  adot_probe_ok               INTEGER NOT NULL DEFAULT 0,
+  adot_fallback               INTEGER NOT NULL DEFAULT 0
 );
 
 -- ---------------------------------------------------------------------------
@@ -122,7 +129,7 @@ CREATE TABLE IF NOT EXISTS stats_hourly_by_engine (
   dnssec_bogus         INTEGER NOT NULL DEFAULT 0,
   dnssec_indeterminate INTEGER NOT NULL DEFAULT 0,
   -- Additive in Phase 5 (still contract v1). Per-hour encrypted-transport
-  -- counters, one column per event (ADR-051 / ADR-058). Same in-memory per-hour
+  -- counters (ADR-051 / ADR-058 / ADR-063). Same in-memory per-hour
   -- tally as dnssec_*; added to existing DBs via ALTER TABLE. See README §4.8.
   dot_iterator_handshake_ok   INTEGER NOT NULL DEFAULT 0,
   dot_iterator_handshake_fail INTEGER NOT NULL DEFAULT 0,
@@ -136,5 +143,12 @@ CREATE TABLE IF NOT EXISTS stats_hourly_by_engine (
   doh_listener_handshake_fail INTEGER NOT NULL DEFAULT 0,
   doh_listener_queries        INTEGER NOT NULL DEFAULT 0,
   doh_listener_conn_refused   INTEGER NOT NULL DEFAULT 0,
+  -- ADoT (RFC 9539, ADR-063): queries sent to authoritative servers.
+  adot_sent_encrypted         INTEGER NOT NULL DEFAULT 0,
+  adot_sent_cleartext         INTEGER NOT NULL DEFAULT 0,
+  adot_handshake_ok           INTEGER NOT NULL DEFAULT 0,
+  adot_handshake_fail         INTEGER NOT NULL DEFAULT 0,
+  adot_probe_ok               INTEGER NOT NULL DEFAULT 0,
+  adot_fallback               INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (hour, engine)
 );

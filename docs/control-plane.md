@@ -107,6 +107,10 @@ printf 'auth: Bearer %s\n{"jsonrpc":"2.0","method":"stats","id":1}\n' "$TOKEN" \
 > バックした回数 (RFC 7766、ADR-042)。DNSSEC 有効時にこれが増えていれば、大きな
 > DNSKEY/RRSIG を TCP で取得できている証拠 (0 のまま検証が `insecure` 続きなら TCP 到達性を疑う)。
 
+> `upstream.adot` を有効にしていると、`stats` に `adot_*` の 7 項目が加わる (状態表の
+> 内訳、開いている接続数、probe の待ち行列、上限に当たった回数)。意味は `docs/adot.md`
+> §観測。
+
 `set_config` (full-replace なので config 全体を渡す):
 
 ```sh

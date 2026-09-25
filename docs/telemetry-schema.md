@@ -62,8 +62,8 @@ resolver の UID だけ。
 |-------|------|
 | `meta` | key/value。`contract_version` などを保持 |
 | `queries_YYYYMMDD` | UTC 日付ごとの partition。1 クエリ 1 行 (blocked_only では非 allow のみ) |
-| `stats_hourly` | UTC 1 時間ごとの集計。`provisional = 1` は進行中の時間。Phase 4 で `dnssec_*` 4 列、Phase 5 で `dot_*` 8 列と `doh_*` 4 列を追加 (§4) |
-| `stats_hourly_by_engine` | 上記の **engine 別** 内訳 (`PRIMARY KEY (hour, engine)`)。同じく `dnssec_*` / `dot_*` / `doh_*` 列を持つ |
+| `stats_hourly` | UTC 1 時間ごとの集計。`provisional = 1` は進行中の時間。Phase 4 で `dnssec_*` 4 列、Phase 5 で `dot_*` 8 列、`doh_*` 4 列、`adot_*` 6 列を追加 (§4) |
+| `stats_hourly_by_engine` | 上記の **engine 別** 内訳 (`PRIMARY KEY (hour, engine)`)。同じく `dnssec_*` / `dot_*` / `doh_*` / `adot_*` 列を持つ |
 
 partition 名は **UTC 日付** で決まる (JST 変換は書き込み時に行わない)。詳細は
 README §3。
@@ -231,6 +231,30 @@ ORDER  BY hour DESC;
 `total` を使ってはいけない理由も同じ (§DoT カウンタの読み方を参照)。
 
 `queries_*` に `transport` 列は足していない (ADR-051 と同じ判断)。
+
+### ADoT カウンタの読み方
+
+`adot_*` 6 列は iterative 解決で**権威サーバへ送ったクエリ**を数える (RFC 9539、ADR-063)。
+`upstream.adot` を有効にした FiberEngine だけが動かし、無効時は常に 0。`dot_iterator_*`
+(forwarding の上り) とは別物。
+
+| 列 | 数えるもの |
+|----|-----------|
+| `adot_sent_encrypted` | 権威へ DoT でクエリを**書き込んだ**回数 (probe を含む) |
+| `adot_sent_cleartext` | 権威へ Do53 (UDP / TCP) でクエリを**送った**回数 |
+| `adot_handshake_ok` | 成立した DoT ハンドシェイク (probe と、既知サーバへの張り直し) |
+| `adot_handshake_fail` | 失敗した DoT 接続 (connect 失敗を含む)。853 を開けていないサーバへの probe で大きくなるのが正常 |
+| `adot_probe_ok` | 新しく DoT 対応と分かったサーバ |
+| `adot_fallback` | DoT で送ろうとして失敗し、Do53 で送り直したクエリ |
+
+- **暗号化率** = `adot_sent_encrypted / (adot_sent_encrypted + adot_sent_cleartext)`。
+  列にはせず reader が導出する (`carbuncle-telemetry` の `ADoT:` 行)。「送った回数」で
+  数えるのは、平文で送った時点で漏れていて、応答の有無は関係ないため。同じクエリを
+  probe で両方に送ったら両方に 1 ずつ入る。
+- `queries_per_adot_conn` = `adot_sent_encrypted / adot_handshake_ok`。
+- どちらの式にも `total` を使ってはいけない。`total` はクライアントからのクエリ数で、
+  権威へ送った数ではない (1 回の解決で権威へは何回も送るし、キャッシュ命中なら 0 回)。
+- 件数の出どころと再起動の制限は DoT と同じ。
 
 ### DNSSEC 保護率の読み方
 

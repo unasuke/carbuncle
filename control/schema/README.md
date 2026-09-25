@@ -29,7 +29,7 @@ Phase 2 freezes contract v1. A future migration that breaks any of the rules in 
 
 `stats_hourly_by_engine` (added in Phase 3, additive — still contract v1) is the per-engine breakdown of `stats_hourly`: `PRIMARY KEY (hour, engine)`, same value columns. UPSERT'd by `TelemetryDB#rollup_hour` alongside `stats_hourly`. Under `query_log=blocked_only`, the allow count not stored in `queries_*` (`rollup_hour`'s `extra_total`) is attributed to the engine that performed the rollup.
 
-Both `stats_hourly` and `stats_hourly_by_engine` also carry four Phase 4 `dnssec_*` columns and the Phase 5 `dot_*` (8) / `doh_*` (4) columns (all additive — still contract v1); see §4.7 and §4.8.
+Both `stats_hourly` and `stats_hourly_by_engine` also carry four Phase 4 `dnssec_*` columns and the Phase 5 `dot_*` (8) / `doh_*` (4) / `adot_*` (6) columns (all additive — still contract v1); see §4.7 and §4.8.
 
 `queries_*` partitions are created lazily by `TelemetryDB#insert_query` the first time a row with a date in that partition arrives. Indexes are created at the same moment.
 
@@ -129,7 +129,7 @@ current in-progress (`provisional = 1`) hour are partially lost across a resolve
 restart. Finalized (`provisional = 0`) hours are stable. This is intrinsic to
 `blocked_only`, where the `allow` rows are never persisted.
 
-### 4.8 `stats_hourly` / `stats_hourly_by_engine` dot_* / doh_* columns (Phase 5, additive)
+### 4.8 `stats_hourly` / `stats_hourly_by_engine` dot_* / doh_* / adot_* columns (Phase 5, additive)
 
 Per-hour counts for the encrypted transports, one column per event. Still
 contract v1 — a reader that selects by name is unaffected.
@@ -162,6 +162,15 @@ the `dnssec_*` columns (§4.7) — an in-memory per-hour tally, never SUM'd from
 `queries_*`.
 
 `queries_*` has **no `transport` column** and none was added: see ADR-051.
+
+`adot_*` (6 columns, ADR-063): `adot_sent_encrypted`, `adot_sent_cleartext`,
+`adot_handshake_ok`, `adot_handshake_fail`, `adot_probe_ok`, `adot_fallback`.
+They count queries the resolver sent to authoritative servers (RFC 9539
+opportunistic DoT), not client queries, and move only on the FiberEngine with
+`upstream.adot` enabled. The `sent_*` pair counts writes to the wire; the share
+encrypted is `adot_sent_encrypted / (adot_sent_encrypted + adot_sent_cleartext)`
+and, like queries-per-connection, must not be computed against `total`. Same
+source and volatility as the other counters above.
 
 ### 4.5 `stats_hourly.provisional`
 
