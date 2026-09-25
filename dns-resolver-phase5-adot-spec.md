@@ -767,7 +767,7 @@ design doc §9.3 (攻撃面) に追記する。
 - [x] 1. EOF / timeout の区別とプール接続の EOF 再試行 + `dot_handshake_timeout_ms` 配線
 - [x] 1. `test/engines/fiber/test_dot_pool.rb` + forwarder 回帰 + ADR-045 訂正ノート
 - [x] 2. `Pure::Adot` (`decide` + 遷移 + `response_matches?`) + RBS + `test/pure/adot/`
-- [ ] 3. `upstream.adot.{enabled,state_path}` + limits 10 キー + `sig/` + fail fast 2 種
+- [x] 3. `upstream.adot.{enabled,state_path}` + limits 10 キー + `sig/` + fail fast 2 種
 - [ ] 4. `Engines::Fiber::Adot` + `:query_ns` 配線 + probe 待ち行列 + 接続上限
 - [ ] 4. `Engines::Fiber::AdotStateStore` + `test_adot_state_store.rb`
 - [ ] 4. `StubAuthoritative` の DoT モード (§7.2)
@@ -814,3 +814,7 @@ design doc §9.3 (攻撃面) に追記する。
   (`decide` の判定 2〜6 は private の `fresh_success?` / `may_initiate?`)。
   `transport_failed` は `completed` も更新する — damping を「最後の失敗」から数えるため
   (§4.6.6 は `completed` に触れないが、触れないと元のハンドシェイク時刻から数えることになる)。
+- 2026-09-25: step 2 コミット (1b3eaed)。step 3 完了。`Config::Adot(enabled, state_path)` を
+  `Config::Upstream#adot` に追加 (既定 `Adot::DISABLED`、既存の `Upstream.new` 呼び出しは
+  変更不要)。`enabled: false` や未指定なら engine / mode に関係なく通る。limits 10 キー。
+  `test/shared/test_config_adot.rb`。

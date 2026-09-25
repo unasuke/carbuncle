@@ -40,11 +40,25 @@ module Carbuncle
           def enabled? = enabled
         end
 
+        # Phase 5 ADoT (RFC 9539): opportunistic DoT to authoritative servers in
+        # iterative mode. state_path is where the per-server state is persisted;
+        # nil means in-memory only.
+        Adot = Data.define(:enabled, :state_path) do
+          def enabled? = enabled
+        end
+        Adot::DISABLED = Adot.new(enabled: false, state_path: nil)
+
         # Phase 5 DoT (ADR-044). Upstream forwarding config. mode :iterative
         # (default) keeps the recursive resolver; :forwarding sends queries to the
         # ordered `forwarders` over DoT. Data objects are frozen -> Ractor-shareable.
-        Upstream = Data.define(:mode, :forwarders) do
+        Upstream = Data.define(:mode, :forwarders, :adot) do
           def forwarding? = mode == :forwarding
+        end
+
+        # Reopened rather than defined in the block above so Steep attributes
+        # it to Upstream: `adot` is optional for callers that predate ADoT.
+        class Upstream
+          def initialize(mode:, forwarders:, adot: Adot::DISABLED) = super
         end
 
         # A single DoT upstream (ADR-046). `address` is an IP literal; `profile`
@@ -185,7 +199,8 @@ module Carbuncle
             policy_allowlist: policy_inputs[:allowlist],
             policy_block_mode: policy_inputs[:block_mode],
             dnssec: build_dnssec(hash[:dnssec] || {}, overrides),
-            upstream: build_upstream(hash[:upstream] || {}, overrides),
+            upstream: build_upstream(hash[:upstream] || {}, overrides, engine: engine,
+              telemetry_db_path: overrides[:telemetry_db_path] || telemetry_block[:db_path]),
             doh_path: doh_path,
             local_zones: build_local_zones(hash[:local_zones] || {})
           )
@@ -223,7 +238,7 @@ module Carbuncle
         # address, port default 853, profile strict|opportunistic, and a strict
         # profile requires auth_name or spki_pins). In forwarding mode any
         # configured root hints are ignored by the engine.
-        def self.build_upstream(upstream_block, _overrides)
+        def self.build_upstream(upstream_block, _overrides, engine: nil, telemetry_db_path: nil)
           mode = (upstream_block[:mode] || "iterative").to_sym
           errors = []
           unless %i[iterative forwarding].include?(mode)
@@ -240,8 +255,42 @@ module Carbuncle
             end
           end
 
+          adot = build_adot(upstream_block[:adot], mode, engine, telemetry_db_path, errors)
+
           raise ValidationError.new(errors) unless errors.empty?
-          Upstream.new(mode: mode, forwarders: forwarders.compact.freeze)
+          Upstream.new(mode: mode, forwarders: forwarders.compact.freeze, adot: adot)
+        end
+
+        # Phase 5 ADoT (ADoT spec §4.3 / §4.4). Off unless `enabled: true`.
+        # FiberEngine only (like DoH, ADR-056) and iterative mode only; either
+        # mismatch is an error rather than silently sending cleartext.
+        # state_path defaults next to the telemetry DB; with neither set the
+        # state is kept in memory only.
+        def self.build_adot(block, mode, engine, telemetry_db_path, errors)
+          return Adot::DISABLED if block.nil?
+          unless block.is_a?(Hash)
+            errors << {path: "upstream.adot", message: "must be a mapping"}
+            return Adot::DISABLED
+          end
+          enabled = block.fetch(:enabled, false)
+          unless enabled == true || enabled == false
+            errors << {path: "upstream.adot.enabled", message: "must be true or false"}
+            return Adot::DISABLED
+          end
+          state_path = block[:state_path]
+          if !state_path.nil? && !(state_path.is_a?(String) && !state_path.empty?)
+            errors << {path: "upstream.adot.state_path", message: "must be a non-empty string"}
+            return Adot::DISABLED
+          end
+          return Adot::DISABLED unless enabled
+          if mode == :forwarding
+            errors << {path: "upstream.adot.enabled", message: "ADoT applies to iterative mode only; remove it or set upstream.mode: iterative"}
+          end
+          if engine.to_s != "fiber"
+            errors << {path: "upstream.adot.enabled", message: "upstream.adot requires engine: fiber (got #{engine.inspect})"}
+          end
+          state_path ||= File.join(File.dirname(telemetry_db_path.to_s), "adot-state.json") if telemetry_db_path
+          Adot.new(enabled: true, state_path: state_path&.to_s&.freeze)
         end
 
         def self.build_forwarder(fwd, i, errors)

@@ -40,10 +40,20 @@ module Carbuncle
           def enabled?: () -> bool
         end
 
+        class Adot < Data
+          DISABLED: Adot
+          attr_reader enabled: bool
+          attr_reader state_path: String?
+          def self.new: (enabled: bool, state_path: String?) -> Adot
+          def enabled?: () -> bool
+        end
+
         class Upstream < Data
           attr_reader mode: Symbol
           attr_reader forwarders: Array[Forwarder]
-          def self.new: (mode: Symbol, forwarders: Array[Forwarder]) -> Upstream
+          attr_reader adot: Adot
+          def self.new: (mode: Symbol, forwarders: Array[Forwarder], ?adot: Adot) -> Upstream
+          def initialize: (mode: Symbol, forwarders: Array[Forwarder], ?adot: Adot) -> void
           def forwarding?: () -> bool
         end
 
@@ -94,7 +104,8 @@ module Carbuncle
         def self.build: (Hash[Symbol, untyped], ?overrides: Hash[Symbol, untyped]) -> Config
         def self.build_dnssec: (Hash[Symbol, untyped], Hash[Symbol, untyped]) -> Dnssec
         def self.build_local_zones: (Hash[Symbol, untyped]) -> Hash[String, true]
-        def self.build_upstream: (Hash[Symbol, untyped], Hash[Symbol, untyped]) -> Upstream
+        def self.build_upstream: (Hash[Symbol, untyped], Hash[Symbol, untyped], ?engine: String?, ?telemetry_db_path: String?) -> Upstream
+        def self.build_adot: (untyped, Symbol, String?, String?, Array[Hash[Symbol, String]]) -> Adot
         def self.build_forwarder: (untyped, Integer, Array[Hash[Symbol, String]]) -> Forwarder?
         def self.build_dot_tls: (Hash[Symbol, untyped]?) -> Hash[Symbol, String]
         def self.build_listen_specs: (Hash[Symbol, untyped], Hash[Symbol, untyped]) -> Array[Hash[Symbol, untyped]]

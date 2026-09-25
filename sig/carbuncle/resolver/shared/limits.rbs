@@ -32,6 +32,16 @@ module Carbuncle
         attr_reader dot_listener_handshake_timeout_ms: Integer
         attr_reader dot_max_concurrent_handshakes: Integer
         attr_reader dot_max_connections: Integer
+        attr_reader adot_persistence_ms: Integer
+        attr_reader adot_damping_ms: Integer
+        attr_reader adot_probe_timeout_ms: Integer
+        attr_reader adot_connect_timeout_ms: Integer
+        attr_reader adot_idle_timeout_ms: Integer
+        attr_reader adot_max_conns_per_server: Integer
+        attr_reader adot_max_sessions: Integer
+        attr_reader adot_max_concurrent_probes: Integer
+        attr_reader adot_probe_queue_max: Integer
+        attr_reader adot_max_servers: Integer
 
         def self.new: (
           max_depth: Integer,
@@ -63,7 +73,17 @@ module Carbuncle
           dot_max_conns_per_upstream: Integer,
           dot_listener_handshake_timeout_ms: Integer,
           dot_max_concurrent_handshakes: Integer,
-          dot_max_connections: Integer
+          dot_max_connections: Integer,
+          adot_persistence_ms: Integer,
+          adot_damping_ms: Integer,
+          adot_probe_timeout_ms: Integer,
+          adot_connect_timeout_ms: Integer,
+          adot_idle_timeout_ms: Integer,
+          adot_max_conns_per_server: Integer,
+          adot_max_sessions: Integer,
+          adot_max_concurrent_probes: Integer,
+          adot_probe_queue_max: Integer,
+          adot_max_servers: Integer
         ) -> Limits
       end
 

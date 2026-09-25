@@ -37,7 +37,18 @@ module Carbuncle
         :dot_max_conns_per_upstream,
         :dot_listener_handshake_timeout_ms,
         :dot_max_concurrent_handshakes,
-        :dot_max_connections
+        :dot_max_connections,
+        # Phase 5 ADoT (RFC 9539). Only the FiberEngine reads these.
+        :adot_persistence_ms,
+        :adot_damping_ms,
+        :adot_probe_timeout_ms,
+        :adot_connect_timeout_ms,
+        :adot_idle_timeout_ms,
+        :adot_max_conns_per_server,
+        :adot_max_sessions,
+        :adot_max_concurrent_probes,
+        :adot_probe_queue_max,
+        :adot_max_servers
       )
 
       LIMITS_V0 = Limits.new(
@@ -90,7 +101,21 @@ module Carbuncle
         dot_max_conns_per_upstream: 2,          # pool cap per (address, port)
         dot_listener_handshake_timeout_ms: 3000, # inbound handshake deadline
         dot_max_concurrent_handshakes: 64,      # in-progress inbound handshakes per listener
-        dot_max_connections: 512                # established inbound DoT conns per listener
+        dot_max_connections: 512,               # established inbound DoT conns per listener
+        # Phase 5 ADoT (RFC 9539). persistence / damping / probe timeout are the
+        # RFC's Table 1 suggestions. A foreground connection to a server we
+        # already know speaks DoT holds up resolution, so it gets the Do53
+        # budget instead of the probe's 4 s.
+        adot_persistence_ms: 259_200_000,       # remember a success for 3 days
+        adot_damping_ms: 86_400_000,            # remember a failure for 1 day
+        adot_probe_timeout_ms: 4000,            # probe connect + handshake
+        adot_connect_timeout_ms: 1500,          # foreground connect + handshake
+        adot_idle_timeout_ms: 15000,            # pooled connection idle expiry
+        adot_max_conns_per_server: 2,           # pool cap per authoritative address
+        adot_max_sessions: 256,                 # ADoT connections open at once
+        adot_max_concurrent_probes: 16,         # probes running at once
+        adot_probe_queue_max: 256,              # probes waiting; overflow is dropped
+        adot_max_servers: 10_000                # per-server state entries (LRU)
       ).freeze
     end
   end
