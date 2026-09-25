@@ -297,6 +297,41 @@ class TestTelemetrySummary < Minitest::Test
     refute_match(/DoT in:/, out_text.string, "no DoT line when every counter is zero")
   end
 
+  # Phase 5 — ADoT counters (ADoT spec §6.5).
+
+  def test_adot_encryption_rate_and_text_line
+    seed do |db|
+      db.rollup_hour(@hour_ms, provisional: false, engine: "fiber", extra_total: 500,
+        extra_adot: {"sent_encrypted" => 25, "sent_cleartext" => 75, "handshake_ok" => 5,
+                     "handshake_fail" => 40, "probe_ok" => 3, "fallback" => 1})
+    end
+    summary = S::TelemetrySummary.new(path: @path)
+    data = summary.summary(hours: 2, top: 5)
+    summary.close
+    ad = data[:period][:adot]
+    assert_in_delta 25.0, ad[:adot_encrypted_pct], 0.01, "from the ADoT tally, not total"
+    assert_in_delta 5.0, ad[:queries_per_adot_conn], 0.01
+    assert_nil data[:hourly].first[:adot_encrypted_pct]
+    assert_equal 25, data[:by_engine].find { |e| e[:engine] == "fiber" }[:adot_sent_encrypted]
+
+    out_json = StringIO.new
+    S::TelemetrySummary.run(["--db", @path, "--hours", "2", "--json"], out: out_json, err: StringIO.new)
+    parsed = JSON.parse(out_json.string)
+    assert_in_delta 25.0, parsed["period"]["adot"]["encrypted_pct"], 0.01
+    assert_equal 25, parsed["hourly"].last["adot_sent_encrypted"]
+
+    out_text = StringIO.new
+    S::TelemetrySummary.run(["--db", @path, "--hours", "2"], out: out_text, err: StringIO.new)
+    assert_match(%r{ADoT:\s+encrypted 25 / cleartext 75 \(25\.0%\)  handshakes 5 ok / 40 fail  new 3  fallback 1  5\.0 q/conn}, out_text.string)
+  end
+
+  def test_no_adot_line_when_every_counter_is_zero
+    seed { |db| db.rollup_hour(@hour_ms, provisional: false, engine: "fiber", extra_total: 5) }
+    out_text = StringIO.new
+    S::TelemetrySummary.run(["--db", @path, "--hours", "2"], out: out_text, err: StringIO.new)
+    refute_match(/ADoT:/, out_text.string)
+  end
+
   # Phase 5 — DoH counters (ADR-058).
 
   def test_doh_aggregation_and_queries_per_conn

@@ -41,6 +41,7 @@ module Carbuncle
           def incr: (Symbol key) -> Integer
           def log: (Symbol level, String name, **untyped payload) -> void
           def telemetry_event: (Symbol level, String name, Hash[Symbol, untyped] payload) -> void
+          def observe_adot: (String key) -> void
           def engine_info: () -> Hash[Symbol, untyped]
           def config_snapshot: () -> Hash[untyped, untyped]
 

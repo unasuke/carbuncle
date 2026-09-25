@@ -461,6 +461,28 @@ class TestTelemetryDB < Minitest::Test
     assert_equal 0, by_engine["ractor"]["doh_listener_handshake_ok"]
   end
 
+  # Phase 5 — ADoT counters (ADoT spec §6.5).
+
+  def test_rollup_hour_writes_adot_columns_from_extra_adot
+    hour_ms = (Time.utc(2026, 9, 25, 12, 0, 0).to_f * 1000).to_i
+    @db.rollup_hour(hour_ms, provisional: false, engine: "fiber",
+      extra_adot: {"sent_encrypted" => 30, "sent_cleartext" => 70, "probe_ok" => 2, "bogus" => 5})
+    row = raw_stats_hourly(hour_ms)
+    assert_equal 30, row["adot_sent_encrypted"]
+    assert_equal 70, row["adot_sent_cleartext"]
+    assert_equal 2, row["adot_probe_ok"]
+    assert_equal 0, row["adot_fallback"], "missing keys default to 0"
+    by_engine = raw_by_engine(hour_ms).to_h { |r| [r["engine"], r] }
+    assert_equal 30, by_engine["fiber"]["adot_sent_encrypted"]
+  end
+
+  def test_migrate_adot_columns_is_idempotent
+    db2 = DB.new(path: @db.path)
+    cols = SQLite3::Database.new(@db.path).execute("PRAGMA table_info(stats_hourly)").map { |c| c[1] }
+    DB::ADOT_EVENTS.each { |e| assert_includes cols, "adot_#{e}" }
+    db2.close
+  end
+
   def test_migrates_pre_existing_stats_tables_adding_doh_columns
     path = File.join(@tmp, "pre_doh_stats.db")
     raw = SQLite3::Database.new(path)

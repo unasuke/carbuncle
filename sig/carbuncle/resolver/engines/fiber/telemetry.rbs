@@ -18,6 +18,9 @@ module Carbuncle
           def start: () -> Integer
           def record_query: (Hash[Symbol, untyped] row) -> void
           def observe_dnssec: (Integer, String) -> void
+          def observe_dot: (Integer, String) -> void
+          def observe_doh: (Integer, String) -> void
+          def observe_adot: (Integer, String) -> void
           def stop: () -> void
 
           private

@@ -774,10 +774,10 @@ design doc §9.3 (攻撃面) に追記する。
 - [x] 4. E2E `test/engines/fiber/test_adot_e2e.rb` (§7.3 の 16 項目)
 - [x] 4. conformance 1 系統 + `test_knot_adot.rb` (cznic/knot:3.4 の DoT 対応を最初に確認)
 - [x] 5. JSON イベント (§6.4)
-- [ ] 5. `adot_*` 6 列 (`ADOT_EVENTS`、`migrate_adot_columns!`、`rollup_hour(extra_adot:)`、
+- [x] 5. `adot_*` 6 列 (`ADOT_EVENTS`、`migrate_adot_columns!`、`rollup_hour(extra_adot:)`、
       `observe_adot`)
-- [ ] 5. control plane 7 項目 + `control/openapi.yaml`
-- [ ] 5. `carbuncle-telemetry` の `ADoT:` 行 (`adot_columns?`)
+- [x] 5. control plane 7 項目 + `control/openapi.yaml`
+- [x] 5. `carbuncle-telemetry` の `ADoT:` 行 (`adot_columns?`)
 - [ ] 6. `docs/adot.md` + §7.7 の更新対象
 - [ ] 6. design doc: ADR-061〜064、ADR-044 訂正ノート、§8.1 / §9.3 / §9.5
 - [ ] `bundle exec rake` green (各コミットで)
@@ -849,3 +849,9 @@ design doc §9.3 (攻撃面) に追記する。
     なければ読み込み時に `$stdin.read` するため、閉じない標準入力 (エージェントの
     バックグラウンド実行など) では永久に待つ。CLAUDE.md は「rake はバックグラウンドで」と
     勧めているので、`bundle exec rake < /dev/null` で回避した。コードは直していない。
+- 2026-09-25: step 4 コミット (2739f58)。step 5 完了。`TelemetryDB::ADOT_EVENTS` (6 キー)、
+  `migrate_adot_columns!`、`rollup_hour(extra_adot:)`、Fiber telemetry の `@adot_by_hour`、
+  `Engine#observe_adot`。reader は `adot_encrypted_pct` と `queries_per_adot_conn` を導出し、
+  `carbuncle-telemetry` に `ADoT:` 行 (どれかが 0 でないときだけ)。control plane の 7 項目は
+  step 4 で `Engine#stats` にマージ済みで、ここで `control/openapi.yaml` に追記した。
+  Ractor の writer は `extra_adot` を渡さない (既定の `{}` で 0)。

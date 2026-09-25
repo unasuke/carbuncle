@@ -97,6 +97,16 @@ methods:
         dot_conns_refused:    {type: integer}
         tcp_conns_refused:    {type: integer}
         dot_handshakes_throttled: {type: integer}
+        # ADoT (RFC 9539), FiberEngine with upstream.adot on only. The first
+        # five are gauges of the per-server state and pool, the last two
+        # counts since startup of hitting a cap.
+        adot_servers_success:    {type: integer}
+        adot_servers_fail:       {type: integer}
+        adot_servers_timeout:    {type: integer}
+        adot_sessions_open:      {type: integer}
+        adot_probes_queued:      {type: integer}
+        adot_probes_dropped:     {type: integer}
+        adot_sessions_exhausted: {type: integer}
         ractor_died:          {type: integer}
       required: [engine, uptime_sec]
 

@@ -5,6 +5,7 @@ require "tls_fixtures"
 require "stub_authoritative"
 require "tmpdir"
 require "json"
+require "sqlite3"
 require_relative "support/fiber_helper"
 
 # ADoT spec §7.3 — the FiberEngine end to end with upstream.adot on: the
@@ -26,7 +27,7 @@ class TestFiberAdotE2E < Minitest::Test
     FileUtils.remove_entry(@dir)
   end
 
-  def start(adot_enabled: true)
+  def start(adot_enabled: true, telemetry_db_path: nil)
     port = pick_ephemeral_port
     adot = S::Config::Adot.new(enabled: adot_enabled, state_path: adot_enabled ? @state_path : nil)
     config = S::Config.new(
@@ -35,7 +36,7 @@ class TestFiberAdotE2E < Minitest::Test
       limits: S::LIMITS_V0, initial_snapshot: P.build(block_exact: []),
       root_hints: root_hints_for(@stub).freeze, iterator_count: 1, workers_per_listener: 1,
       worker_local_size: 100, cache_max_entries: 100, refresh_interval: 0, log_level: :error,
-      control_socket: nil, engine: "fiber",
+      control_socket: nil, engine: "fiber", telemetry_db_path: telemetry_db_path,
       upstream: S::Config::Upstream.new(mode: :iterative, forwarders: [].freeze, adot: adot)
     )
     dot_port = @stub.ports["example.com."][:dot]
@@ -83,6 +84,28 @@ class TestFiberAdotE2E < Minitest::Test
     r = ask(port, "cname.example.com.", W::TYPE[:A])
     assert_equal ["203.0.113.10"], answer_addrs(r)
     assert_equal udp, @stub.count(:udp), "DoT from the first query after the restart"
+  end
+
+  def test_counters_roll_up_into_adot_columns
+    db_path = File.join(@dir, "telemetry.db")
+    port = start(telemetry_db_path: db_path)
+    ask(port, "host.example.com.", W::TYPE[:A])
+    wait_until { @engine.adot.record_for("127.0.0.1")&.status == :success }
+    ask(port, "concurrent.example.com.", W::TYPE[:A])
+    hour_ms = (Time.now.utc.to_i / 3600 * 3600) * 1000
+    @engine.telemetry.instance_variable_get(:@queue).push([:rollup, hour_ms, true])
+    row = nil
+    wait_until do
+      db = SQLite3::Database.new(db_path, results_as_hash: true)
+      row = db.execute("SELECT * FROM stats_hourly WHERE hour = ?", [hour_ms]).first
+      db.close
+      row && row["adot_probe_ok"] == 1
+    end
+    assert_operator row["adot_sent_cleartext"], :>=, 1
+    assert_operator row["adot_sent_encrypted"], :>=, 2, "the probe and the DoT-only resolution"
+    assert_operator row["adot_handshake_ok"], :>=, 1
+    assert_equal 0, row["adot_fallback"]
+    assert_equal 0, row["adot_handshake_fail"]
   end
 
   def test_disabled_never_touches_the_dot_port

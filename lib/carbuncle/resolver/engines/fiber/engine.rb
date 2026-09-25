@@ -226,6 +226,11 @@ module Carbuncle
             @telemetry&.observe_doh((Time.now.to_f * 1000).to_i, key)
           end
 
+          # @param key [String] one of TelemetryDB::ADOT_EVENTS
+          def observe_adot(key)
+            @telemetry&.observe_adot((Time.now.to_f * 1000).to_i, key)
+          end
+
           # engine_info for the Control Plane (mirrors the RactorEngine shape).
           def engine_info
             uptime_sec = @started_at_epoch_ms ? (Time.now.to_f * 1000 - @started_at_epoch_ms) / 1000.0 : 0.0

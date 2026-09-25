@@ -262,7 +262,7 @@ module Carbuncle
           end
 
           def observe(key)
-            @engine.observe_adot(key) if @engine.respond_to?(:observe_adot)
+            @engine.observe_adot(key)
           end
 
           def log(level, name, **payload)

@@ -27,6 +27,7 @@ module Carbuncle
         # the two never drift (ADR-051).
         DOT_EVENTS = Carbuncle::Resolver::Shared::TelemetryDB::DOT_EVENTS
         DOH_EVENTS = Carbuncle::Resolver::Shared::TelemetryDB::DOH_EVENTS
+        ADOT_EVENTS = Carbuncle::Resolver::Shared::TelemetryDB::ADOT_EVENTS
 
         attr_reader :path
 
@@ -82,18 +83,22 @@ module Carbuncle
           # otherwise, the same tolerance table_exists? gives older schemas.
           has_dot = dot_columns?("stats_hourly")
           has_doh = doh_columns?("stats_hourly")
+          has_adot = adot_columns?("stats_hourly")
           dot_select = has_dot ? ", " + DOT_EVENTS.map { |e| "dot_#{e}" }.join(", ") : ""
           doh_select = has_doh ? ", " + DOH_EVENTS.map { |e| "doh_#{e}" }.join(", ") : ""
+          adot_select = has_adot ? ", " + ADOT_EVENTS.map { |e| "adot_#{e}" }.join(", ") : ""
           dot_width = has_dot ? DOT_EVENTS.size : 0
+          doh_width = has_doh ? DOH_EVENTS.size : 0
           @db.execute(<<~SQL, [from_ms, to_ms]).map do |hour, total, blocked, cached, avg, provisional, secure, insecure, bogus, indeterminate, *tail|
             SELECT hour, total, blocked, cached, avg_latency_ms, provisional,
-                   dnssec_secure, dnssec_insecure, dnssec_bogus, dnssec_indeterminate#{dot_select}#{doh_select}
+                   dnssec_secure, dnssec_insecure, dnssec_bogus, dnssec_indeterminate#{dot_select}#{doh_select}#{adot_select}
             FROM stats_hourly
             WHERE hour >= ? AND hour < ?
             ORDER BY hour ASC
           SQL
             dot = tail.first(dot_width)
-            doh = tail.drop(dot_width)
+            doh = tail.drop(dot_width).first(doh_width)
+            adot = tail.drop(dot_width + doh_width)
             {
               hour_ms: hour,
               total: total || 0,
@@ -103,9 +108,24 @@ module Carbuncle
               provisional: provisional == 1,
               **dnssec_fields(secure, insecure, bogus, indeterminate),
               **dot_fields(dot),
-              **doh_fields(doh)
+              **doh_fields(doh),
+              **adot_fields(adot)
             }
           end
+        end
+
+        # adot_* fields plus the two derived numbers (ADoT spec §6.5):
+        # adot_encrypted_pct, the share of upstream sends that went out over DoT
+        # (the headline number, RFC 9539 §6.2), and queries_per_adot_conn. Both
+        # come from the ADoT tally only; `total` counts client queries and must
+        # not be mixed in. nil when there is nothing to divide by.
+        def adot_fields(values)
+          counts = ADOT_EVENTS.each_with_index.to_h { |e, i| [:"adot_#{e}", values[i] || 0] }
+          sent = counts[:adot_sent_encrypted] + counts[:adot_sent_cleartext]
+          conns = counts[:adot_handshake_ok]
+          counts[:adot_encrypted_pct] = sent.zero? ? nil : counts[:adot_sent_encrypted] * 100.0 / sent
+          counts[:queries_per_adot_conn] = conns.zero? ? nil : counts[:adot_sent_encrypted].to_f / conns
+          counts
         end
 
         # doh_* counterpart of dot_fields (ADR-058). Same derived ratio, same
@@ -183,7 +203,8 @@ module Carbuncle
               rows.sum { |r| r[:dnssec_indeterminate] }
             ),
             dot: dot_fields(DOT_EVENTS.map { |e| rows.sum { |r| r[:"dot_#{e}"] } }),
-            doh: doh_fields(DOH_EVENTS.map { |e| rows.sum { |r| r[:"doh_#{e}"] } })
+            doh: doh_fields(DOH_EVENTS.map { |e| rows.sum { |r| r[:"doh_#{e}"] } }),
+            adot: adot_fields(ADOT_EVENTS.map { |e| rows.sum { |r| r[:"adot_#{e}"] } })
           }
         end
 
@@ -197,7 +218,8 @@ module Carbuncle
               avg_latency_ms: nil, provisional: false,
               **dnssec_fields(0, 0, 0, 0),
               **dot_fields([]),
-              **doh_fields([])
+              **doh_fields([]),
+              **adot_fields([])
             })
             hour += HOUR_MS
           end
@@ -212,20 +234,24 @@ module Carbuncle
           return [] unless table_exists?("stats_hourly_by_engine")
           has_dot = dot_columns?("stats_hourly_by_engine")
           has_doh = doh_columns?("stats_hourly_by_engine")
+          has_adot = adot_columns?("stats_hourly_by_engine")
           dot_select = has_dot ? ", " + DOT_EVENTS.map { |e| "SUM(dot_#{e}) AS dot_#{e}" }.join(", ") : ""
           doh_select = has_doh ? ", " + DOH_EVENTS.map { |e| "SUM(doh_#{e}) AS doh_#{e}" }.join(", ") : ""
+          adot_select = has_adot ? ", " + ADOT_EVENTS.map { |e| "SUM(adot_#{e}) AS adot_#{e}" }.join(", ") : ""
           dot_width = has_dot ? DOT_EVENTS.size : 0
+          doh_width = has_doh ? DOH_EVENTS.size : 0
           @db.execute(<<~SQL, [from_ms, to_ms]).map do |engine, total, blocked, cached, secure, insecure, bogus, indeterminate, *tail|
             SELECT engine, SUM(total) AS total, SUM(blocked) AS blocked, SUM(cached) AS cached,
                    SUM(dnssec_secure) AS dnssec_secure, SUM(dnssec_insecure) AS dnssec_insecure,
-                   SUM(dnssec_bogus) AS dnssec_bogus, SUM(dnssec_indeterminate) AS dnssec_indeterminate#{dot_select}#{doh_select}
+                   SUM(dnssec_bogus) AS dnssec_bogus, SUM(dnssec_indeterminate) AS dnssec_indeterminate#{dot_select}#{doh_select}#{adot_select}
             FROM stats_hourly_by_engine
             WHERE hour >= ? AND hour < ?
             GROUP BY engine
             ORDER BY engine ASC
           SQL
             dot = tail.first(dot_width)
-            doh = tail.drop(dot_width)
+            doh = tail.drop(dot_width).first(doh_width)
+            adot = tail.drop(dot_width + doh_width)
             total ||= 0
             blocked ||= 0
             cached ||= 0
@@ -237,7 +263,8 @@ module Carbuncle
               block_pct: total.zero? ? nil : blocked * 100.0 / total,
               **dnssec_fields(secure, insecure, bogus, indeterminate),
               **dot_fields(dot),
-              **doh_fields(doh)
+              **doh_fields(doh),
+              **adot_fields(adot)
             }
           end
         end
@@ -308,6 +335,14 @@ module Carbuncle
           return @doh_columns[table] if @doh_columns.key?(table)
           cols = @db.execute("PRAGMA table_info(#{table})").map { |c| c[1] }
           @doh_columns[table] = cols.include?("doh_#{DOH_EVENTS.first}")
+        end
+
+        # And for the adot_* columns (ADoT spec §6.5).
+        def adot_columns?(table)
+          @adot_columns ||= {}
+          return @adot_columns[table] if @adot_columns.key?(table)
+          cols = @db.execute("PRAGMA table_info(#{table})").map { |c| c[1] }
+          @adot_columns[table] = cols.include?("adot_#{ADOT_EVENTS.first}")
         end
 
         # ================= CLI =================
@@ -403,7 +438,8 @@ module Carbuncle
                 avg_latency_ms: data[:period][:avg_latency_ms],
                 dnssec: dnssec_json(data[:period][:dnssec]),
                 dot: dot_json(data[:period][:dot]),
-                doh: doh_json(data[:period][:doh])
+                doh: doh_json(data[:period][:doh]),
+                adot: adot_json(data[:period][:adot])
               },
               hourly: data[:hourly].map do |h|
                 {
@@ -421,7 +457,10 @@ module Carbuncle
                   **DOT_EVENTS.each_with_object({}) { |e, acc| acc[:"dot_#{e}"] = h[:"dot_#{e}"] },
                   queries_per_dot_conn: h[:queries_per_dot_conn],
                   **DOH_EVENTS.each_with_object({}) { |e, acc| acc[:"doh_#{e}"] = h[:"doh_#{e}"] },
-                  queries_per_doh_conn: h[:queries_per_doh_conn]
+                  queries_per_doh_conn: h[:queries_per_doh_conn],
+                  **ADOT_EVENTS.each_with_object({}) { |e, acc| acc[:"adot_#{e}"] = h[:"adot_#{e}"] },
+                  adot_encrypted_pct: h[:adot_encrypted_pct],
+                  queries_per_adot_conn: h[:queries_per_adot_conn]
                 }
               end,
               by_engine: data[:by_engine],
@@ -474,6 +513,15 @@ module Carbuncle
                 dh[:queries_per_doh_conn] ? format("%.1f", dh[:queries_per_doh_conn]) : "-",
                 dh[:doh_listener_handshake_fail],
                 dh[:doh_listener_conn_refused].to_i.zero? ? "" : format("  REFUSED %d", dh[:doh_listener_conn_refused])
+              )
+            end
+            ad = p[:adot]
+            if ad && ADOT_EVENTS.any? { |e| ad[:"adot_#{e}"].to_i > 0 }
+              lines << format(
+                "ADoT:        encrypted %d / cleartext %d (%s)  handshakes %d ok / %d fail  new %d  fallback %d  %s q/conn",
+                ad[:adot_sent_encrypted], ad[:adot_sent_cleartext], pct(ad[:adot_encrypted_pct]),
+                ad[:adot_handshake_ok], ad[:adot_handshake_fail], ad[:adot_probe_ok], ad[:adot_fallback],
+                ad[:queries_per_adot_conn] ? format("%.1f", ad[:queries_per_adot_conn]) : "-"
               )
             end
             lines << "Avg latency: #{latency(p[:avg_latency_ms])}"
@@ -530,6 +578,13 @@ module Carbuncle
             return nil if d.nil?
             DOH_EVENTS.each_with_object({}) { |e, acc| acc[e.to_sym] = d[:"doh_#{e}"] }
               .merge(queries_per_conn: d[:queries_per_doh_conn])
+          end
+
+          # And for ADoT (ADoT spec §6.5).
+          def adot_json(d)
+            return nil if d.nil?
+            ADOT_EVENTS.each_with_object({}) { |e, acc| acc[e.to_sym] = d[:"adot_#{e}"] }
+              .merge(encrypted_pct: d[:adot_encrypted_pct], queries_per_conn: d[:queries_per_adot_conn])
           end
 
           # Period DNSSEC counts as a nested JSON object with unprefixed keys
