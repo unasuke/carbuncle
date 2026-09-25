@@ -1,0 +1,37 @@
+module Carbuncle
+  module Resolver
+    module Pure
+      module Adot
+        STATUSES: Array[Symbol]
+
+        class Record
+          attr_reader status: Symbol?
+          attr_reader initiated: Integer?
+          attr_reader completed: Integer?
+          attr_reader last_response: Integer?
+
+          def self.new: (status: Symbol?, initiated: Integer?, completed: Integer?, last_response: Integer?) -> Record
+          def with: (?status: Symbol?, ?initiated: Integer?, ?completed: Integer?, ?last_response: Integer?) -> Record
+        end
+
+        EMPTY: Record
+
+        class Params
+          attr_reader persistence_ms: Integer
+          attr_reader damping_ms: Integer
+
+          def self.new: (persistence_ms: Integer, damping_ms: Integer) -> Params
+        end
+
+        def self.decide: (Record record, now: Integer, params: Params, established: bool) -> Symbol
+        def self.initiated: (Record record, now: Integer) -> Record
+        def self.handshake_ok: (Record record, now: Integer) -> Record
+        def self.handshake_failed: (Record record, now: Integer) -> Record
+        def self.timed_out: (Record record, now: Integer) -> Record
+        def self.transport_failed: (Record record, now: Integer) -> Record
+        def self.response_received: (Record record, now: Integer) -> Record
+        def self.response_matches?: (String query_packet, String? response_bytes) -> bool
+      end
+    end
+  end
+end

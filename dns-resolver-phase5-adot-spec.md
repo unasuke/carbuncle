@@ -766,7 +766,7 @@ design doc §9.3 (攻撃面) に追記する。
 - [x] 1. `Engines::Fiber::DotPool` 切り出し (`Result` を返す、イベントは呼び出し側)
 - [x] 1. EOF / timeout の区別とプール接続の EOF 再試行 + `dot_handshake_timeout_ms` 配線
 - [x] 1. `test/engines/fiber/test_dot_pool.rb` + forwarder 回帰 + ADR-045 訂正ノート
-- [ ] 2. `Pure::Adot` (`decide` + 遷移 + `response_matches?`) + RBS + `test/pure/adot/`
+- [x] 2. `Pure::Adot` (`decide` + 遷移 + `response_matches?`) + RBS + `test/pure/adot/`
 - [ ] 3. `upstream.adot.{enabled,state_path}` + limits 10 キー + `sig/` + fail fast 2 種
 - [ ] 4. `Engines::Fiber::Adot` + `:query_ns` 配線 + probe 待ち行列 + 接続上限
 - [ ] 4. `Engines::Fiber::AdotStateStore` + `test_adot_state_store.rb`
@@ -810,3 +810,7 @@ design doc §9.3 (攻撃面) に追記する。
   `:eof` として扱う (相手が閉じた接続への書き込みは読み取りより先に失敗するため)。
   `StubDotServer#close_connections` を追加。Ractor / SyncDriver の `dot_handshake_timeout_ms`
   未配線は spec の範囲外なので残した (ADR-045 の訂正ノートに記載)。
+- 2026-09-25: step 1 コミット (a606049)。step 2 完了。`Pure::Adot` を §4.1 どおり実装
+  (`decide` の判定 2〜6 は private の `fresh_success?` / `may_initiate?`)。
+  `transport_failed` は `completed` も更新する — damping を「最後の失敗」から数えるため
+  (§4.6.6 は `completed` に触れないが、触れないと元のハンドシェイク時刻から数えることになる)。
