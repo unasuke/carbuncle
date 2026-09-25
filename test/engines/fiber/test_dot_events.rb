@@ -7,9 +7,9 @@ require "async"
 
 # Phase 5 DoT observability (ADR-044/047). FiberEngine up-path counterpart to
 # test_dot_events.rb (Ractor): the pooled DoT transport (Iterator#tls_send_recv
-# → #dot_open) must emit iterator.dot_handshake_ok/fail through @engine.log
+# → DotPool#query) must emit iterator.dot_handshake_ok/fail through @engine.log
 # instead of silently returning nil. A tiny fake engine records log calls; the
-# transport runs under a real Async reactor (dot_open yields cooperatively).
+# transport runs under a real Async reactor (the pool yields cooperatively).
 class TestFiberDotEvents < Minitest::Test
   W = Carbuncle::Resolver::Pure::Wire
   S = Carbuncle::Resolver::Shared
@@ -54,7 +54,7 @@ class TestFiberDotEvents < Minitest::Test
     engine = FakeEngine.new(S::LIMITS_V0, [fwd])
     iter = F::Iterator.new(engine: engine)
     result = :unset
-    Async { result = iter.send(:tls_send_recv, fwd, "\x00\x00", 300) }
+    Async { result = iter.send(:tls_send_recv, fwd, "\x00\x00") }
     assert_nil result
     fail_log = engine.logs.find { |l| l[1] == "iterator.dot_handshake_fail" }
     refute_nil fail_log, "expected iterator.dot_handshake_fail; saw #{engine.logs.map { |l| l[1] }.inspect}"
@@ -71,7 +71,7 @@ class TestFiberDotEvents < Minitest::Test
     iter = F::Iterator.new(engine: engine)
     packet = W.encode(WireBuilder.query(qname: "example.com.", qtype: W::TYPE[:A]))
     result = :unset
-    Async { result = iter.send(:tls_send_recv, fwd, packet, 2000) }
+    Async { result = iter.send(:tls_send_recv, fwd, packet) }
     refute_nil result
     ok_log = engine.logs.find { |l| l[1] == "iterator.dot_handshake_ok" }
     refute_nil ok_log, "expected iterator.dot_handshake_ok; saw #{engine.logs.map { |l| l[1] }.inspect}"

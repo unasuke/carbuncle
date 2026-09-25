@@ -1931,6 +1931,8 @@ coalescing のメカニズムは Ractor (中央 Ractor) と Fiber (`Async::Condi
 
 **関連**: `Shared::Tls`、各エンジンの `tls_send_recv`、`Shared::Limits` の `dot_handshake_timeout_ms`/`dot_idle_timeout_ms`/`dot_max_conns_per_upstream` 他。**Ractor 注意点**: `OpenSSL::Digest::SHA256.digest` は非共有 Proc で子 Ractor で raise するため `Shared::Tls.verify_spki` は `OpenSSL::Digest.new("SHA256")` を使う (`X509::Certificate#public_key`/`to_der`・SSL handshake・`verify_certificate_identity` は Ractor 安全)。
 
+**2026-09-25 訂正 (Fiber)**: 実装には 2 つの誤りがあった。(1) 応答の読み取り (`ssl_read_n`) が **EOF と timeout をどちらも `nil`** で返していたため、プールに残したアイドル接続を上流が閉じていると、次のクエリはその接続で EOF を読み、「クエリ失敗」として次の forwarder へ移っていた。本来は張り直せば済む。(2) `dot_handshake_timeout_ms` は Limits に定義されていたが**どこからも読まれておらず**、ハンドシェイクは実際には `upstream_timeout_ms` (1500) で打ち切られていた。ADoT spec (RFC 9539) の準備で `Engines::Fiber::DotPool` にプールを切り出す際に両方を直した: 読み取り結果を `:eof` / `:timeout` で区別し、**プールから取った接続の EOF は新しい接続で 1 回だけやり直す** (新しい接続での EOF は失敗)。connect + ハンドシェイクは `dot_handshake_timeout_ms`、クエリの読み書きは `upstream_timeout_ms` で縛る。`DotPool#query` は `Result` を返し、イベントとカウンタは呼び出し側が出す (発火するイベント名と payload は従来どおり)。Ractor / SyncDriver は毎クエリ新規接続なので (1) の影響は無く、(2) は未修正のまま (`upstream_timeout_ms` で縛る)。
+
 ### ADR-046: DoT 上流の TLS 認証プロファイル (Strict / Opportunistic)
 
 **背景**: RFC 7858 §4.2 は authentication domain name (SNI + 証明書検証) と SPKI pinset の 2 種の認証を規定。盗聴対策が目的なので TLS 失敗時の平文フォールバックは不可。

@@ -1,0 +1,261 @@
+# frozen_string_literal: true
+
+require "socket"
+require "openssl"
+require "async/semaphore"
+
+module Carbuncle
+  module Resolver
+    module Engines
+      module Fiber
+        # Pooled upstream DoT connections for the FiberEngine, keyed by
+        # (address, port). Used by forwarding (ADR-045) and by opportunistic DoT
+        # to authoritatives (ADoT spec §4.2), each with its own instance.
+        #
+        # One in-flight query per connection; up to `max_conns_per_key`
+        # connections per key, guarded by an Async::Semaphore (a caller waits
+        # when all are busy). Idle connections expire after `idle_timeout_ms`.
+        #
+        # The pool knows nothing about event names or counters: `query` returns
+        # a Result and the caller logs / counts from it.
+        class DotPool
+          TLS = Carbuncle::Resolver::Shared::Tls
+
+          # kind:
+          #   :ok                — bytes holds the response payload (not checked)
+          #   :connect_refused   — ECONNREFUSED
+          #   :connect_timeout   — connect timed out, or any other connect error
+          #   :handshake_timeout — TLS handshake did not finish before the deadline
+          #   :handshake         — TLS handshake failed
+          #   :verify            — verify_peer! failed (strict forwarders only)
+          #   :timeout           — write / read did not finish before the deadline
+          #   :eof               — peer closed the connection
+          #   :no_capacity       — may_open said no, so no connection was opened
+          # new_connection: whether this call completed a new handshake;
+          # handshake_ms / tls_version / cipher describe that handshake.
+          Result = Data.define(:kind, :bytes, :error, :new_connection, :handshake_ms, :tls_version, :cipher) do
+            def self.failure(kind, error: nil, handshake: nil)
+              new(kind: kind, bytes: nil, error: error, new_connection: !handshake.nil?,
+                handshake_ms: handshake&.fetch(:ms), tls_version: handshake&.fetch(:tls_version),
+                cipher: handshake&.fetch(:cipher))
+            end
+
+            def ok?
+              kind == :ok
+            end
+          end
+
+          def initialize(max_conns_per_key:, idle_timeout_ms:)
+            @max_conns_per_key = max_conns_per_key
+            @idle_timeout_ms = idle_timeout_ms
+            @sems = {}      # key => Async::Semaphore
+            @idle = {}      # key => Array<[ssl, last_used_monotonic]>
+            @contexts = {}  # key => OpenSSL::SSL::SSLContext (built once)
+            @open = 0       # connections that exist, idle or in use
+          end
+
+          # Connections that currently exist (idle + in use).
+          attr_reader :open
+
+          # Send `packet` over a pooled connection to `forwarder` (anything
+          # answering address / port / profile / auth_name / spki_pins /
+          # ca_file) and return a Result. A pooled connection that turns out
+          # to have been closed by the peer is replaced by a fresh one once;
+          # only a fresh connection's EOF is reported as :eof.
+          #
+          # `may_open` is consulted before opening a new connection; returning
+          # false yields :no_capacity.
+          def query(forwarder, packet, handshake_timeout_ms:, query_timeout_ms:, may_open: nil)
+            key = key_for(forwarder.address, forwarder.port)
+            sem = (@sems[key] ||= Async::Semaphore.new(@max_conns_per_key))
+            sem.acquire do
+              if (ssl = take_idle(key))
+                result = exchange(ssl, packet, query_timeout_ms, handshake: nil)
+                next finish(key, ssl, result) unless result.kind == :eof
+                close_ssl(ssl) # closed by the peer while idle: retry once on a fresh one
+              end
+              next Result.failure(:no_capacity) if may_open && !may_open.call
+              ssl, handshake, failure = open_connection(forwarder, handshake_timeout_ms)
+              next failure if failure
+              finish(key, ssl, exchange(ssl, packet, query_timeout_ms, handshake: handshake))
+            end
+          end
+
+          # Whether any connection to (address, port) exists, idle or in use.
+          def established?(address, port)
+            key = key_for(address, port)
+            busy = @sems[key]&.count.to_i
+            busy.positive? || live_idle?(key)
+          end
+
+          # Close the idle connection that has been idle longest, across all
+          # keys. Returns [address, port, idle_ms] or nil when nothing is idle.
+          def evict_oldest_idle
+            oldest = nil
+            @idle.each do |key, list|
+              list.each_with_index do |(_, last), i|
+                oldest = [key, i, last] if oldest.nil? || last < oldest[2]
+              end
+            end
+            return nil if oldest.nil?
+            key, i, last = oldest
+            ssl, = @idle[key].delete_at(i)
+            close_ssl(ssl)
+            [key[0], key[1], ((monotonic - last) * 1000).round]
+          end
+
+          def close_all
+            @idle.each_value { |list| list.each { |ssl, _| close_ssl(ssl) } }
+            @idle.clear
+          end
+
+          private
+
+          def key_for(address, port)
+            [address.to_s, port]
+          end
+
+          def finish(key, ssl, result)
+            result.ok? ? stash_idle(key, ssl) : close_ssl(ssl)
+            result
+          end
+
+          def exchange(ssl, packet, timeout_ms, handshake:)
+            deadline = monotonic + (timeout_ms / 1000.0)
+            ssl.write([packet.bytesize].pack("n") + packet)
+            len = ssl_read_n(ssl, 2, deadline)
+            bytes = len.is_a?(String) ? ssl_read_n(ssl, len.unpack1("n"), deadline) : len
+            return Result.failure(bytes, handshake: handshake) if bytes.is_a?(Symbol)
+            Result.new(kind: :ok, bytes: bytes, error: nil, new_connection: !handshake.nil?,
+              handshake_ms: handshake&.fetch(:ms), tls_version: handshake&.fetch(:tls_version),
+              cipher: handshake&.fetch(:cipher))
+          rescue Errno::EPIPE, Errno::ECONNRESET, IOError, OpenSSL::SSL::SSLError => e
+            # A write or read on a socket the peer has closed or reset.
+            Result.failure(:eof, error: e, handshake: handshake)
+          rescue => e
+            Result.failure(:timeout, error: e, handshake: handshake)
+          end
+
+          # Open + handshake cooperatively (connect_nonblock yields to the
+          # reactor). connect and handshake share one deadline.
+          # @return [Array(ssl, handshake_info, nil)] or [nil, nil, Result]
+          def open_connection(forwarder, timeout_ms)
+            started = monotonic
+            deadline = started + (timeout_ms / 1000.0)
+            sock = begin
+              Socket.tcp(forwarder.address.to_s, forwarder.port, connect_timeout: timeout_ms / 1000.0)
+            rescue Errno::ECONNREFUSED => e
+              return [nil, nil, Result.failure(:connect_refused, error: e)]
+            rescue => e
+              return [nil, nil, Result.failure(:connect_timeout, error: e)]
+            end
+            @open += 1
+            ssl = OpenSSL::SSL::SSLSocket.new(sock, context_for(forwarder))
+            ssl.sync_close = true
+            ssl.hostname = forwarder.auth_name if forwarder.auth_name
+            begin
+              ssl.connect_nonblock
+            rescue IO::WaitReadable
+              r = deadline - monotonic
+              return abandon(ssl, :handshake_timeout, nil) if r <= 0 || !sock.wait_readable(r)
+              retry
+            rescue IO::WaitWritable
+              r = deadline - monotonic
+              return abandon(ssl, :handshake_timeout, nil) if r <= 0 || !sock.wait_writable(r)
+              retry
+            rescue => e
+              return abandon(ssl, :handshake, e)
+            end
+            begin
+              TLS.verify_peer!(ssl, profile: forwarder.profile, auth_name: forwarder.auth_name, spki_pins: forwarder.spki_pins)
+            rescue => e
+              return abandon(ssl, :verify, e)
+            end
+            info = {ms: ((monotonic - started) * 1000).round, tls_version: ssl.ssl_version, cipher: ssl.cipher&.first}
+            [ssl, info, nil]
+          end
+
+          def abandon(ssl, kind, error)
+            close_ssl(ssl)
+            [nil, nil, Result.failure(kind, error: error)]
+          end
+
+          def context_for(forwarder)
+            @contexts[key_for(forwarder.address, forwarder.port)] ||= TLS.build_client_context(
+              profile: forwarder.profile, auth_name: forwarder.auth_name,
+              spki_pins: forwarder.spki_pins, ca_file: forwarder.ca_file
+            )
+          end
+
+          # Take a live, non-expired idle connection for `key`, closing any that
+          # are dead or past idle_timeout_ms.
+          def take_idle(key)
+            list = @idle[key]
+            return nil if list.nil? || list.empty?
+            now = monotonic
+            while (pair = list.shift)
+              ssl, last = pair
+              if dead?(ssl) || (now - last) * 1000.0 > @idle_timeout_ms
+                close_ssl(ssl)
+                next
+              end
+              return ssl
+            end
+            nil
+          end
+
+          def live_idle?(key)
+            list = @idle[key]
+            return false if list.nil?
+            now = monotonic
+            list.any? { |ssl, last| !dead?(ssl) && (now - last) * 1000.0 <= @idle_timeout_ms }
+          end
+
+          def stash_idle(key, ssl)
+            return close_ssl(ssl) if dead?(ssl)
+            (@idle[key] ||= []) << [ssl, monotonic]
+          end
+
+          def dead?(ssl)
+            ssl.nil? || (ssl.respond_to?(:closed?) && ssl.closed?)
+          end
+
+          def close_ssl(ssl)
+            return if ssl.nil? || ssl.closed?
+            @open -= 1
+            ssl.close
+          rescue
+            nil
+          end
+
+          # Cooperative exact-n read from an SSLSocket. Returns the bytes, or
+          # :eof when the peer closed first, or :timeout past the deadline.
+          def ssl_read_n(ssl, n, deadline)
+            buf = +""
+            io = ssl.to_io
+            while buf.bytesize < n
+              chunk = ssl.read_nonblock(n - buf.bytesize, exception: false)
+              case chunk
+              when nil
+                return :eof
+              when :wait_readable
+                r = deadline - monotonic
+                return :timeout if r <= 0 || !io.wait_readable(r)
+              when :wait_writable
+                r = deadline - monotonic
+                return :timeout if r <= 0 || !io.wait_writable(r)
+              else
+                buf << chunk
+              end
+            end
+            buf
+          end
+
+          def monotonic
+            Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          end
+        end
+      end
+    end
+  end
+end

@@ -37,13 +37,13 @@ module Carbuncle
 
           def initialize(engine:)
             @engine = engine
-            # Phase 5 DoT connection pool (per (address, port)); shared across the
-            # per-connection query fibers, guarded by an Async::Semaphore so at
-            # most dot_max_conns_per_upstream connections exist and each carries
-            # one in-flight query at a time (no pipelining in v1). ADR-045.
-            @dot_sems = {}      # key => Async::Semaphore
-            @dot_idle = {}      # key => Array<[ssl, last_used_monotonic]>
-            @dot_contexts = {}  # key => OpenSSL::SSL::SSLContext (built once)
+            # Phase 5 DoT forwarding connection pool, shared across the
+            # per-connection query fibers. ADR-045.
+            limits = engine.limits
+            @dot_pool = DotPool.new(
+              max_conns_per_key: limits.dot_max_conns_per_upstream,
+              idle_timeout_ms: limits.dot_idle_timeout_ms
+            )
           end
 
           # @param query [Pure::Wire::Message] decoded client query
@@ -285,7 +285,7 @@ module Carbuncle
               @engine.incr(:cache_misses)
               fp = FP.resolve(
                 forwarders: @engine.forwarders, client_query: query, dnssec: @engine.dnssec_enabled?,
-                send_recv: ->(fwd, packet) { tls_send_recv(fwd, packet, @engine.limits.upstream_timeout_ms) }
+                send_recv: ->(fwd, packet) { tls_send_recv(fwd, packet) }
               )
               if fp.nil?
                 @engine.incr(:queries_servfail)
@@ -315,27 +315,27 @@ module Carbuncle
 
           # Send `packet` to a DoT forwarder over a pooled TLS connection and
           # return the framed response payload (length prefix stripped), or nil on
-          # any failure so ForwarderPool moves to the next forwarder. One in-flight
-          # query per connection; up to dot_max_conns_per_upstream connections per
-          # (address, port), guarded by an Async::Semaphore. ADR-045.
-          def tls_send_recv(forwarder, packet, timeout_ms)
-            key = dot_key(forwarder)
-            sem = (@dot_sems[key] ||= Async::Semaphore.new(@engine.limits.dot_max_conns_per_upstream))
-            sem.acquire do
-              ssl = take_idle(key) || dot_open(forwarder, timeout_ms)
-              next nil if ssl.nil?
-              keep = false
-              begin
-                bytes = dot_query(ssl, packet, timeout_ms)
-                dot_query_fail_event(forwarder, nil) if bytes.nil?
-                keep = !bytes.nil?
-                bytes
-              rescue => e
-                dot_query_fail_event(forwarder, e)
-                nil
-              ensure
-                keep ? stash_idle(key, ssl) : close_ssl(ssl)
-              end
+          # any failure so ForwarderPool moves to the next forwarder. ADR-045.
+          # The handshake is bounded by dot_handshake_timeout_ms, the exchange by
+          # upstream_timeout_ms.
+          def tls_send_recv(forwarder, packet)
+            limits = @engine.limits
+            result = @dot_pool.query(forwarder, packet,
+              handshake_timeout_ms: limits.dot_handshake_timeout_ms,
+              query_timeout_ms: limits.upstream_timeout_ms)
+            dot_handshake_ok_event(forwarder, result) if result.new_connection
+            case result.kind
+            when :ok
+              result.bytes
+            when :connect_refused, :connect_timeout
+              dot_handshake_fail_event(forwarder, "connect", result.error)
+              nil
+            when :handshake, :handshake_timeout, :verify
+              dot_handshake_fail_event(forwarder, result.kind.to_s, result.error)
+              nil
+            else
+              dot_query_fail_event(forwarder, result.error)
+              nil
             end
           end
 
@@ -344,11 +344,11 @@ module Carbuncle
           # upstream just yields nil and ForwarderPool moves on), leaving no way
           # to tell why forwarding degraded in production. These emit structured
           # events at the moment of failure; success is debug-only.
-          def dot_handshake_ok_event(forwarder, ssl)
+          def dot_handshake_ok_event(forwarder, result)
             @engine.observe_dot("iterator_handshake_ok")
             @engine.log(:debug, "iterator.dot_handshake_ok",
               forwarder_addr: forwarder.address, port: forwarder.port,
-              tls_version: ssl.ssl_version, cipher: ssl.cipher&.first, profile: forwarder.profile)
+              tls_version: result.tls_version, cipher: result.cipher, profile: forwarder.profile)
           end
 
           def dot_handshake_fail_event(forwarder, reason, error)
@@ -376,137 +376,6 @@ module Carbuncle
           def dot_all_failed_event
             @engine.observe_dot("iterator_all_failed")
             @engine.log(:warn, "iterator.dot_all_failed", forwarders_tried: @engine.forwarders.size)
-          end
-
-          def dot_key(forwarder)
-            [forwarder.address, forwarder.port]
-          end
-
-          def dot_context(forwarder)
-            @dot_contexts[dot_key(forwarder)] ||= TLS.build_client_context(
-              profile: forwarder.profile, auth_name: forwarder.auth_name,
-              spki_pins: forwarder.spki_pins, ca_file: forwarder.ca_file
-            )
-          end
-
-          # Take a live, non-expired idle connection for `key`, discarding any that
-          # are closed or past dot_idle_timeout_ms.
-          def take_idle(key)
-            list = @dot_idle[key]
-            return nil if list.nil? || list.empty?
-            idle_ms = @engine.limits.dot_idle_timeout_ms
-            now = monotonic
-            while (pair = list.shift)
-              ssl, last = pair
-              if ssl_dead?(ssl) || (now - last) * 1000.0 > idle_ms
-                close_ssl(ssl)
-                next
-              end
-              return ssl
-            end
-            nil
-          end
-
-          def stash_idle(key, ssl)
-            return close_ssl(ssl) if ssl_dead?(ssl)
-            (@dot_idle[key] ||= []) << [ssl, monotonic]
-          end
-
-          def ssl_dead?(ssl)
-            ssl.nil? || (ssl.respond_to?(:closed?) && ssl.closed?)
-          end
-
-          def close_ssl(ssl)
-            ssl&.close
-          rescue
-            nil
-          end
-
-          # Open + handshake a DoT connection cooperatively (connect_nonblock loop
-          # yields to the reactor). Returns the verified SSLSocket or nil.
-          def dot_open(forwarder, timeout_ms)
-            deadline = monotonic + (timeout_ms / 1000.0)
-            ctx = dot_context(forwarder)
-            sock = begin
-              Socket.tcp(forwarder.address, forwarder.port, connect_timeout: timeout_ms / 1000.0)
-            rescue => e
-              dot_handshake_fail_event(forwarder, "connect", e)
-              return nil
-            end
-            ssl = OpenSSL::SSL::SSLSocket.new(sock, ctx)
-            ssl.sync_close = true
-            ssl.hostname = forwarder.auth_name if forwarder.auth_name
-            begin
-              ssl.connect_nonblock
-            rescue IO::WaitReadable
-              r = deadline - monotonic
-              return dot_handshake_timeout(forwarder, ssl, sock) if r <= 0 || !sock.wait_readable(r)
-              retry
-            rescue IO::WaitWritable
-              r = deadline - monotonic
-              return dot_handshake_timeout(forwarder, ssl, sock) if r <= 0 || !sock.wait_writable(r)
-              retry
-            rescue => e
-              dot_handshake_fail_event(forwarder, "handshake", e)
-              return close_and_nil(ssl, sock)
-            end
-            begin
-              TLS.verify_peer!(ssl, profile: forwarder.profile, auth_name: forwarder.auth_name, spki_pins: forwarder.spki_pins)
-            rescue => e
-              dot_handshake_fail_event(forwarder, "verify", e)
-              return close_and_nil(ssl, sock)
-            end
-            dot_handshake_ok_event(forwarder, ssl)
-            ssl
-          end
-
-          def dot_handshake_timeout(forwarder, ssl, sock)
-            dot_handshake_fail_event(forwarder, "handshake_timeout", nil)
-            close_and_nil(ssl, sock)
-          end
-
-          def close_and_nil(ssl, sock)
-            if ssl
-              close_ssl(ssl)
-            elsif sock
-              begin
-                sock.close
-              rescue
-                nil
-              end
-            end
-            nil
-          end
-
-          def dot_query(ssl, packet, timeout_ms)
-            deadline = monotonic + (timeout_ms / 1000.0)
-            ssl.write([packet.bytesize].pack("n") + packet)
-            len = ssl_read_n(ssl, 2, deadline)
-            return nil unless len
-            ssl_read_n(ssl, len.unpack1("n"), deadline)
-          end
-
-          # Cooperative exact-n read from an SSLSocket: yields to the reactor via
-          # the underlying IO between partial reads. Returns nil on EOF/timeout.
-          def ssl_read_n(ssl, n, deadline)
-            buf = +""
-            io = ssl.to_io
-            while buf.bytesize < n
-              chunk = ssl.read_nonblock(n - buf.bytesize, exception: false)
-              case chunk
-              when nil
-                return nil
-              when :wait_readable
-                r = deadline - monotonic
-                return nil if r <= 0 || !io.wait_readable(r)
-              when :wait_writable
-                r = deadline - monotonic
-                return nil if r <= 0 || !io.wait_writable(r)
-              else
-                buf << chunk
-              end
-            end
-            buf
           end
 
           def unwrap_addr(addr)

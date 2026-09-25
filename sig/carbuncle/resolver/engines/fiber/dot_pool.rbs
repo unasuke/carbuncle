@@ -1,0 +1,31 @@
+module Carbuncle
+  module Resolver
+    module Engines
+      module Fiber
+        class DotPool
+          class Result
+            attr_reader kind: Symbol
+            attr_reader bytes: String?
+            attr_reader error: Exception?
+            attr_reader new_connection: bool
+            attr_reader handshake_ms: Integer?
+            attr_reader tls_version: String?
+            attr_reader cipher: String?
+
+            def self.new: (kind: Symbol, bytes: String?, error: Exception?, new_connection: bool, handshake_ms: Integer?, tls_version: String?, cipher: String?) -> Result
+            def self.failure: (Symbol kind, ?error: Exception?, ?handshake: Hash[Symbol, untyped]?) -> Result
+            def ok?: () -> bool
+          end
+
+          attr_reader open: Integer
+
+          def initialize: (max_conns_per_key: Integer, idle_timeout_ms: Integer) -> void
+          def query: (untyped forwarder, String packet, handshake_timeout_ms: Integer, query_timeout_ms: Integer, ?may_open: (^() -> bool)?) -> Result
+          def established?: (untyped address, Integer port) -> bool
+          def evict_oldest_idle: () -> [String, Integer, Integer]?
+          def close_all: () -> void
+        end
+      end
+    end
+  end
+end

@@ -25,12 +25,24 @@ class StubDotServer
     @port = @server.addr[1]
     @queries = []
     @connections = 0
+    @live = []
     @mutex = Mutex.new
     @thread = Thread.new { serve_loop }
   end
 
   def connection_count
     @mutex.synchronize { @connections }
+  end
+
+  # Close every connection the server holds open, as a server does when it
+  # drops idle clients. The client's pooled connection then reads EOF.
+  def close_connections
+    live = @mutex.synchronize { @live.dup.tap { @live.clear } }
+    live.each do |ssl|
+      ssl.close
+    rescue
+      nil
+    end
   end
 
   def stop
@@ -57,6 +69,7 @@ class StubDotServer
     ssl = OpenSSL::SSL::SSLSocket.new(conn, @ctx)
     ssl.sync_close = true
     ssl.accept
+    @mutex.synchronize { @live << ssl }
     loop do
       len = read_n(ssl, 2)
       break if len.nil?

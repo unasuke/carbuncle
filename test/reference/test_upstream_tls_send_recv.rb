@@ -61,7 +61,7 @@ class TestUpstreamTlsSendRecv < Minitest::Test
     out = nil
     Async do
       iter = FI.new(engine: EngineStub.new(S::LIMITS_V0))
-      out = iter.send(:tls_send_recv, fwd, packet, 2000)
+      out = iter.send(:tls_send_recv, fwd, packet)
     end
     out
   end

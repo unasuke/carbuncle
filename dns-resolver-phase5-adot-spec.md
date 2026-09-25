@@ -757,15 +757,15 @@ design doc §9.3 (攻撃面) に追記する。
 
 ## Current Status
 
-**Interview complete — 実装着手可能。** 実装者は作業しながらこの節を必ず更新すること
+**Implementation in progress.** 実装者は作業しながらこの節を必ず更新すること
 (Implementors MUST keep this section updated as they work)。
 
 ### Checklist
 
-- [ ] 0. stale docs: `control/schema/v1.sql` に `dot_*` / `doh_*`、`docs/dot.md:289` を修正
-- [ ] 1. `Engines::Fiber::DotPool` 切り出し (`Result` を返す、イベントは呼び出し側)
-- [ ] 1. EOF / timeout の区別とプール接続の EOF 再試行 + `dot_handshake_timeout_ms` 配線
-- [ ] 1. `test/engines/fiber/test_dot_pool.rb` + forwarder 回帰 + ADR-045 訂正ノート
+- [x] 0. stale docs: `control/schema/v1.sql` に `dot_*` / `doh_*`、`docs/dot.md:289` を修正
+- [x] 1. `Engines::Fiber::DotPool` 切り出し (`Result` を返す、イベントは呼び出し側)
+- [x] 1. EOF / timeout の区別とプール接続の EOF 再試行 + `dot_handshake_timeout_ms` 配線
+- [x] 1. `test/engines/fiber/test_dot_pool.rb` + forwarder 回帰 + ADR-045 訂正ノート
 - [ ] 2. `Pure::Adot` (`decide` + 遷移 + `response_matches?`) + RBS + `test/pure/adot/`
 - [ ] 3. `upstream.adot.{enabled,state_path}` + limits 10 キー + `sig/` + fail fast 2 種
 - [ ] 4. `Engines::Fiber::Adot` + `:query_ns` 配線 + probe 待ち行列 + 接続上限
@@ -802,3 +802,11 @@ design doc §9.3 (攻撃面) に追記する。
   `docs/adot.md` の範囲、`decide` API、Knot テスト、LRU 攻撃の受容を確定。
 - 2026-09-24: batch 10。`decide` の判定 5 の補正、limits 既定値、control plane 7 項目を
   確定。インタビュー完了。
+- 2026-09-25: step 0 完了 (25b6f4e)。`v1.sql` に `dot_*` / `doh_*` 12 列、`docs/dot.md` の
+  「未実装」を訂正。
+- 2026-09-25: step 1 完了。`Engines::Fiber::DotPool` を切り出し、`Result` に spec の 6 欄に
+  加えて `cipher` を持たせた (forwarder の `iterator.dot_handshake_ok` の payload を
+  変えないため)。書き込み時の `EPIPE` / `ECONNRESET` / `IOError` / `SSLError` も
+  `:eof` として扱う (相手が閉じた接続への書き込みは読み取りより先に失敗するため)。
+  `StubDotServer#close_connections` を追加。Ractor / SyncDriver の `dot_handshake_timeout_ms`
+  未配線は spec の範囲外なので残した (ADR-045 の訂正ノートに記載)。
