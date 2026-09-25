@@ -768,12 +768,12 @@ design doc §9.3 (攻撃面) に追記する。
 - [x] 1. `test/engines/fiber/test_dot_pool.rb` + forwarder 回帰 + ADR-045 訂正ノート
 - [x] 2. `Pure::Adot` (`decide` + 遷移 + `response_matches?`) + RBS + `test/pure/adot/`
 - [x] 3. `upstream.adot.{enabled,state_path}` + limits 10 キー + `sig/` + fail fast 2 種
-- [ ] 4. `Engines::Fiber::Adot` + `:query_ns` 配線 + probe 待ち行列 + 接続上限
-- [ ] 4. `Engines::Fiber::AdotStateStore` + `test_adot_state_store.rb`
-- [ ] 4. `StubAuthoritative` の DoT モード (§7.2)
-- [ ] 4. E2E `test/engines/fiber/test_adot_e2e.rb` (§7.3 の 16 項目)
-- [ ] 4. conformance 1 系統 + `test_knot_adot.rb` (cznic/knot:3.4 の DoT 対応を最初に確認)
-- [ ] 5. JSON イベント (§6.4)
+- [x] 4. `Engines::Fiber::Adot` + `:query_ns` 配線 + probe 待ち行列 + 接続上限
+- [x] 4. `Engines::Fiber::AdotStateStore` + `test_adot_state_store.rb`
+- [x] 4. `StubAuthoritative` の DoT モード (§7.2)
+- [x] 4. E2E `test/engines/fiber/test_adot_e2e.rb` (§7.3 の 16 項目)
+- [x] 4. conformance 1 系統 + `test_knot_adot.rb` (cznic/knot:3.4 の DoT 対応を最初に確認)
+- [x] 5. JSON イベント (§6.4)
 - [ ] 5. `adot_*` 6 列 (`ADOT_EVENTS`、`migrate_adot_columns!`、`rollup_hour(extra_adot:)`、
       `observe_adot`)
 - [ ] 5. control plane 7 項目 + `control/openapi.yaml`
@@ -818,3 +818,34 @@ design doc §9.3 (攻撃面) に追記する。
   `Config::Upstream#adot` に追加 (既定 `Adot::DISABLED`、既存の `Upstream.new` 呼び出しは
   変更不要)。`enabled: false` や未指定なら engine / mode に関係なく通る。limits 10 キー。
   `test/shared/test_config_adot.rb`。
+- 2026-09-25: step 3 コミット (b7f2ea8)。step 4 完了。実装中の判断と発見:
+  - §6.4 の JSON イベントは `Fiber::Adot` と切り離せないので step 4 に含めた (step 5 は
+    `adot_*` 列・`observe_adot` の配線・control plane・summary)。`Adot` は
+    `@engine.observe_adot` を呼ぶが、engine 側の実装は step 5。
+  - `DotPool::Result` に `writes` (ワイヤに書いた回数) を追加。`adot_sent_encrypted` を
+    §6.5 の定義どおりに数えるため。
+  - `DotPool#established?` をセマフォ保持数からハンドシェイク済みの生きた接続数に変更。
+    保持数で見ると、probe がハンドシェイク中の時点で「確立済み」になり、前景が DoT のみに
+    切り替わっていた (E2E で 2 本目の接続として発覚)。
+  - connect 時の `ECONNRESET` も `:connect_refused` にした。待ち受けが SYN と accept の
+    間に閉じると RST が返る (component テストの flake で発覚)。
+  - probe のハンドシェイク完了後、応答の照合前に来た前景クエリは `established` として
+    DoT のみで送られる (§4.1 の判定 1 どおり)。`:handshake_only` のサーバではその前景
+    クエリが `adot_connect_timeout_ms` ではなく `upstream_timeout_ms` 待って Do53 に落ちる。
+  - テストで ADoT の宛先ポートを差し替えるため `Engine.new(config, adot_port_for:)` を追加。
+  - `AddrPort#to_s` は IP だけを返すので、状態表のキーが 127.0.0.1 で衝突する。テストは
+    `StubAuthoritative.new(host: "127.0.0.N")` でサーバごとに別のループバックアドレスを
+    使う。§7.3 の項目は engine 経由の `test_adot_e2e.rb` (3 本: probe → DoT のみ、状態
+    ファイルで再起動、無効時) と、`Fiber::Adot` を直接叩く `test_adot.rb` (13 本) に分けた。
+    stub には §7.2 の 4 モードに加えて `:bad_txid` を足した。
+  - Knot fixture に `listen-tls: 0.0.0.0@853` (ホスト 53853) を追加。Knot 3.4.10 は鍵・
+    証明書を指定しなければ自己署名を生成するので、イメージの更新は不要だった。
+    **既存の問題**: rootless podman ではこの fixture の署名付きゾーン (`.` / `com.` /
+    `example.com.`) が「DNSSEC, failed to initialize signing context (operation not
+    permitted)」で読み込めず、既存の `test_knot.rb` も失敗する。`test_knot_adot.rb` は
+    読み込める `unsigned.` ゾーンを引く。Knot DoT 相手に通過を確認済み。
+  - **既存の問題**: `bundle exec rake` をバックグラウンドで走らせると、テストがハングする
+    ことがある。原因は `test/fuzz/test_fuzz_{wire,iterative}.rb` で、標準入力が TTY で
+    なければ読み込み時に `$stdin.read` するため、閉じない標準入力 (エージェントの
+    バックグラウンド実行など) では永久に待つ。CLAUDE.md は「rake はバックグラウンドで」と
+    勧めているので、`bundle exec rake < /dev/null` で回避した。コードは直していない。

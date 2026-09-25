@@ -229,11 +229,12 @@ module Carbuncle
                   packet = action[2]
                   transport = action[3] || :udp
                   upstream_addr = unwrap_addr(addr).first.to_s
-                  bytes = if transport == :tcp
-                    @engine.incr(:queries_tcp_fallback)
-                    tcp_send_recv(addr, packet, limits.upstream_timeout_ms)
+                  bytes = if (adot = @engine.adot)
+                    # RFC 9539 (ADoT spec §6.1): DoT when the server is known to
+                    # take it, Do53 otherwise; nil only when Do53 failed too.
+                    adot.send_recv(addr, packet, transport) { |t| do53_send_recv(addr, packet, t) }
                   else
-                    udp_send_recv(addr, packet, limits.upstream_timeout_ms)
+                    do53_send_recv(addr, packet, transport)
                   end
                   state = I.apply_response(state, bytes, addr)
                 when :done
@@ -376,6 +377,16 @@ module Carbuncle
           def dot_all_failed_event
             @engine.observe_dot("iterator_all_failed")
             @engine.log(:warn, "iterator.dot_all_failed", forwarders_tried: @engine.forwarders.size)
+          end
+
+          def do53_send_recv(addr, packet, transport)
+            timeout_ms = @engine.limits.upstream_timeout_ms
+            if transport == :tcp
+              @engine.incr(:queries_tcp_fallback)
+              tcp_send_recv(addr, packet, timeout_ms)
+            else
+              udp_send_recv(addr, packet, timeout_ms)
+            end
           end
 
           def unwrap_addr(addr)

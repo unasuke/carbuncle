@@ -39,6 +39,7 @@ class TestFiberDotPool < Minitest::Test
     assert r1.new_connection
     assert_match(/\ATLSv1\./, r1.tls_version)
     assert_equal :ok, r2.kind
+    assert_equal 1, r2.writes
     refute r2.new_connection, "second query rides the pooled connection"
     assert_equal 1, stub.connection_count
     assert_equal 1, pool.open
@@ -57,6 +58,7 @@ class TestFiberDotPool < Minitest::Test
     assert_equal :ok, r1.kind
     assert_equal :ok, r2.kind, "EOF on the pooled connection must not be a failure"
     assert r2.new_connection
+    assert_equal 2, r2.writes, "written once on the dead connection, once on the fresh one"
     assert_equal 2, stub.connection_count
     assert_equal 1, pool.open
   end
@@ -75,6 +77,7 @@ class TestFiberDotPool < Minitest::Test
     Async { result = new_pool.query(fwd(closed_port), packet, handshake_timeout_ms: 500, query_timeout_ms: 500) }
     assert_equal :connect_refused, result.kind
     refute result.new_connection
+    assert_equal 0, result.writes
   end
 
   def test_connect_timeout

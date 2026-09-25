@@ -11,6 +11,7 @@ module Carbuncle
           attr_reader cache: Carbuncle::Resolver::Engines::Fiber::Cache?
           attr_reader telemetry: Carbuncle::Resolver::Engines::Fiber::Telemetry?
           attr_reader iterator: Carbuncle::Resolver::Engines::Fiber::Iterator?
+          attr_reader adot: Carbuncle::Resolver::Engines::Fiber::Adot?
 
           @config: untyped
           @counters: Hash[Symbol, Integer]
@@ -25,7 +26,8 @@ module Carbuncle
           @control: Carbuncle::Resolver::Engines::Fiber::ControlPlane?
           @sockets: Array[untyped]
 
-          def initialize: (untyped config) -> void
+          def initialize: (untyped config, ?adot_port_for: (^(untyped) -> Integer?)?) -> void
+          def adot_config: () -> Carbuncle::Resolver::Shared::Config::Adot?
           def start: () -> void
           def stop: () -> void
           def stats: () -> Hash[Symbol, untyped]
@@ -43,6 +45,7 @@ module Carbuncle
           def config_snapshot: () -> Hash[untyped, untyped]
 
           private
+          def build_adot: () -> Carbuncle::Resolver::Engines::Fiber::Adot?
           def build_listen_sockets: () -> void
           def build_listen_socket: (Symbol transport, String host, Integer port) -> untyped
           def should_refresh?: () -> bool

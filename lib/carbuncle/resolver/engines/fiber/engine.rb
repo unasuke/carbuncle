@@ -25,11 +25,15 @@ module Carbuncle
 
           DEFAULT_CACHE_SIZE = 100_000
 
-          attr_reader :config, :policy_snapshot, :cache, :telemetry
+          attr_reader :config, :policy_snapshot, :cache, :telemetry, :adot
 
-          def initialize(config)
-            super
+          # @param adot_port_for [#call, nil] test hook: where ADoT sends DoT
+          #   for a given upstream address (Fiber::Adot::DEFAULT_PORT_FOR if nil)
+          def initialize(config, adot_port_for: nil)
+            super(config)
             @config = config
+            @adot_port_for = adot_port_for
+            @adot = nil
             @counters = Hash.new(0)
             @stopped = false
             @started_at = nil
@@ -50,6 +54,7 @@ module Carbuncle
             @started_at_epoch_ms = (Time.now.to_f * 1000).to_i
             @logger = Carbuncle::Resolver::Shared::JsonLogger.new(level: log_level, component: "fiber")
             @cache = Cache.new(capacity: cache_size)
+            @adot = build_adot
             @iterator = Iterator.new(engine: self)
             @telemetry = Telemetry.new(db_path: telemetry_db_path, retention_days: telemetry_retention_days, engine_name: NAME)
             swept = @telemetry.start
@@ -76,6 +81,7 @@ module Carbuncle
                   port: spec[:port], path: spec[:path], tls: spec[:tls])
                 task.async { listener.run(task) }
               end
+              @adot&.start(task)
               task.async { @control.run(task) } if @control
               task.async { refresh_loop } if should_refresh?
               log(:info, "driver.started", engine: NAME, listener_count: @sockets.size + doh_listen_specs.size)
@@ -83,6 +89,9 @@ module Carbuncle
 
             log(:info, "driver.stopped", uptime_sec: monotonic - @started_at)
           ensure
+            # ADoT spec §6.3.1: probes are already cut short by now; save the
+            # state file, then close the pool.
+            @adot&.shutdown
             @telemetry&.stop
           end
 
@@ -101,6 +110,7 @@ module Carbuncle
             snap[:cache_size_estimated] = @cache ? @cache.size : 0
             snap[:engine] = NAME
             snap[:uptime_sec] = @started_at ? (monotonic - @started_at) : 0.0
+            snap.merge!(@adot.stats) if @adot
             snap
           end
 
@@ -161,6 +171,13 @@ module Carbuncle
 
           def forwarders
             forwarding? ? @config.upstream.forwarders : [].freeze
+          end
+
+          # Phase 5 ADoT (RFC 9539): upstream.adot, iterative mode only.
+          def adot_config
+            upstream = @config.respond_to?(:upstream) ? @config.upstream : nil
+            adot = upstream.respond_to?(:adot) ? upstream.adot : nil
+            (adot&.enabled? && !upstream.forwarding?) ? adot : nil
           end
 
           # RFC 8198 aggressive negative cache (Phase 4); nil when DNSSEC off.
@@ -227,6 +244,14 @@ module Carbuncle
           end
 
           private
+
+          def build_adot
+            adot = adot_config
+            return nil unless adot
+            options = {engine: self, limits: limits, state_path: adot.state_path}
+            options[:port_for] = @adot_port_for if @adot_port_for
+            Adot.new(**options)
+          end
 
           # :doh specs never get a socket here — async-http binds them itself.
           def doh_listen_specs

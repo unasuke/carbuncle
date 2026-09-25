@@ -1,0 +1,32 @@
+module Carbuncle
+  module Resolver
+    module Engines
+      module Fiber
+        class Adot
+          DEFAULT_PORT_FOR: ^(untyped) -> Integer?
+          SAVE_INTERVAL_SEC: Integer
+          HANDSHAKE_FAILURES: Array[Symbol]
+
+          attr_reader pool: DotPool
+
+          def initialize: (engine: untyped, limits: Carbuncle::Resolver::Shared::Limits, state_path: String?, ?port_for: ^(untyped) -> Integer?, ?clock: (^() -> Integer)?) -> void
+          def start: (untyped task) -> void
+          def shutdown: () -> void
+          def send_recv: (untyped addr, String packet, Symbol transport) { (Symbol) -> String? } -> String?
+          def stats: () -> Hash[Symbol, Integer]
+          def record_for: (String ip) -> Carbuncle::Resolver::Pure::Adot::Record?
+        end
+
+        class AdotStateStore
+          VERSION: Integer
+
+          attr_reader path: String
+
+          def initialize: (path: String, max_servers: Integer, log: untyped) -> void
+          def load: () -> Array[[String, Carbuncle::Resolver::Pure::Adot::Record]]
+          def save: (Enumerable[[String, Carbuncle::Resolver::Pure::Adot::Record]] entries) -> bool
+        end
+      end
+    end
+  end
+end

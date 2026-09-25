@@ -23,7 +23,7 @@ module Carbuncle
 
           # kind:
           #   :ok                — bytes holds the response payload (not checked)
-          #   :connect_refused   — ECONNREFUSED
+          #   :connect_refused   — ECONNREFUSED, or ECONNRESET during connect
           #   :connect_timeout   — connect timed out, or any other connect error
           #   :handshake_timeout — TLS handshake did not finish before the deadline
           #   :handshake         — TLS handshake failed
@@ -33,11 +33,17 @@ module Carbuncle
           #   :no_capacity       — may_open said no, so no connection was opened
           # new_connection: whether this call completed a new handshake;
           # handshake_ms / tls_version / cipher describe that handshake.
-          Result = Data.define(:kind, :bytes, :error, :new_connection, :handshake_ms, :tls_version, :cipher) do
-            def self.failure(kind, error: nil, handshake: nil)
-              new(kind: kind, bytes: nil, error: error, new_connection: !handshake.nil?,
+          # writes: how many times the query was written to the wire (2 when a
+          # pooled connection turned out closed and a fresh one was used).
+          Result = Data.define(:kind, :bytes, :error, :new_connection, :handshake_ms, :tls_version, :cipher, :writes) do
+            def self.build(kind, bytes: nil, error: nil, handshake: nil, writes: 0)
+              new(kind: kind, bytes: bytes, error: error, new_connection: !handshake.nil?,
                 handshake_ms: handshake&.fetch(:ms), tls_version: handshake&.fetch(:tls_version),
-                cipher: handshake&.fetch(:cipher))
+                cipher: handshake&.fetch(:cipher), writes: writes)
+            end
+
+            def self.failure(kind, error: nil, handshake: nil, writes: 0)
+              build(kind, error: error, handshake: handshake, writes: writes)
             end
 
             def ok?
@@ -51,7 +57,9 @@ module Carbuncle
             @sems = {}      # key => Async::Semaphore
             @idle = {}      # key => Array<[ssl, last_used_monotonic]>
             @contexts = {}  # key => OpenSSL::SSL::SSLContext (built once)
-            @open = 0       # connections that exist, idle or in use
+            @open = 0       # connections that exist, idle or in use (handshaking included)
+            @keys = {}.compare_by_identity  # established ssl => key
+            @established = Hash.new(0)      # key => established connections, idle or in use
           end
 
           # Connections that currently exist (idle + in use).
@@ -69,23 +77,25 @@ module Carbuncle
             key = key_for(forwarder.address, forwarder.port)
             sem = (@sems[key] ||= Async::Semaphore.new(@max_conns_per_key))
             sem.acquire do
+              prior_writes = 0
               if (ssl = take_idle(key))
-                result = exchange(ssl, packet, query_timeout_ms, handshake: nil)
+                result = exchange(ssl, packet, query_timeout_ms, handshake: nil, prior_writes: 0)
                 next finish(key, ssl, result) unless result.kind == :eof
                 close_ssl(ssl) # closed by the peer while idle: retry once on a fresh one
+                prior_writes = result.writes
               end
-              next Result.failure(:no_capacity) if may_open && !may_open.call
+              next Result.failure(:no_capacity, writes: prior_writes) if may_open && !may_open.call
               ssl, handshake, failure = open_connection(forwarder, handshake_timeout_ms)
-              next failure if failure
-              finish(key, ssl, exchange(ssl, packet, query_timeout_ms, handshake: handshake))
+              next failure.with(writes: prior_writes) if failure
+              finish(key, ssl, exchange(ssl, packet, query_timeout_ms, handshake: handshake, prior_writes: prior_writes))
             end
           end
 
-          # Whether any connection to (address, port) exists, idle or in use.
+          # Whether a connection to (address, port) has completed its
+          # handshake and is still open, idle or in use. One still handshaking
+          # does not count.
           def established?(address, port)
-            key = key_for(address, port)
-            busy = @sems[key]&.count.to_i
-            busy.positive? || live_idle?(key)
+            @established[key_for(address, port)].positive?
           end
 
           # Close the idle connection that has been idle longest, across all
@@ -120,20 +130,19 @@ module Carbuncle
             result
           end
 
-          def exchange(ssl, packet, timeout_ms, handshake:)
+          def exchange(ssl, packet, timeout_ms, handshake:, prior_writes:)
+            writes = prior_writes + 1
             deadline = monotonic + (timeout_ms / 1000.0)
             ssl.write([packet.bytesize].pack("n") + packet)
             len = ssl_read_n(ssl, 2, deadline)
             bytes = len.is_a?(String) ? ssl_read_n(ssl, len.unpack1("n"), deadline) : len
-            return Result.failure(bytes, handshake: handshake) if bytes.is_a?(Symbol)
-            Result.new(kind: :ok, bytes: bytes, error: nil, new_connection: !handshake.nil?,
-              handshake_ms: handshake&.fetch(:ms), tls_version: handshake&.fetch(:tls_version),
-              cipher: handshake&.fetch(:cipher))
+            return Result.failure(bytes, handshake: handshake, writes: writes) if bytes.is_a?(Symbol)
+            Result.build(:ok, bytes: bytes, handshake: handshake, writes: writes)
           rescue Errno::EPIPE, Errno::ECONNRESET, IOError, OpenSSL::SSL::SSLError => e
             # A write or read on a socket the peer has closed or reset.
-            Result.failure(:eof, error: e, handshake: handshake)
+            Result.failure(:eof, error: e, handshake: handshake, writes: writes)
           rescue => e
-            Result.failure(:timeout, error: e, handshake: handshake)
+            Result.failure(:timeout, error: e, handshake: handshake, writes: writes)
           end
 
           # Open + handshake cooperatively (connect_nonblock yields to the
@@ -144,7 +153,9 @@ module Carbuncle
             deadline = started + (timeout_ms / 1000.0)
             sock = begin
               Socket.tcp(forwarder.address.to_s, forwarder.port, connect_timeout: timeout_ms / 1000.0)
-            rescue Errno::ECONNREFUSED => e
+            rescue Errno::ECONNREFUSED, Errno::ECONNRESET => e
+              # A reset answering the SYN is a refusal too (the listener went
+              # away between SYN and accept).
               return [nil, nil, Result.failure(:connect_refused, error: e)]
             rescue => e
               return [nil, nil, Result.failure(:connect_timeout, error: e)]
@@ -172,6 +183,9 @@ module Carbuncle
               return abandon(ssl, :verify, e)
             end
             info = {ms: ((monotonic - started) * 1000).round, tls_version: ssl.ssl_version, cipher: ssl.cipher&.first}
+            key = key_for(forwarder.address, forwarder.port)
+            @keys[ssl] = key
+            @established[key] += 1
             [ssl, info, nil]
           end
 
@@ -204,13 +218,6 @@ module Carbuncle
             nil
           end
 
-          def live_idle?(key)
-            list = @idle[key]
-            return false if list.nil?
-            now = monotonic
-            list.any? { |ssl, last| !dead?(ssl) && (now - last) * 1000.0 <= @idle_timeout_ms }
-          end
-
           def stash_idle(key, ssl)
             return close_ssl(ssl) if dead?(ssl)
             (@idle[key] ||= []) << [ssl, monotonic]
@@ -223,6 +230,10 @@ module Carbuncle
           def close_ssl(ssl)
             return if ssl.nil? || ssl.closed?
             @open -= 1
+            if (key = @keys.delete(ssl))
+              @established[key] -= 1
+              @established.delete(key) if @established[key].zero?
+            end
             ssl.close
           rescue
             nil
