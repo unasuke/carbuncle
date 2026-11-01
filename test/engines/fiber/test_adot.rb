@@ -341,6 +341,51 @@ class TestFiberAdot < Minitest::Test
     assert_equal :success, status(adot, c)
   end
 
+  # Review finding 2: a :no_capacity probe puts itself back on the queue, so
+  # dispatch must not keep picking it up within the same call.
+  def test_dispatch_stops_when_every_queued_probe_lacks_capacity
+    a = stub_server(23)
+    others = [24, 25].map { |n| stub_server(n) }
+    adot = new_adot(limits: {adot_max_sessions: 1, adot_max_concurrent_probes: 2})
+    run_async(adot) do |task|
+      ask(adot, addr_of(a))
+      wait_for { status(adot, a) == :success }
+      a.dot_mode = :handshake_only
+      busy = task.async { ask(adot, addr_of(a)) }
+      sleep 0.05
+      others.each { |o| ask(adot, addr_of(o)) } # both probes: :no_capacity, requeued
+      assert_equal 2, adot.stats[:adot_probes_queued]
+      busy.wait
+      # The foreground query ending frees the session; the requeued probes
+      # run without anything else having to happen.
+      others.each { |o| wait_for { status(adot, o) == :success } }
+    end
+    others.each { |o| assert_equal :success, status(adot, o) }
+  end
+
+  # Review finding 3: a probe turned away for lack of a session has not tried
+  # the server, so it must not record `initiated` (which would damp the
+  # server for a day without a single connection attempt).
+  def test_probe_without_a_session_does_not_mark_the_server_tried
+    a = stub_server(26)
+    b = stub_server(27)
+    adot = new_adot(limits: {adot_max_sessions: 1})
+    run_async(adot) do |task|
+      ask(adot, addr_of(a))
+      wait_for { status(adot, a) == :success }
+      a.dot_mode = :handshake_only
+      busy = task.async { ask(adot, addr_of(a)) }
+      sleep 0.05
+      ask(adot, addr_of(b))
+      assert_nil adot.record_for(b.host)&.initiated, "no connection attempted yet"
+      assert_equal 0, b.count(:dot_connections)
+      busy.wait
+      wait_for { status(adot, b) == :success }
+    end
+    assert_equal :success, status(adot, b)
+    assert_equal 1, b.count(:dot_connections)
+  end
+
   def test_addresses_without_a_dot_port_stay_on_do53
     adot = F::Adot.new(engine: @engine, limits: S::LIMITS_V0, state_path: nil, port_for: ->(_) {})
     calls = []

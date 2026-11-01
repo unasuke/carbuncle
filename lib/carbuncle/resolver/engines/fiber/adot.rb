@@ -109,10 +109,16 @@ module Carbuncle
           private
 
           def foreground(ip, port, packet, record, transport, &do53)
-            result = @pool.query(forwarder(ip, port), packet,
-              handshake_timeout_ms: @limits.adot_connect_timeout_ms,
-              query_timeout_ms: @limits.upstream_timeout_ms,
-              may_open: method(:session_available?))
+            result = begin
+              @pool.query(forwarder(ip, port), packet,
+                handshake_timeout_ms: @limits.adot_connect_timeout_ms,
+                query_timeout_ms: @limits.upstream_timeout_ms,
+                may_open: method(:session_available?))
+            ensure
+              # This query may have freed a session a requeued probe is
+              # waiting for.
+              dispatch unless @queue.empty?
+            end
             count_wire(result)
             now = @clock.call
             if result.kind == :no_capacity
@@ -166,15 +172,23 @@ module Carbuncle
             # Re-check: a foreground connection may have succeeded, or a
             # failure been recorded, while this waited in the queue.
             return unless A.decide(record, now: now, params: @params, established: @pool.established?(ip, port)) == :do53_and_probe
-            store(ip, A.initiated(record, now: now))
+            # `initiated` is recorded only once a connection really starts: a
+            # probe turned away for lack of a session has not tried the server
+            # and must not leave it looking tried (it would then be damped).
+            may_open = lambda do
+              next false unless session_available?
+              store(ip, A.initiated(@table[ip] || record, now: @clock.call))
+              true
+            end
             result = @pool.query(forwarder(ip, port), packet,
               handshake_timeout_ms: @limits.adot_probe_timeout_ms,
               query_timeout_ms: @limits.upstream_timeout_ms,
-              may_open: method(:session_available?))
+              may_open: may_open)
             return if @stopping
             count_wire(result)
             if result.kind == :no_capacity
-              # Wait for a session to free up; the next enqueue dispatches it.
+              # Wait for a session to free up: the end of a foreground query or
+              # of another probe dispatches it again.
               @queue << [ip, port, packet]
               requeued = true
               return
