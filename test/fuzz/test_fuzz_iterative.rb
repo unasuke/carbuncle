@@ -33,11 +33,16 @@ rescue => e
   raise
 end
 
-if $stdin.tty?
+# Read one input from stdin only when this file is run directly with stdin
+# piped in (`rake fuzz:*`, or a fuzzer feeding it). `rake test` also loads it
+# (the name matches test_*.rb); there it smoke-tests the seed corpus, whatever
+# stdin is — reading stdin at load time hung any `rake test` run whose stdin
+# never closes, such as one started in the background.
+if __FILE__ == $PROGRAM_NAME && !$stdin.tty?
+  fuzz_once($stdin.binmode.read)
+else
   Dir[File.expand_path("../support/golden_vectors/*.bin", __dir__)].each do |path|
     fuzz_once(File.binread(path))
   end
   puts "fuzz_iterative: smoke-tested seed corpus"
-else
-  fuzz_once($stdin.binmode.read)
 end
