@@ -22,6 +22,9 @@ module Carbuncle
           DEFAULT_LISTENER_WORKERS_PER_LISTENER = -> { Etc.nprocessors * 4 }
           DEFAULT_WL_CACHE_SIZE = 1000
           DEFAULT_CACHE_SIZE = 100_000
+          # How long a shutdown waits for the telemetry Ractor to write its
+          # queued events.
+          TELEMETRY_DRAIN_TIMEOUT_SEC = 2
 
           attr_reader :config
 
@@ -309,9 +312,25 @@ module Carbuncle
               rescue
                 nil
               end
+              # Let it write what is queued (driver.stopped included) before
+              # the process exits and takes the Ractor with it. Done before
+              # shutdown_telemetry_threads so the router still takes anything
+              # it relays on the way out.
+              wait_for_ractor(telemetry, TELEMETRY_DRAIN_TIMEOUT_SEC)
             end
             shutdown_telemetry_threads
             @telemetry_db&.close
+          end
+
+          # Ractor#join has no timeout, and a wedged Ractor must not hang the
+          # shutdown, so join it from a Thread and wait for that instead.
+          def wait_for_ractor(ractor, timeout)
+            waiter = Thread.new do
+              ractor.join
+            rescue
+              nil
+            end
+            waiter.join(timeout)
           end
 
           def shutdown_telemetry_threads

@@ -40,6 +40,9 @@ class TestRactorExeSignalStop < Minitest::Test
       assert status, "still running 10s after SIGTERM"
       pid = nil
       assert status.success?, "exit status #{status.exitstatus}: #{File.read(stderr)[0, 300]}"
+      # The last events go through the telemetry Ractor; with no DB there was
+      # nothing to wait for, so the process exited before it wrote them.
+      assert read_until(out, '"driver.stopped"'), "driver.stopped was not logged"
     ensure
       if pid
         Process.kill(:KILL, pid)

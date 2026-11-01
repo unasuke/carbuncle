@@ -8,6 +8,7 @@ module Carbuncle
           DEFAULT_LISTENER_WORKERS_PER_LISTENER: untyped
           DEFAULT_WL_CACHE_SIZE: Integer
           DEFAULT_CACHE_SIZE: Integer
+          TELEMETRY_DRAIN_TIMEOUT_SEC: Integer
 
           attr_reader config: untyped
 
@@ -28,6 +29,7 @@ module Carbuncle
 
           private
           def shutdown_sequence: () -> void
+          def wait_for_ractor: (untyped ractor, Numeric timeout) -> void
           def install_signal_traps: () -> void
           def monotonic: () -> Float
           def limits: () -> Carbuncle::Resolver::Shared::Limits
