@@ -28,6 +28,12 @@ module Carbuncle
 
         def initialize(io: $stdout, level: :info, component: "carbuncle")
           @io = io
+          # Under systemd, stdout is a socket to journald, and Ruby buffers an
+          # IO that is not a terminal: lines would reach the journal only in
+          # ~8 KB batches, and whatever was buffered would be lost if the
+          # process died. Set it here rather than in exe/: each Ractor has its
+          # own $stdout, and the Ractor engine logs from inside TelemetryRactor.
+          io.sync = true
           @level = level
           @component = component
           @logger = Logger.new(io, level: LEVELS.fetch(level))
