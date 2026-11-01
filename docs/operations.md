@@ -411,7 +411,7 @@ sudo apt install -y git build-essential libsqlite3-dev libyaml-dev \
   libssl-dev zlib1g-dev libffi-dev libreadline-dev autoconf
 ```
 
-`libsqlite3-dev` / `libyaml-dev` は C 拡張・sqlite3・psych のビルドに必須。残りは
+`libsqlite3-dev` / `libyaml-dev` は sqlite3・psych のビルドに必須。残りは
 Ruby 本体ビルド用。
 
 ### 9.3 Ruby をシステム prefix に
@@ -437,7 +437,6 @@ export PATH=/opt/ruby/4.0.9/bin:$PATH
 gem install bundler
 bundle lock --add-platform aarch64-linux   # lock に arm64 を追加
 bundle install
-bundle exec rake compile                    # C 拡張が通るか先に確認
 
 gem build carbuncle.gemspec                  # gemspec は git ls-files を呼ぶので git repo 必須
 gem install carbuncle-*.gem
@@ -510,7 +509,6 @@ git -C "$WORK" fetch origin
 git -C "$WORK" reset --hard origin/main
 cd "$WORK"
 bundle install
-bundle exec rake compile
 gem build carbuncle.gemspec
 gem install carbuncle-*.gem
 sudo systemctl restart carbuncle-resolver
@@ -522,7 +520,7 @@ echo "deployed $(git -C "$WORK" rev-parse --short HEAD)"
 ```sh
 ssh-copy-id user@resolver-host.local
 git remote add pi ssh://user@resolver-host.local/opt/carbuncle/repo.git
-git push pi main     # push → 自動で checkout → compile → gem install → restart
+git push pi main     # push → 自動で checkout → gem build → gem install → restart
 ```
 
 注意点:
@@ -540,6 +538,9 @@ git push pi main     # push → 自動で checkout → compile → gem install �
   (`/opt/ruby/<版>` を SSH ユーザ所有にしておけば `gem install` の sudo は不要、§9.3)
 - **失敗時の安全性**: `set -e` でフック途中失敗時は restart まで到達しないので、稼働中の
   サービスは古い gem のまま動き続ける。
+- **古い hook の `bundle exec rake compile`**: C 拡張を削除した (ADR-065) ので compile
+  タスクはもうない。この行が残った hook では push deploy がそこで止まる (上のとおり稼働中の
+  サービスは無事)。行を消す。
 - **シンプル版**: 自動化不要なら、bare に `git push pi main` だけして Pi に SSH し手で
   deploy しても良い。あるいは非 bare repo で `git config receive.denyCurrentBranch
   updateInstead` にすると push で work tree が即更新される (build/restart は別途)。
@@ -569,7 +570,6 @@ sudo chown -R "$(stat -c %U:%G /opt/ruby/4.0.4)" /opt/ruby/4.0.9
 cd /opt/carbuncle/src
 export PATH=/opt/ruby/4.0.9/bin:$PATH; hash -r
 bundle install
-bundle exec rake compile
 gem build carbuncle.gemspec
 gem install ./carbuncle-0.1.0.gem
 head -1 /opt/ruby/4.0.9/bin/carbuncle-resolver   # => #!/opt/ruby/4.0.9/bin/ruby

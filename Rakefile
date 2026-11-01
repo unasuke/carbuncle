@@ -7,16 +7,6 @@ Minitest::TestTask.create
 
 require "standard/rake"
 
-require "rake/extensiontask"
-
-task build: :compile
-
-GEMSPEC = Gem::Specification.load("carbuncle.gemspec")
-
-Rake::ExtensionTask.new("carbuncle", GEMSPEC) do |ext|
-  ext.lib_dir = "lib/carbuncle"
-end
-
 namespace :fuzz do
   desc "Smoke-fuzz Pure::Wire.decode against the seed corpus"
   task :wire do
@@ -64,6 +54,6 @@ if steep_loaded
   Steep::RakeTask.new
 end
 
-default_tasks = %i[clobber compile test standard]
+default_tasks = %i[test standard]
 default_tasks << :steep if steep_loaded
 task default: default_tasks

@@ -1,5 +1,5 @@
 # Keep the build context small; lift only the files needed to install
-# bundles and compile the C extension. test/spike/doc trees and any local
+# bundles. test/spike/doc trees and any local
 # bundle output are excluded — the builder stage re-runs bundle install
 # from the gemspec.
 
@@ -17,12 +17,6 @@ coverage/
 vendor/bundle
 *.gem
 *.rbc
-ext/carbuncle/Makefile
-ext/carbuncle/mkmf.log
-ext/carbuncle/*.o
-ext/carbuncle/*.so
-lib/carbuncle/carbuncle.so
-lib/carbuncle/carbuncle.bundle
 
 # Editor / OS metadata
 .DS_Store

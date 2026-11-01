@@ -6,15 +6,14 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 A from-scratch **full-service DNS resolver written in Ruby**: iterative resolution from the root, DNSSEC validation, pi-hole-style blocking, DNS-over-TLS in both directions, SQLite telemetry, and a JSON-RPC control plane. Phases 0 through 5 are implemented and the resolver runs in production.
 
-The gem is packaged as a Ruby/C hybrid only by accident of scaffolding. **The C extension is empty** — `ext/carbuncle/carbuncle.c` just defines the `Carbuncle` module — but `lib/carbuncle.rb` still `require`s it, so **`rake compile` must have run before anything loads**. Everything real is Ruby.
+The gem is pure Ruby. It was scaffolded with an empty C extension, removed in ADR-065, so there is no compile step.
 
 `allowed_push_host` points at `rubygems.invalid` deliberately: this is deployed from source (`deploy/systemd/`, `docs/operations.md`), never pushed to a gem server.
 
 ## Common commands
 
 - `bin/setup` — install dependencies (`bundle install`).
-- `bundle exec rake` — default: `clobber compile test standard steep` (steep only if the gem is installed).
-- `bundle exec rake compile` — build the C ext into `lib/carbuncle/carbuncle.so`.
+- `bundle exec rake` — default: `test standard steep` (steep only if the gem is installed).
 - `bundle exec rake test TEST=test/pure/wire/test_codec.rb TESTOPTS="--name=/pattern/"` — single file / filtered.
 - `bundle exec ruby -Ilib -Itest -Itest/support test/engines/fiber/test_dot_listener_e2e.rb` — run one file directly; faster than `rake test` when iterating, and the way to run engine E2E tests.
 - `bundle exec standardrb` / `standardrb --fix` — lint.
@@ -72,8 +71,6 @@ When you change behaviour that an ADR describes, update the ADR in the same comm
 
 ## Gotchas
 
-- `task build: :compile` overrides bundler/gem_tasks, so `rake build` compiles rather than packaging. Use `gem build carbuncle.gemspec` if you actually want a `.gem`.
-- `extconf.rb` sets `-fvisibility=hidden`; C functions callable from outside the `.so` need `RUBY_FUNC_EXPORTED`.
 - `sig/` must stay in sync or `rake steep` fails — adding a field to a `Data.define` means editing the matching `.rbs`.
 - `Limits` is a frozen `Data`; use `LIMITS_V0.with(key: value)` in tests rather than constructing one.
 - Verifying a DoT server with `kdig +tls` / `dig +tls` proves very little: neither validates the certificate chain nor reuses the connection, so both walked straight past shipped bugs. Use `openssl s_client -verify_return_error`, or a client that actually reuses connections.

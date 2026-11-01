@@ -28,7 +28,7 @@ jobs:
         with:
           ruby-version: ${{ matrix.ruby }}
           bundler-cache: true
-      - name: Run the default task (clobber compile test standard steep)
+      - name: Run the default task (test standard steep)
         run: bundle exec rake
       - name: Run dig-based E2E
         run: bundle exec rake e2e:dig
@@ -50,8 +50,6 @@ jobs:
         uses: ruby/setup-ruby@9eb537ca036ebaed86729dcb9309076e4c5c3b74 # v1.314.0
         with:
           bundler-cache: true
-      - name: Compile native extension
-        run: bundle exec rake compile
       - name: Start Knot DNS fixture
         run: |
           docker compose -f test/support/knot/compose.yml up -d --wait

@@ -2,7 +2,7 @@
 #
 # Phase 2 spec §4 deploy / Q9. Two stages:
 #   - builder: full ruby + build-essential + libsqlite3-dev for the
-#     bundle install and `rake compile` (C extension under ext/carbuncle).
+#     bundle install (several dependencies build C extensions).
 #   - runtime: slim ruby + libsqlite3-0 only, non-root user 1000:1000,
 #     bundle output copied over.
 #
@@ -38,8 +38,7 @@ RUN git init -q && git add -A && git -c user.email=docker@build -c user.name=doc
 RUN bundle config set --local deployment 'true' \
  && bundle config set --local without 'development' \
  && bundle config set --local path 'vendor/bundle' \
- && bundle install --jobs 4 --retry 3 \
- && bundle exec rake compile
+ && bundle install --jobs 4 --retry 3
 
 # ---- Stage 2: runtime --------------------------------------------------
 FROM ${RUBY_IMAGE} AS runtime

@@ -6,11 +6,6 @@
 /pkg/
 /spec/reports/
 /tmp/
-*.bundle
-*.so
-*.o
-*.a
-mkmf.log
 /scratch/
 
 # Phase 4: generated Knot DNSSEC test trust anchor (exported per fixture run)

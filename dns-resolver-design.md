@@ -20,7 +20,7 @@ Pluggable Engine 方式 (RactorEngine / FiberEngine) による Full Service Reso
 |------|----|------|
 | gem 名 | `carbuncle` | 既存スキャフォールドに合わせる |
 | Ruby モジュールのトップレベル | `Carbuncle` | 下に `Carbuncle::Resolver::Pure` / `Carbuncle::Resolver::Engines::*` を配置 |
-| C 拡張 | 当面は空のまま保持 | `ext/carbuncle/` のスケルトンは残し、`Init_carbuncle` で `Carbuncle` モジュールを定義するのみ。具体的な C 化対象を決めたら個別 ADR を起こす |
+| C 拡張 | ~~当面は空のまま保持~~ → 持たない (ADR-065) | ~~`ext/carbuncle/` のスケルトンは残し、`Init_carbuncle` で `Carbuncle` モジュールを定義するのみ。具体的な C 化対象を決めたら個別 ADR を起こす~~ 空のスケルトンは削除した。C 化対象を決めたら個別 ADR で ext を作り直す |
 | テストフレームワーク | Minitest | `test/` 配下。本書中の `spec/...` パスは `test/...` と読み替える (3.2 / 11.x も同様) |
 | Web UI リポジトリ | `carbuncle-web` (別リポジトリ) | 本書では契約のみ扱う |
 
@@ -204,8 +204,6 @@ lib/
         ipc_server.rb           # Unix domain socket + JSON-RPC
         schema/                 # telemetry DB スキーマ定義 (バージョン付き)
         openapi.yaml            # 公開 API / IPC のスキーマ (コントラクト)
-ext/
-  carbuncle/                    # 当面は空のまま保持 (0 章参照)
 exe/
   carbuncle-resolver            # 起動スクリプト (gemspec の bindir = "exe")
 test/
@@ -2166,6 +2164,16 @@ coalescing のメカニズムは Ractor (中央 Ractor) と Fiber (`Async::Condi
 
 **関連**: RFC 9539 §4.5、`Engines::Fiber::AdotStateStore`、ADR-036。
 
+### ADR-065: 空の C 拡張を削除する
+
+**背景**: gem の雛形が作った `ext/carbuncle/` は `Init_carbuncle` で `Carbuncle` モジュールを定義するだけで、中身のある C コードは一度も入らなかった (0 章の「当面は空のまま保持」)。それでも `lib/carbuncle.rb` が `require` するので、テストもデプロイも `rake compile` を先に走らせる必要があった。コンパイルした `.so` はビルドした Ruby の `libruby` に結び付くため、別の Ruby で動かすには毎回ビルドし直す必要があった。Ruby を 4.0.9 に上げた後、手元で 4.0.5 を使って起動しようとしたところ、4.0.9 向けにビルドした `.so` を読めずに落ちた。
+
+**決定**: `ext/` を削除し、gemspec の `extensions`、Rakefile の `Rake::ExtensionTask` と `compile` タスク、Gemfile の `rake-compiler` を外す。`rake` の既定タスクは `test standard steep` になる。`Carbuncle` モジュールは Ruby 側 (`lib/carbuncle.rb`) ですでに定義している。依存 gem には `io-event` などビルド時にコンパイルする C 拡張があるので、ビルド環境の `build-essential` は残す。
+
+**移行**: push deploy の post-receive hook にある `bundle exec rake compile` を消す (`docs/operations.md` §9.8)。残っていると hook はそこで止まり、restart まで進まない。
+
+**関連**: 0 章「実装スタックの確定事項」、`docs/operations.md` §9。
+
 ### ADR-054: `dot_max_concurrent_handshakes` は上限ではなくスロットル
 
 **背景**: ADR-047 で置かれた 3 つ目の未使用 limits。ADR-052 で `dot_max_connections` がハンドシェイク中の接続も数えるようになり部分的に代替されていたが、**守っている資源が違う**。`dot_max_connections` は fd とメモリを抑える。ハンドシェイクが抑えるべきなのは **CPU とリアクタの応答性**で、TLS ハンドシェイクはこの listener がやる唯一の高コスト処理 (単一リアクタスレッド上の非対称暗号) である。512 本が一斉にハンドシェイクを始めれば、接続数の上限には引っかからないまま、確立済み接続のクエリが待たされる。
@@ -2349,7 +2357,7 @@ Phase spec で大方針を覆す決定を入れたくなったら、それは本
 ### 確定済み (本書で固定された決定)
 
 - [x] gem 名・トップレベル namespace (`Carbuncle::Resolver::*`)
-- [x] C 拡張は当面空のまま保持
+- [x] ~~C 拡張は当面空のまま保持~~ → 削除 (ADR-065)
 - [x] テストフレームワークは Minitest、`test/` 配下
 - [x] §3.2 リポジトリレイアウト
 - [x] §4.1 `Message` ツリー方針、0x20 randomization 責務分担

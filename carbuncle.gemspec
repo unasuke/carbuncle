@@ -37,7 +37,6 @@ Gem::Specification.new do |spec|
   spec.bindir = "exe"
   spec.executables = spec.files.grep(%r{\Aexe/}) { |f| File.basename(f) }
   spec.require_paths = ["lib"]
-  spec.extensions = ["ext/carbuncle/extconf.rb"]
 
   spec.add_dependency "logger", "~> 1.7"
   spec.add_dependency "json", "~> 2.7"
