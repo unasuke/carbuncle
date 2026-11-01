@@ -1,8 +1,9 @@
 # Carbuncle DNS resolver — production image.
 #
 # Phase 2 spec §4 deploy / Q9. Two stages:
-#   - builder: full ruby + build-essential + libsqlite3-dev for the
-#     bundle install (several dependencies build C extensions).
+#   - builder: full ruby + build-essential + libsqlite3-dev + libssl-dev
+#     for the bundle install (several dependencies build C extensions,
+#     including the openssl gem that async-http depends on).
 #   - runtime: slim ruby + libsqlite3-0 only, non-root user 1000:1000,
 #     bundle output copied over.
 #
@@ -25,6 +26,7 @@ RUN apt-get update \
       build-essential \
       libsqlite3-dev \
       libyaml-dev \
+      libssl-dev \
       git \
  && rm -rf /var/lib/apt/lists/*
 
