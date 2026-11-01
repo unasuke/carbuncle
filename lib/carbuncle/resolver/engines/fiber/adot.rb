@@ -113,7 +113,8 @@ module Carbuncle
               @pool.query(forwarder(ip, port), packet,
                 handshake_timeout_ms: @limits.adot_connect_timeout_ms,
                 query_timeout_ms: @limits.upstream_timeout_ms,
-                may_open: method(:session_available?))
+                may_open: method(:session_available?),
+                validate: ->(bytes) { A.response_matches?(packet, bytes) })
             ensure
               # This query may have freed a session a requeued probe is
               # waiting for.
@@ -125,11 +126,15 @@ module Carbuncle
               @sessions_exhausted += 1
               return cleartext(transport, &do53)
             end
-            if result.ok? && A.response_matches?(packet, result.bytes)
+            if result.ok?
               store(ip, A.response_received(record_after_handshake(record, result, now), now: now))
               return result.bytes
             end
-            reason = result.ok? ? :bad_response : result.kind
+            reason = result.kind
+            # RFC 9539 §4.6.6: the session is gone. Drop the other idle
+            # connection too, or `established?` keeps the failed server on
+            # DoT-only and every query pays a DoT round trip before falling back.
+            @pool.close_idle(ip, port)
             store(ip, failed(record_after_handshake(record, result, now), reason, now))
             observe("fallback")
             log(:info, "iterator.adot_query_fail", ns_addr: ip, reason: reason.to_s)
@@ -183,7 +188,8 @@ module Carbuncle
             result = @pool.query(forwarder(ip, port), packet,
               handshake_timeout_ms: @limits.adot_probe_timeout_ms,
               query_timeout_ms: @limits.upstream_timeout_ms,
-              may_open: may_open)
+              may_open: may_open,
+              validate: ->(bytes) { A.response_matches?(packet, bytes) })
             return if @stopping
             count_wire(result)
             if result.kind == :no_capacity
@@ -195,7 +201,7 @@ module Carbuncle
             end
             record = @table[ip] || record
             now = @clock.call
-            if result.ok? && A.response_matches?(packet, result.bytes)
+            if result.ok?
               was_success = record.status == :success
               store(ip, A.response_received(A.handshake_ok(record, now: now), now: now))
               unless was_success
@@ -203,7 +209,8 @@ module Carbuncle
                 log(:info, "iterator.adot_probe_ok", ns_addr: ip, handshake_ms: result.handshake_ms, tls_version: result.tls_version)
               end
             else
-              reason = result.ok? ? :bad_response : result.kind
+              reason = result.kind
+              @pool.close_idle(ip, port)
               store(ip, failed(record_after_handshake(record, result, now), reason, now))
               log(:debug, "iterator.adot_probe_fail", ns_addr: ip, reason: reason.to_s)
             end

@@ -16,14 +16,15 @@ module Carbuncle
             def self.new: (kind: Symbol, bytes: String?, error: Exception?, new_connection: bool, handshake_ms: Integer?, tls_version: String?, cipher: String?, writes: Integer) -> Result
             def self.build: (Symbol kind, ?bytes: String?, ?error: Exception?, ?handshake: Hash[Symbol, untyped]?, ?writes: Integer) -> Result
             def self.failure: (Symbol kind, ?error: Exception?, ?handshake: Hash[Symbol, untyped]?, ?writes: Integer) -> Result
-            def with: (?writes: Integer) -> Result
+            def with: (?writes: Integer, ?kind: Symbol) -> Result
             def ok?: () -> bool
           end
 
           attr_reader open: Integer
 
           def initialize: (max_conns_per_key: Integer, idle_timeout_ms: Integer) -> void
-          def query: (untyped forwarder, String packet, handshake_timeout_ms: Integer, query_timeout_ms: Integer, ?may_open: (^() -> bool)?) -> Result
+          def query: (untyped forwarder, String packet, handshake_timeout_ms: Integer, query_timeout_ms: Integer, ?may_open: (^() -> bool)?, ?validate: (^(String) -> bool)?) -> Result
+          def close_idle: (untyped address, Integer port) -> void
           def established?: (untyped address, Integer port) -> bool
           def evict_oldest_idle: () -> [String, Integer, Integer]?
           def close_all: () -> void

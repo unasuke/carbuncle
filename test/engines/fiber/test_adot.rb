@@ -212,6 +212,25 @@ class TestFiberAdot < Minitest::Test
     assert(@engine.logs.any? { |l| l[1] == "iterator.adot_query_fail" && l[2][:reason] == "bad_response" })
   end
 
+  # Review finding 6: the connection that returned the bad response must not
+  # go back to the pool, or `established?` keeps the server on DoT-only and
+  # every later query pays a DoT round trip before falling back.
+  def test_bad_response_drops_the_connection_and_the_server_is_damped
+    stub = stub_server(28)
+    adot = new_adot
+    addr = addr_of(stub)
+    run_async(adot) do
+      ask(adot, addr)
+      wait_for { status(adot, stub) == :success }
+      stub.dot_mode = :bad_txid
+      dot_before = stub.count(:dot)
+      3.times { ask(adot, addr) }
+      assert_equal dot_before + 1, stub.count(:dot), "only the first query tried DoT"
+    end
+    assert_equal 1, @engine.observed["fallback"]
+    assert_equal 0, adot.stats[:adot_sessions_open]
+  end
+
   def test_server_closing_idle_connections_is_not_a_failure
     stub = stub_server(8)
     adot = new_adot

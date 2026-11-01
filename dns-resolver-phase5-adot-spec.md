@@ -217,6 +217,7 @@ RBS: `sig/carbuncle/resolver/pure/adot.rbs`。
   #   :timeout           — クエリの書き込み / 応答の読み取りが query_timeout_ms 内に終わらない
   #   :eof               — 相手が閉じた (プール接続での 1 回目は内部で張り直すので、
   #                        返るのは張り直した接続でも EOF だった場合だけ)
+  #   :bad_response      — 応答は来たが validate が拒否した (接続は閉じ、プールに戻さない)
   #   :no_capacity       — may_open が false を返し、新しい接続を始めなかった
   # new_connection: この呼び出しで新しいハンドシェイクをしたか (カウンタ用)
   ```
@@ -861,7 +862,7 @@ design doc §9.3 (攻撃面) に追記する。
   ADR-044 の訂正ノート (Google Public DNS の ADoT 公表は 2024-03 の Google Online Security
   Blog で確認)、§8.1 / §9.3.9 / §9.5 / §14 (RFC 9539) を追記。
 - 2026-09-26: 実装完了。残る本番確認 (§7.6) はユーザーが行う。
-- 2026-11-01: grok による敵対的レビューで見つかった 2 件を修正 (いずれも再現テストで確認済み)。
+- 2026-11-01: grok による敵対的レビューで見つかった 3 件を修正 (いずれも再現テストで確認済み)。
   - probe が yield せずに終わる (`:no_capacity` や再判定での打ち切り) と、`ensure` が
     `@running` から消したあとに完了済みタスクが書き戻され、probe の枠を占有し続けていた。
     枠が埋まると以後の probe が永久に走らない。`dispatch` はタスク生成の前に枠を予約し、
@@ -872,3 +873,8 @@ design doc §9.3 (攻撃面) に追記する。
     「`:no_capacity` は状態を変えない」に反する)。`initiated` は `may_open` が接続を
     許したときに記録する。戻された probe は、前景のクエリが終わった時点でも `dispatch`
     する (それまでは別の probe の完了か新しい enqueue を待つしかなかった)。
+  - `response_matches?` に失敗した接続を `DotPool` がプールに戻していたため、
+    `established?` が真のまま、失敗したサーバに毎回 DoT を試してから Do53 に落ちていた
+    (§6.2 の「接続を閉じる」に反する)。`DotPool#query(validate:)` を追加し、拒否された
+    応答の接続は閉じて `:bad_response` を返す。失敗時はそのサーバのアイドル接続も
+    `DotPool#close_idle` で閉じる。

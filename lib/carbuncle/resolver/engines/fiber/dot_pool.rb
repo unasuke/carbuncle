@@ -30,6 +30,8 @@ module Carbuncle
           #   :verify            — verify_peer! failed (strict forwarders only)
           #   :timeout           — write / read did not finish before the deadline
           #   :eof               — peer closed the connection
+          #   :bad_response      — a response arrived but `validate` rejected it
+          #                        (the connection is closed, not pooled)
           #   :no_capacity       — may_open said no, so no connection was opened
           # new_connection: whether this call completed a new handshake;
           # handshake_ms / tls_version / cipher describe that handshake.
@@ -72,23 +74,33 @@ module Carbuncle
           # only a fresh connection's EOF is reported as :eof.
           #
           # `may_open` is consulted before opening a new connection; returning
-          # false yields :no_capacity.
-          def query(forwarder, packet, handshake_timeout_ms:, query_timeout_ms:, may_open: nil)
+          # false yields :no_capacity. `validate`, when given, is called with
+          # the response bytes before the connection goes back to the pool: a
+          # connection that just returned a response the caller rejects is not
+          # worth keeping (it would be picked up again for the next query).
+          def query(forwarder, packet, handshake_timeout_ms:, query_timeout_ms:, may_open: nil, validate: nil)
             key = key_for(forwarder.address, forwarder.port)
             sem = (@sems[key] ||= Async::Semaphore.new(@max_conns_per_key))
             sem.acquire do
               prior_writes = 0
               if (ssl = take_idle(key))
                 result = exchange(ssl, packet, query_timeout_ms, handshake: nil, prior_writes: 0)
-                next finish(key, ssl, result) unless result.kind == :eof
+                next finish(key, ssl, result, validate) unless result.kind == :eof
                 close_ssl(ssl) # closed by the peer while idle: retry once on a fresh one
                 prior_writes = result.writes
               end
               next Result.failure(:no_capacity, writes: prior_writes) if may_open && !may_open.call
               ssl, handshake, failure = open_connection(forwarder, handshake_timeout_ms)
               next failure.with(writes: prior_writes) if failure
-              finish(key, ssl, exchange(ssl, packet, query_timeout_ms, handshake: handshake, prior_writes: prior_writes))
+              finish(key, ssl, exchange(ssl, packet, query_timeout_ms, handshake: handshake, prior_writes: prior_writes), validate)
             end
+          end
+
+          # Close every idle connection to (address, port), e.g. after that
+          # server failed. Connections in use are left to finish their query.
+          def close_idle(address, port)
+            list = @idle.delete(key_for(address, port))
+            list&.each { |ssl, _| close_ssl(ssl) }
           end
 
           # Whether a connection to (address, port) has completed its
@@ -125,7 +137,8 @@ module Carbuncle
             [address.to_s, port]
           end
 
-          def finish(key, ssl, result)
+          def finish(key, ssl, result, validate = nil)
+            result = result.with(kind: :bad_response) if result.ok? && validate && !validate.call(result.bytes)
             result.ok? ? stash_idle(key, ssl) : close_ssl(ssl)
             result
           end

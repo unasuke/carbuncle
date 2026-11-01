@@ -114,6 +114,33 @@ class TestFiberDotPool < Minitest::Test
     assert_equal 0, pool.open, "a timed-out connection is closed, not pooled"
   end
 
+  def test_rejected_response_is_bad_response_and_the_connection_is_closed
+    stub = answering_stub
+    pool = new_pool
+    result = nil
+    Async do
+      result = pool.query(fwd(stub.port), packet, handshake_timeout_ms: 2000, query_timeout_ms: 2000, validate: ->(_bytes) { false })
+    end
+    assert_equal :bad_response, result.kind
+    refute_nil result.bytes
+    assert_equal 0, pool.open, "not pooled"
+    refute pool.established?("127.0.0.1", stub.port)
+  end
+
+  def test_close_idle_closes_only_that_servers_idle_connections
+    a = answering_stub
+    b = answering_stub
+    pool = new_pool
+    Async do
+      pool.query(fwd(a.port), packet, handshake_timeout_ms: 2000, query_timeout_ms: 2000)
+      pool.query(fwd(b.port), packet, handshake_timeout_ms: 2000, query_timeout_ms: 2000)
+      pool.close_idle("127.0.0.1", a.port)
+    end
+    refute pool.established?("127.0.0.1", a.port)
+    assert pool.established?("127.0.0.1", b.port)
+    assert_equal 1, pool.open
+  end
+
   def test_may_open_false_yields_no_capacity
     stub = answering_stub
     result = nil
