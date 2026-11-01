@@ -141,6 +141,27 @@ class TestFiberDotPool < Minitest::Test
     assert_equal 1, pool.open
   end
 
+  def test_forget_drops_the_key_and_its_idle_connections
+    stub = answering_stub
+    pool = new_pool
+    Async { pool.query(fwd(stub.port), packet, handshake_timeout_ms: 2000, query_timeout_ms: 2000) }
+    assert_equal 1, pool.key_count
+    pool.forget("127.0.0.1", stub.port)
+    assert_equal 0, pool.key_count
+    assert_equal 0, pool.open
+  end
+
+  def test_servers_with_the_same_tls_settings_share_one_context
+    a = answering_stub
+    b = answering_stub
+    pool = new_pool
+    Async do
+      pool.query(fwd(a.port), packet, handshake_timeout_ms: 2000, query_timeout_ms: 2000)
+      pool.query(fwd(b.port), packet, handshake_timeout_ms: 2000, query_timeout_ms: 2000)
+    end
+    assert_equal 1, pool.instance_variable_get(:@contexts).size
+  end
+
   def test_may_open_false_yields_no_capacity
     stub = answering_stub
     result = nil

@@ -39,6 +39,7 @@ module Carbuncle
             @pool = DotPool.new(max_conns_per_key: limits.adot_max_conns_per_server, idle_timeout_ms: limits.adot_idle_timeout_ms)
             @store = state_path ? AdotStateStore.new(path: state_path, max_servers: limits.adot_max_servers, log: method(:log)) : nil
             @table = {}          # ip => Pure::Adot::Record, least recently used first
+            @ports = {}          # ip => DoT port the pool knows it by (dropped with the table entry)
             @queue = []          # waiting probes: [ip, port, packet]
             @pending = {}        # ip => true while a probe is queued or running
             @running = {}        # ip => Async::Task, or STARTING while it is being spawned
@@ -75,6 +76,7 @@ module Carbuncle
             port = @port_for.call(addr)
             return cleartext(transport, &do53) if port.nil?
             ip = addr.to_s
+            @ports[ip] = port
             record = touch(ip)
             case A.decide(record, now: @clock.call, params: @params, established: @pool.established?(ip, port))
             when :encrypted_only
@@ -272,8 +274,17 @@ module Carbuncle
             return if @stopping
             @table.delete(ip)
             @table[ip] = record
-            @table.delete(@table.first[0]) while @table.size > @limits.adot_max_servers
+            evict(@table.first[0]) while @table.size > @limits.adot_max_servers
             @dirty = true
+          end
+
+          # Forget a server entirely: its state and what the pool keeps for it.
+          # Otherwise the pool's semaphores and idle lists would grow with every
+          # address a referral ever named, past adot_max_servers.
+          def evict(ip)
+            @table.delete(ip)
+            port = @ports.delete(ip)
+            @pool.forget(ip, port) if port
           end
 
           def save

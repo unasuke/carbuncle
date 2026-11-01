@@ -309,6 +309,10 @@ class TestFiberAdot < Minitest::Test
     end
     assert_nil adot.record_for(stubs[0].host)
     refute_nil adot.record_for(stubs[2].host)
+    # Review finding 1: the pool forgets an evicted server too, so its
+    # bookkeeping is bounded by adot_max_servers rather than by every address
+    # a referral ever named.
+    assert_operator adot.pool.key_count, :<=, 2
   end
 
   def test_shutdown_cuts_probes_short_and_saves_state

@@ -25,6 +25,8 @@ module Carbuncle
           def initialize: (max_conns_per_key: Integer, idle_timeout_ms: Integer) -> void
           def query: (untyped forwarder, String packet, handshake_timeout_ms: Integer, query_timeout_ms: Integer, ?may_open: (^() -> bool)?, ?validate: (^(String) -> bool)?) -> Result
           def close_idle: (untyped address, Integer port) -> void
+          def forget: (untyped address, Integer port) -> void
+          def key_count: () -> Integer
           def established?: (untyped address, Integer port) -> bool
           def evict_oldest_idle: () -> [String, Integer, Integer]?
           def close_all: () -> void

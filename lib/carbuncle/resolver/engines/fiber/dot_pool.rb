@@ -58,7 +58,7 @@ module Carbuncle
             @idle_timeout_ms = idle_timeout_ms
             @sems = {}      # key => Async::Semaphore
             @idle = {}      # key => Array<[ssl, last_used_monotonic]>
-            @contexts = {}  # key => OpenSSL::SSL::SSLContext (built once)
+            @contexts = {}  # TLS settings => OpenSSL::SSL::SSLContext (built once)
             @open = 0       # connections that exist, idle or in use (handshaking included)
             @keys = {}.compare_by_identity  # established ssl => key
             @established = Hash.new(0)      # key => established connections, idle or in use
@@ -101,6 +101,23 @@ module Carbuncle
           def close_idle(address, port)
             list = @idle.delete(key_for(address, port))
             list&.each { |ssl, _| close_ssl(ssl) }
+          end
+
+          # Drop everything kept for (address, port): its idle connections and
+          # its semaphore. For callers whose set of keys is not fixed (ADoT
+          # meets a new authoritative address with every referral), so the
+          # pool's bookkeeping is bounded by what the caller remembers. A
+          # semaphore still held by a query in flight is kept.
+          def forget(address, port)
+            key = key_for(address, port)
+            close_idle(address, port)
+            sem = @sems[key]
+            @sems.delete(key) if sem && sem.empty?
+          end
+
+          # Number of (address, port) keys holding a semaphore. For tests.
+          def key_count
+            @sems.size
           end
 
           # Whether a connection to (address, port) has completed its
@@ -207,8 +224,12 @@ module Carbuncle
             [nil, nil, Result.failure(kind, error: error)]
           end
 
+          # Keyed by the TLS settings, not the address: every ADoT connection
+          # uses the same opportunistic settings and shares one context, while
+          # forwarders with different auth names or pins still get their own.
           def context_for(forwarder)
-            @contexts[key_for(forwarder.address, forwarder.port)] ||= TLS.build_client_context(
+            settings = [forwarder.profile, forwarder.auth_name, forwarder.spki_pins, forwarder.ca_file]
+            @contexts[settings] ||= TLS.build_client_context(
               profile: forwarder.profile, auth_name: forwarder.auth_name,
               spki_pins: forwarder.spki_pins, ca_file: forwarder.ca_file
             )
