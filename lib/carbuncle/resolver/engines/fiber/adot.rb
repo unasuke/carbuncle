@@ -21,6 +21,11 @@ module Carbuncle
 
           HANDSHAKE_FAILURES = %i[connect_refused connect_timeout handshake handshake_timeout verify].freeze
 
+          # Placeholder in @running while a probe task is spawned. Task#async
+          # runs the block until its first yield, so a probe that finishes
+          # without yielding runs its ensure before the spawn returns.
+          STARTING = :starting
+
           attr_reader :pool
 
           # @param port_for [#call] addr -> DoT port, or nil to leave addr on Do53
@@ -36,7 +41,7 @@ module Carbuncle
             @table = {}          # ip => Pure::Adot::Record, least recently used first
             @queue = []          # waiting probes: [ip, port, packet]
             @pending = {}        # ip => true while a probe is queued or running
-            @running = {}        # ip => Async::Task
+            @running = {}        # ip => Async::Task, or STARTING while it is being spawned
             @probes_dropped = 0
             @sessions_exhausted = 0
             @dirty = false
@@ -136,11 +141,21 @@ module Carbuncle
             dispatch
           end
 
+          # Start queued probes while there are free slots. The slot is taken
+          # before the task is spawned: a probe that completes without yielding
+          # (re-check says no, or :no_capacity) frees it in its ensure, and the
+          # finished task must not be written back over that. At most the
+          # current queue length is taken per call, because a :no_capacity probe
+          # puts itself back at the end and would otherwise be picked up again.
           def dispatch
             return if @stopping || @task.nil?
-            while @running.size < @limits.adot_max_concurrent_probes && (job = @queue.shift)
+            @queue.size.times do
+              break if @running.size >= @limits.adot_max_concurrent_probes
+              job = @queue.shift or break
               ip = job[0]
-              @running[ip] = @task.async { run_probe(*job) }
+              @running[ip] = STARTING
+              task = @task.async { run_probe(*job) }
+              @running[ip] = task if @running[ip] == STARTING
             end
           end
 
@@ -221,7 +236,7 @@ module Carbuncle
           def cancel_probes
             @stopping = true
             @queue.clear
-            @running.each_value(&:stop)
+            @running.each_value { |t| t.stop unless t == STARTING }
             @running.clear
             @pending.clear
           end

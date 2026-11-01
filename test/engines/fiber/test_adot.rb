@@ -319,6 +319,28 @@ class TestFiberAdot < Minitest::Test
     end
   end
 
+  # Review finding 2: a probe that ends without yielding (here :no_capacity)
+  # must free its slot. It used to leave its finished task in @running, so
+  # with one probe slot no probe ever ran again.
+  def test_probe_ending_without_yielding_frees_its_slot
+    a = stub_server(20)
+    b = stub_server(21)
+    c = stub_server(22)
+    adot = new_adot(limits: {adot_max_sessions: 1, adot_max_concurrent_probes: 1})
+    run_async(adot) do |task|
+      ask(adot, addr_of(a))
+      wait_for { status(adot, a) == :success }
+      a.dot_mode = :handshake_only # A's only session stays busy for the read timeout
+      busy = task.async { ask(adot, addr_of(a)) }
+      sleep 0.05
+      ask(adot, addr_of(b)) # B's probe gets :no_capacity
+      busy.wait
+      ask(adot, addr_of(c))
+      wait_for { status(adot, c) == :success }
+    end
+    assert_equal :success, status(adot, c)
+  end
+
   def test_addresses_without_a_dot_port_stay_on_do53
     adot = F::Adot.new(engine: @engine, limits: S::LIMITS_V0, state_path: nil, port_for: ->(_) {})
     calls = []
