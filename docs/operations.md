@@ -19,7 +19,7 @@ Phase 2 spec §6.5 / §6.6 / design doc §9.3.8 / §9.4.2 — resolver をホス
 
 - **公式サポート**: Linux のみ (Ubuntu LTS / Debian stable で確認)。macOS は開発時の
   best-effort のみ ([`ractor-engine.md`](ractor-engine.md) §1)。
-- **Ruby**: 4.0.4 以上 (+PRISM 推奨)。
+- **Ruby**: 4.0.4 以上 (+PRISM 推奨)。本番と `.ruby-version` は 4.0.9。
 - **ネイティブ依存**: `libsqlite3` (telemetry SQLite 用)、`libyaml`。
 
 ---
@@ -414,16 +414,17 @@ sudo apt install -y git build-essential libsqlite3-dev libyaml-dev \
 `libsqlite3-dev` / `libyaml-dev` は C 拡張・sqlite3・psych のビルドに必須。残りは
 Ruby 本体ビルド用。
 
-### 9.3 Ruby 4.0.4 をシステム prefix に
+### 9.3 Ruby をシステム prefix に
 
 Pi OS の apt Ruby は 3.1 系。systemd の `User=carbuncle` から exec できるよう、
-ユーザローカル (rbenv) ではなく `/opt` 配下に置く。
+ユーザローカル (rbenv) ではなく `/opt/ruby/<版>` に置く (現行は 4.0.9)。
 
 ```sh
 git clone https://github.com/rbenv/ruby-build.git /tmp/ruby-build
 sudo PREFIX=/usr/local /tmp/ruby-build/install.sh
-sudo ruby-build 4.0.4 /opt/rubies/4.0.4    # Pi 4/5 で ~15分
+sudo ruby-build 4.0.9 /opt/ruby/4.0.9    # Pi 4/5 で ~15分
 # "definition not found" なら ruby-build を git pull して再実行
+sudo chown -R "$USER": /opt/ruby/4.0.9   # §9.8 の hook が sudo なしで gem install できるように
 ```
 
 ### 9.4 carbuncle のビルド + gem install
@@ -431,7 +432,7 @@ sudo ruby-build 4.0.4 /opt/rubies/4.0.4    # Pi 4/5 で ~15分
 ```sh
 sudo git clone <carbuncle repo> /opt/carbuncle/src
 cd /opt/carbuncle/src
-export PATH=/opt/rubies/4.0.4/bin:$PATH
+export PATH=/opt/ruby/4.0.9/bin:$PATH
 
 gem install bundler
 bundle lock --add-platform aarch64-linux   # lock に arm64 を追加
@@ -439,10 +440,13 @@ bundle install
 bundle exec rake compile                    # C 拡張が通るか先に確認
 
 gem build carbuncle.gemspec                  # gemspec は git ls-files を呼ぶので git repo 必須
-sudo /opt/rubies/4.0.4/bin/gem install carbuncle-*.gem
-sudo ln -sf /opt/rubies/4.0.4/bin/carbuncle-resolver /usr/local/bin/carbuncle-resolver
+gem install carbuncle-*.gem
+sudo ln -sfn /opt/ruby/4.0.9/bin/carbuncle-resolver /usr/local/bin/carbuncle-resolver
 carbuncle-resolver --version
 ```
+
+どの Ruby で動くかは、`/usr/local/bin/carbuncle-resolver` の指す先 (gem install が
+生成する binstub) の shebang で決まる。
 
 `gem install` 済みなら `require "carbuncle"` は RubyGems 経由で解決するので、実行時に
 bundler や checkout 依存はない (unit の `ExecStart=/usr/local/bin/carbuncle-resolver`
@@ -500,7 +504,7 @@ set -eu
 unset $(git rev-parse --local-env-vars)
 
 WORK=/opt/carbuncle/src
-export PATH=/opt/rubies/4.0.4/bin:$PATH
+export PATH=/opt/ruby/4.0.9/bin:$PATH   # Ruby を上げたらここも変える (§9.9)
 
 git -C "$WORK" fetch origin
 git -C "$WORK" reset --hard origin/main
@@ -533,9 +537,51 @@ git push pi main     # push → 自動で checkout → compile → gem install �
   ```
   pi ALL=(root) NOPASSWD: /usr/bin/systemctl restart carbuncle-resolver
   ```
-  (`/opt/rubies` をユーザ書き込み可にしておけば `gem install` の sudo は不要)
+  (`/opt/ruby/<版>` を SSH ユーザ所有にしておけば `gem install` の sudo は不要、§9.3)
 - **失敗時の安全性**: `set -e` でフック途中失敗時は restart まで到達しないので、稼働中の
   サービスは古い gem のまま動き続ける。
 - **シンプル版**: 自動化不要なら、bare に `git push pi main` だけして Pi に SSH し手で
   deploy しても良い。あるいは非 bare repo で `git config receive.denyCurrentBranch
   updateInstead` にすると push で work tree が即更新される (build/restart は別途)。
+
+### 9.9 Ruby を上げる
+
+本番の Ruby を決めている場所は 3 つあり、**3 つとも**新しい版に向ける:
+
+| 場所 | 決めていること |
+|------|----------------|
+| `/opt/ruby/<版>` | Ruby 本体 |
+| `/usr/local/bin/carbuncle-resolver` の symlink 先 | systemd が起動する binstub。その shebang の Ruby で動く |
+| `post-receive` の `export PATH=/opt/ruby/<版>/bin` | push deploy がどの Ruby に gem install するか |
+
+**hook を変え忘れると deploy が黙って効かなくなる**: symlink だけ新しい版に向けると、
+次の push は古い Ruby に gem install し、サービスは新しい Ruby 側の古い carbuncle の
+まま restart する。hook は最後に `deployed <sha>` を出すので気づけない。
+
+旧版は消さずに残し、ロールバックに使う。以下は 4.0.4 → 4.0.9 の例:
+
+```sh
+# 1. Ruby を入れる (§9.3)。ここまではサービスに影響しない
+sudo ruby-build 4.0.9 /opt/ruby/4.0.9
+sudo chown -R "$(stat -c %U:%G /opt/ruby/4.0.4)" /opt/ruby/4.0.9
+
+# 2. 新しい Ruby に carbuncle を入れる
+cd /opt/carbuncle/src
+export PATH=/opt/ruby/4.0.9/bin:$PATH; hash -r
+bundle install
+bundle exec rake compile
+gem build carbuncle.gemspec
+gem install ./carbuncle-0.1.0.gem
+head -1 /opt/ruby/4.0.9/bin/carbuncle-resolver   # => #!/opt/ruby/4.0.9/bin/ruby
+
+# 3. symlink と hook を同時に切り替えて restart
+sudo ln -sfn /opt/ruby/4.0.9/bin/carbuncle-resolver /usr/local/bin/carbuncle-resolver
+sed -i 's|/opt/ruby/[0-9.]*/bin|/opt/ruby/4.0.9/bin|' /opt/carbuncle/repo.git/hooks/post-receive
+sudo systemctl restart carbuncle-resolver
+
+# 4. 動いている Ruby を確認
+sudo readlink /proc/$(systemctl show -p MainPID --value carbuncle-resolver)/exe
+# => /opt/ruby/4.0.9/bin/ruby
+```
+
+ロールバックは手順 3 を旧版のパスで実行し直す。
