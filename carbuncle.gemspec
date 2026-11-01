@@ -40,6 +40,12 @@ Gem::Specification.new do |spec|
 
   spec.add_dependency "logger", "~> 1.7"
   spec.add_dependency "json", "~> 2.7"
+  # Base64 for DNSSEC trust anchors / managed keys and DoH GET. A bundled
+  # gem, not a default one, since Ruby 3.4: under bundler it loads only if
+  # the lockfile has it, and until this line it came in only through a
+  # development dependency, so the Docker image (without development)
+  # could not load carbuncle at all.
+  spec.add_dependency "base64", "~> 0.3"
   spec.add_dependency "sqlite3", "~> 2.9"
   # Phase 3 FiberEngine: async supplies the Fiber.scheduler / reactor. The
   # engine uses plain Ruby sockets under the scheduler (no Async::IO). Pinned

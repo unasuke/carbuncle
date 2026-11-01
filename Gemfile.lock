@@ -4,6 +4,7 @@ PATH
     carbuncle (0.1.0)
       async (~> 2.0)
       async-http (~> 0.99)
+      base64 (~> 0.3)
       json (~> 2.7)
       logger (~> 1.7)
       sqlite3 (~> 2.9)
