@@ -162,6 +162,30 @@ class TestFiberDotPool < Minitest::Test
     assert_equal 1, pool.instance_variable_get(:@contexts).size
   end
 
+  # Review finding 4: a connection counts toward `open` from before its
+  # connect yields, so concurrent callers checking a cap through may_open
+  # cannot all pass while the first connect is still in flight.
+  def test_open_counts_a_connect_in_flight
+    pool = new_pool
+    results = []
+    slow_refusal = ->(*_a, **_k) {
+      sleep 0.1
+      raise Errno::ECONNREFUSED
+    }
+    Socket.stub(:tcp, slow_refusal) do
+      Async do |task|
+        [9, 10].map { |port|
+          task.async do
+            results << pool.query(fwd(port), packet, handshake_timeout_ms: 500, query_timeout_ms: 500,
+              may_open: -> { pool.open < 1 }).kind
+          end
+        }.each(&:wait)
+      end
+    end
+    assert_equal %i[connect_refused no_capacity], results.sort
+    assert_equal 0, pool.open, "the reservation is returned when the connect fails"
+  end
+
   def test_may_open_false_yields_no_capacity
     stub = answering_stub
     result = nil

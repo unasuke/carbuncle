@@ -59,7 +59,7 @@ module Carbuncle
             @sems = {}      # key => Async::Semaphore
             @idle = {}      # key => Array<[ssl, last_used_monotonic]>
             @contexts = {}  # TLS settings => OpenSSL::SSL::SSLContext (built once)
-            @open = 0       # connections that exist, idle or in use (handshaking included)
+            @open = 0       # connections that exist, idle or in use (connecting and handshaking included)
             @keys = {}.compare_by_identity  # established ssl => key
             @established = Hash.new(0)      # key => established connections, idle or in use
           end
@@ -181,17 +181,32 @@ module Carbuncle
           def open_connection(forwarder, timeout_ms)
             started = monotonic
             deadline = started + (timeout_ms / 1000.0)
+            # Counted before the connect yields: a caller's may_open checks
+            # `open` against a cap, and every fiber passing that check while
+            # earlier connects were still in flight would overshoot it.
+            @open += 1
             sock = begin
               Socket.tcp(forwarder.address.to_s, forwarder.port, connect_timeout: timeout_ms / 1000.0)
             rescue Errno::ECONNREFUSED, Errno::ECONNRESET => e
               # A reset answering the SYN is a refusal too (the listener went
               # away between SYN and accept).
+              @open -= 1
               return [nil, nil, Result.failure(:connect_refused, error: e)]
             rescue => e
+              @open -= 1
               return [nil, nil, Result.failure(:connect_timeout, error: e)]
             end
-            @open += 1
-            ssl = OpenSSL::SSL::SSLSocket.new(sock, context_for(forwarder))
+            ssl = begin
+              OpenSSL::SSL::SSLSocket.new(sock, context_for(forwarder))
+            rescue => e
+              @open -= 1
+              begin
+                sock.close
+              rescue
+                nil
+              end
+              return [nil, nil, Result.failure(:handshake, error: e)]
+            end
             ssl.sync_close = true
             ssl.hostname = forwarder.auth_name if forwarder.auth_name
             begin
