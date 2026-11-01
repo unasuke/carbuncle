@@ -33,7 +33,7 @@ module Carbuncle
             @config = config
             @ractors = {}
             @supervisor = nil
-            @stop_queue = Queue.new
+            @stop_reader, @stop_writer = IO.pipe
             @stopped = false
             @started_at = nil
             @telemetry_db = nil
@@ -173,14 +173,22 @@ module Carbuncle
             }]
 
             install_signal_traps
-            @stop_queue.pop # block until stop signaled
+            # Wait on a pipe, not a Queue. When this runs on the main thread
+            # (exe/carbuncle-resolver) with no telemetry DB, it is the only
+            # thread in the main Ractor, and Ruby kills the process with "No
+            # live threads left. Deadlock?" once every thread is in Queue#pop
+            # or similar: a signal trap does not count as something that could
+            # wake it. A thread blocked in IO is not counted that way. Queue#pop
+            # with a timeout would also avoid the check, but a trap does not
+            # interrupt it, so a stop would wait for the timeout.
+            @stop_reader.read(1)
             shutdown_sequence
           end
 
           def stop
             return if @stopped
             @stopped = true
-            @stop_queue << :stop
+            @stop_writer.write_nonblock(".", exception: false)
           end
 
           def stats

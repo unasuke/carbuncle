@@ -14,7 +14,8 @@ module Carbuncle
           @config: untyped
           @ractors: Hash[Symbol, untyped]
           @supervisor: Carbuncle::Resolver::Engines::Ractor::Supervisor?
-          @stop_queue: Queue
+          @stop_reader: IO
+          @stop_writer: IO
           @stopped: bool
           @started_at: Float?
 
