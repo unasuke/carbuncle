@@ -115,12 +115,26 @@ module Carbuncle
           algorithm_supported?(ds.algorithm) && DS_DIGESTS.key?(ds.digest_type)
         end
 
-        # Phase 6 spec B-8: an RSA key longer than dnssec_max_rsa_bits counts as
-        # unsupported (each verification with it costs too much).
+        # Longest RSA public exponent accepted, in bytes (64 bits). OpenSSL
+        # already refuses more for moduli over 3072 bits; below that a huge
+        # exponent would make each verification as costly as a private-key op.
+        MAX_RSA_EXPONENT_BYTES = 8
+
+        # Phase 6 spec B-8: an RSA key longer than dnssec_max_rsa_bits, or with
+        # an exponent over MAX_RSA_EXPONENT_BYTES, counts as unsupported (each
+        # verification with it costs too much).
         def usable_key?(dnskey, limits)
           return true unless %i[rsa_sha256 rsa_sha512].include?(ALGORITHMS[dnskey.algorithm])
+          exp_len = rsa_exponent_bytes(dnskey.public_key)
+          return false if exp_len.nil? || exp_len.zero? || exp_len > MAX_RSA_EXPONENT_BYTES
           bits = rsa_modulus_bits(dnskey.public_key)
           !bits.nil? && bits <= limits.dnssec_max_rsa_bits
+        end
+
+        # Length of an RFC 3110 RSA key's exponent, nil when malformed.
+        def rsa_exponent_bytes(key)
+          return nil if key.bytesize < 3
+          key.getbyte(0).zero? ? ((key.getbyte(1) << 8) | key.getbyte(2)) : key.getbyte(0)
         end
 
         # Modulus length of an RFC 3110 RSA public key, nil when malformed.

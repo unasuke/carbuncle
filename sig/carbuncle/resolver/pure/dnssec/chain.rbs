@@ -55,6 +55,7 @@ module Carbuncle
           def self?.start_final_verification: (State) -> State
           def self?.confirm_insecure_delegation: (State) -> State
           def self?.step_over: (State, String) -> State
+          def self?.insecure_by_key_size?: (Array[untyped], Array[untyped], untyped) -> bool
           def self?.confirm_denial: (State) -> State
           def self?.denial_result: (State, Array[untyped], String, Integer, parent: String) -> Symbol?
           def self?.secure: (State) -> State

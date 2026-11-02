@@ -20,9 +20,11 @@ module Carbuncle
         def self?.signing_owner: (String, Integer) -> String
         def self?.ds_digest: (untyped, Integer) -> String?
         def self?.ds_matches?: (untyped, untyped) -> bool
+        MAX_RSA_EXPONENT_BYTES: Integer
         def self?.supported_ds?: (untyped) -> bool
         def self?.usable_key?: (untyped, untyped) -> bool
         def self?.rsa_modulus_bits: (String) -> Integer?
+        def self?.rsa_exponent_bytes: (String) -> Integer?
         def self?.verify_signature: (Integer, untyped, String, String) -> bool
         def self?.rsa_pkey: (String) -> untyped
         def self?.ec_pkey: (String, String) -> untyped

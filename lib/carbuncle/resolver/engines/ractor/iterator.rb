@@ -234,7 +234,7 @@ module Carbuncle
           def self.store_validated(query, response, result, ext_meta, wl_cache, cache_r, limits, wall_now)
             q = query.questions.first
             state = result.dnssec_state
-            verdict = (state == :secure || state == :insecure)
+            verdict = state == :secure || state == :insecure
             cw = Carbuncle::Resolver::Shared::CacheWrite
             if (deferred = ext_meta[:deferred_key])
               entry =

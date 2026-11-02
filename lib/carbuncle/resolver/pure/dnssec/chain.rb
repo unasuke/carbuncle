@@ -189,9 +189,12 @@ module Carbuncle
             dnskeys = fetch.rrset.rrs
             ds_set = ds_set_for(state, zone).select { |ds| Pure::DNSSEC.supported_ds?(ds) }
             matched = dnskeys.select { |k| ds_set.any? { |ds| Pure::DNSSEC.ds_matches?(ds, k) } }
-            # B-8: the DS points only at keys too large to verify with — the same
-            # as an unsupported algorithm.
-            if !matched.empty? && matched.none? { |k| Pure::DNSSEC.usable_key?(k, state.limits) }
+            # B-8: every supported DS points at a key too large to verify with —
+            # the same as an unsupported algorithm. The DNSKEY RRset is not yet
+            # authenticated, so decide only from what the DS hashes vouch for:
+            # each DS must find its key here. A DS whose key is missing (an
+            # attacker may have stripped the usable one) is no downgrade.
+            if insecure_by_key_size?(ds_set, dnskeys, state.limits)
               return state.with(result: {state: :insecure, reason: :unsupported_key_size})
             end
             matched = matched.select { |k| Pure::DNSSEC.usable_key?(k, state.limits) }
@@ -203,6 +206,14 @@ module Carbuncle
             return state.with(result: {state: :bogus, reason: :dnskey_missing}) if matched.empty?
             state.with(phase: :verify_dnskey,
               scratch: state.scratch.merge(dnskey_rrset: fetch.rrset, ds_matched_keys: matched.freeze, established_keys: dnskeys.freeze))
+          end
+
+          def insecure_by_key_size?(ds_set, dnskeys, limits)
+            return false if ds_set.empty?
+            ds_set.all? do |ds|
+              key = dnskeys.find { |k| Pure::DNSSEC.ds_matches?(ds, k) }
+              key && !Pure::DNSSEC.usable_key?(key, limits)
+            end
           end
 
           # DS set used to validate zones[zi]'s DNSKEY: the parent's fetched DS,

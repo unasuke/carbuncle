@@ -223,6 +223,39 @@ class TestDnssecChain < Minitest::Test
     assert_equal 2048, DNSSEC.rsa_modulus_bits(key.public_key)
   end
 
+  # Automated security review of the B-8 commit: the DNSKEY RRset is not yet
+  # authenticated when the key-size decision is made. Stripping the usable key
+  # must not turn a zone with an oversized second key into "insecure".
+  def test_stripping_the_usable_key_is_not_a_downgrade
+    rsa = OpenSSL::PKey::RSA.generate(2048)
+    e = rsa.e.to_s(2)
+    big = D::DNSKEY.new(name: "example.", ttl: 3600, flags: 257, protocol: 3, algorithm: 8,
+      public_key: [e.bytesize].pack("C") + e + rsa.n.to_s(2))
+    big_ds = D::DS.new(name: "example.", ttl: 3600, key_tag: D.key_tag(big), algorithm: 8, digest_type: 2,
+      digest: DNSSEC.ds_digest(big, 2))
+    both_ds = @root.sign_rrset("example.", W::TYPE[:DS], [@example.ds, big_ds])
+    stripped = Chain::RRSet.new(owner: "example.", type: W::TYPE[:DNSKEY], rrs: [big].freeze, rrsigs: [].freeze)
+    fetches = base_fetches.merge(
+      ["example.", :DS] => Chain::Fetch.new(rrset: both_ds, denial: nil),
+      ["example.", :DNSKEY] => Chain::Fetch.new(rrset: stripped, denial: nil)
+    )
+    limits = Carbuncle::Resolver::Shared::LIMITS_V0.with(dnssec_max_rsa_bits: 1024)
+    state = Chain.start(query: {qname: "www.example.", qtype: W::TYPE[:A], qclass: 1},
+      kind: :positive, answer: www_a_rrset, trust_anchors: @anchors, now: NOW, limits: limits)
+    assert_equal :bogus, drive(state, fetches).first
+  end
+
+  def test_rsa_key_with_an_oversized_exponent_is_unusable
+    limits = Carbuncle::Resolver::Shared::LIMITS_V0
+    n = "\xC1".b + ("\x01".b * 255) # a 2048-bit modulus
+    small = D::DNSKEY.new(name: "example.", ttl: 1, flags: 256, protocol: 3, algorithm: 8, public_key: "\x03\x01\x00\x01".b + n)
+    huge_e = "\x01".b * 200
+    huge = D::DNSKEY.new(name: "example.", ttl: 1, flags: 256, protocol: 3, algorithm: 8,
+      public_key: [0, huge_e.bytesize].pack("Cn") + huge_e + n)
+    assert DNSSEC.usable_key?(small, limits)
+    refute DNSSEC.usable_key?(huge, limits)
+  end
+
   def flip(bytes)
     out = bytes.dup
     out.setbyte(out.bytesize - 1, out.getbyte(out.bytesize - 1) ^ 0x01)

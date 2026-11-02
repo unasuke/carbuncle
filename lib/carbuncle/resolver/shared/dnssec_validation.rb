@@ -42,7 +42,7 @@ module Carbuncle
           ad = DNS::Response.ad_value(dnssec_state, client_query)
           # R-44: out of time before validation finished. Not proven bogus, so
           # no EDE and no bad cache, but nothing unvalidated goes out either.
-          timed_out = (dnssec_state == :indeterminate && reason == :timeout)
+          timed_out = dnssec_state == :indeterminate && reason == :timeout
           servfail = timed_out || DNS::Response.fail_closed?(dnssec_state)
           ede = (servfail && !timed_out) ? [DNS::EDE.option_for(reason || :dnssec_bogus)].freeze : [].freeze
           Result.new(dnssec_state: dnssec_state, ad: ad, ede_options: ede, servfail: servfail, reason: reason)

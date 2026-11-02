@@ -174,7 +174,7 @@ module Carbuncle
           q = client_query.questions.first
           key = Pure::Cache::Key.new(name_lc: q.qname.downcase, qtype: q.qtype, qclass: q.qclass)
           state = result.dnssec_state
-          verdict = (state == :secure || state == :insecure)
+          verdict = state == :secure || state == :insecure
           cd = client_query.header.cd == 1
           write = outcome[:deferred] ? (cd || verdict) : (outcome[:hit_state] == :indeterminate && !cd && verdict)
           return unless write

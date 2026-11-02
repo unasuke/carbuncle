@@ -139,7 +139,7 @@ module Carbuncle
             cache = @engine.cache
             key = C::Key.new(name_lc: q.qname.downcase, qtype: q.qtype, qclass: q.qclass)
             state = result.dnssec_state
-            verdict = (state == :secure || state == :insecure)
+            verdict = state == :secure || state == :insecure
             limits = @engine.limits
             if (deferred = ext_meta[:deferred_key])
               entry =
