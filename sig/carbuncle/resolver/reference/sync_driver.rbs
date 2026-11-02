@@ -16,6 +16,7 @@ module Carbuncle
         @stop: bool
         @udp_sock: UDPSocket?
         @tcp_sock: TCPServer?
+        @tcp_conns: Hash[untyped, Hash[Symbol, untyped]]
         @previous_handlers: Hash[String, untyped]?
 
         def initialize: (
@@ -44,6 +45,14 @@ module Carbuncle
         def serve_once: () -> void
         def handle_udp: () -> void
         def handle_tcp: () -> void
+        def serve_tcp_conn: (untyped) -> void
+        def take_frame: (Hash[Symbol, untyped]) -> String?
+        def write_tcp: (untyped, String) -> bool
+        def expire_tcp_conns: () -> void
+        def tcp_conn_deadline: (Hash[Symbol, untyped]) -> Float
+        def select_timeout: () -> Float
+        def drop_tcp_conn: (untyped) -> void
+        def close_quietly: (untyped) -> void
         def handle: (String) -> String?
         def stub_state: (Pure::Wire::Message) -> Pure::Iterative::State
         def run_state_machine: (Pure::Iterative::State, ?deadline: Float?, ?defer_cache: bool) -> Pure::Wire::Message

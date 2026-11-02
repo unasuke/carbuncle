@@ -9,10 +9,9 @@ module Carbuncle
       # logic (cache_ns_rrset / cache_put_from in SyncDriver,
       # build_ns_cache_entry / build_cache_entry in Iterator). The builders
       # return a Pure::Cache::Entry (or nil when nothing should be cached); the
-      # caller owns Key construction and the actual put, because the Key's
-      # name_lc differs between callers (final qname) from the Entry owner
-      # (original client qname) on CNAME chains — a pre-existing quirk preserved
-      # here.
+      # caller owns Key construction and the actual put. Every driver keys an
+      # answer by the client's question (Phase 6 spec R-22), the same name the
+      # Entry owner carries.
       module CacheWrite
         module_function
 

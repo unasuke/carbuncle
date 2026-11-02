@@ -47,6 +47,9 @@ module Carbuncle
           @stop = false
           @udp_sock = nil
           @tcp_sock = nil
+          # Open TCP connections, served alongside the listeners by serve_once
+          # (Phase 6 spec D-3): conn => {buf:, active_at:, frame_at:}.
+          @tcp_conns = {}
         end
 
         def start
@@ -74,6 +77,8 @@ module Carbuncle
           end
           @logger.info("driver.stopped")
         ensure
+          @tcp_conns.each_key { |conn| close_quietly(conn) }
+          @tcp_conns.clear
           @udp_sock&.close
           @tcp_sock&.close
         end
@@ -244,14 +249,21 @@ module Carbuncle
           # Signal not available; ignore.
         end
 
+        # One thread, one select over the listeners and every open TCP
+        # connection. A query is resolved before the next is read, so the
+        # oracle stays simple; it just no longer drops a connection after the
+        # first answer.
         def serve_once
-          ready, = IO.select([@udp_sock, @tcp_sock], nil, nil, 1.0)
+          expire_tcp_conns
+          ready, = IO.select([@udp_sock, @tcp_sock] + @tcp_conns.keys, nil, nil, select_timeout)
           return unless ready
           ready.each do |io|
             if io.equal?(@udp_sock)
               handle_udp
             elsif io.equal?(@tcp_sock)
               handle_tcp
+            elsif @tcp_conns.key?(io)
+              serve_tcp_conn(io)
             end
           end
         rescue => e
@@ -268,24 +280,97 @@ module Carbuncle
           @udp_sock.send(response_bytes, 0, from[3], from[1])
         end
 
+        # Accept a TCP client and keep it (Phase 6 spec D-3, ADR-049): it may
+        # send any number of queries (RFC 7766 §6.2.3). Over
+        # tcp_max_connections the new one is closed, as in the engines.
         def handle_tcp
-          conn, = @tcp_sock.accept
-          begin
-            len_bytes = conn.read(2)
-            return if len_bytes.nil? || len_bytes.bytesize < 2
-            length = len_bytes.unpack1("n")
-            packet = conn.read(length)
-            return if packet.nil? || packet.bytesize < length
-            response_bytes = handle(packet)
-            return if response_bytes.nil?
-            conn.write([response_bytes.bytesize].pack("n") + response_bytes)
-          ensure
-            begin
-              conn.close
-            rescue
-              nil
-            end
+          conn = @tcp_sock.accept_nonblock(exception: false)
+          return if conn == :wait_readable || conn.nil?
+          if @tcp_conns.size >= @limits.tcp_max_connections
+            close_quietly(conn)
+            return
           end
+          @tcp_conns[conn] = {buf: +"".b, active_at: monotonic, frame_at: nil}
+        end
+
+        # Read what has arrived and answer every complete frame, in order. EOF,
+        # a reset, or a frame we cannot answer closes the connection.
+        def serve_tcp_conn(conn)
+          st = @tcp_conns[conn]
+          chunk = conn.read_nonblock(65_535, exception: false)
+          return if chunk == :wait_readable
+          return drop_tcp_conn(conn) if chunk.nil?
+          st[:frame_at] ||= monotonic
+          st[:buf] << chunk
+          while (packet = take_frame(st))
+            response_bytes = handle(packet)
+            return drop_tcp_conn(conn) if response_bytes.nil?
+            return drop_tcp_conn(conn) unless write_tcp(conn, [response_bytes.bytesize].pack("n") + response_bytes)
+            st[:active_at] = monotonic
+            st[:frame_at] = st[:buf].empty? ? nil : monotonic
+          end
+        rescue IOError, SystemCallError
+          drop_tcp_conn(conn)
+        end
+
+        def take_frame(st)
+          buf = st[:buf]
+          return nil if buf.bytesize < 2
+          length = buf.unpack1("n")
+          return nil if buf.bytesize < 2 + length
+          packet = buf.byteslice(2, length)
+          st[:buf] = buf.byteslice(2 + length, buf.bytesize - 2 - length) || +"".b
+          packet
+        end
+
+        # The response goes out within tcp_listener_read_timeout_ms, like the
+        # rest of the frame (C-1); a client that does not read is dropped.
+        def write_tcp(conn, bytes)
+          deadline = monotonic + (@limits.tcp_listener_read_timeout_ms / 1000.0)
+          until bytes.empty?
+            n = conn.write_nonblock(bytes, exception: false)
+            if n == :wait_writable
+              remaining = deadline - monotonic
+              return false if remaining <= 0 || IO.select(nil, [conn], nil, remaining).nil?
+              next
+            end
+            bytes = bytes.byteslice(n, bytes.bytesize - n)
+          end
+          true
+        end
+
+        # Idle past tcp_listener_idle_timeout_ms since the last answer, or a
+        # frame left half-sent past tcp_listener_read_timeout_ms: close.
+        def expire_tcp_conns
+          now = monotonic
+          @tcp_conns.select { |_, st| tcp_conn_deadline(st) <= now }.each_key { |conn| drop_tcp_conn(conn) }
+        end
+
+        def tcp_conn_deadline(st)
+          if st[:frame_at]
+            st[:frame_at] + (@limits.tcp_listener_read_timeout_ms / 1000.0)
+          else
+            st[:active_at] + (@limits.tcp_listener_idle_timeout_ms / 1000.0)
+          end
+        end
+
+        # Wake for stop at least once a second, and in time to expire a
+        # connection.
+        def select_timeout
+          return 1.0 if @tcp_conns.empty?
+          nearest = @tcp_conns.each_value.map { |st| tcp_conn_deadline(st) }.min
+          (nearest - monotonic).clamp(0.0, 1.0)
+        end
+
+        def drop_tcp_conn(conn)
+          @tcp_conns.delete(conn)
+          close_quietly(conn)
+        end
+
+        def close_quietly(io)
+          io.close
+        rescue IOError, SystemCallError
+          nil
         end
 
         def handle(packet)
