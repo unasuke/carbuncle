@@ -52,12 +52,12 @@ module Carbuncle
 
           private
 
-          # Past max_servers, drop the least recently used semaphores nobody
-          # holds or waits on.
+          # Make room for one more entry within max_servers, dropping the least
+          # recently used semaphores nobody holds or waits on.
           def evict_idle
-            return if @sems.size <= @max_servers
+            return if @sems.size < @max_servers
             @sems.each do |ip, sem|
-              break if @sems.size <= @max_servers
+              break if @sems.size < @max_servers
               @sems.delete(ip) if sem.count.zero? && !sem.blocking?
             end
           end
