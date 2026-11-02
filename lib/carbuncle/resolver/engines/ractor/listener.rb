@@ -20,7 +20,7 @@ module Carbuncle
         # 100ms, then on socket-close the recv path raises IOError which the
         # outer `begin/rescue` converts into a clean exit.
         module Listener
-          def self.spawn(id:, transport:, host:, port:, iterators:, telemetry:, rate_limit_qps:, rate_limit_burst:, bucket_capacity: 10_000, query_log: :blocked_only, engine_name: Carbuncle::Resolver::Engines::Ractor::Engine::NAME, tls: nil, handshake_timeout_ms: 3000, idle_timeout_ms: 10_000)
+          def self.spawn(id:, transport:, host:, port:, iterators:, telemetry:, rate_limit_qps:, rate_limit_burst:, bucket_capacity: 10_000, query_log: :blocked_only, engine_name: Carbuncle::Resolver::Engines::Ractor::Engine::NAME, tls: nil, handshake_timeout_ms: 3000, idle_timeout_ms: 10_000, limits: Carbuncle::Resolver::Shared::LIMITS_V0)
             # Phase 5 DoT (ADR-047): for :dot listeners the TLS cert/key paths are
             # passed as shareable strings and the SSLContext is built inside the
             # Ractor (SSLContext is not Ractor-shareable).
@@ -30,9 +30,9 @@ module Carbuncle
             ::Ractor.new(
               id, transport, host, port, iterators, telemetry,
               rate_limit_qps, rate_limit_burst, bucket_capacity, query_log.to_sym, engine_name,
-              cert_path, key_path, chain_path, handshake_timeout_ms, idle_timeout_ms,
+              cert_path, key_path, chain_path, handshake_timeout_ms, idle_timeout_ms, limits,
               name: "listener-#{transport}-#{id}"
-            ) do |my_id, t, addr, p, iters, tel, qps, burst, bucket_cap, qlog, eng_name, cpath, kpath, chpath, hs_timeout_ms, idle_timeout_ms|
+            ) do |my_id, t, addr, p, iters, tel, qps, burst, bucket_cap, qlog, eng_name, cpath, kpath, chpath, hs_timeout_ms, idle_timeout_ms, lims|
               begin
                 sock = Carbuncle::Resolver::Engines::Ractor::Listener.build_socket(t, addr, p)
                 dot_ctx = (t == :dot) ? Carbuncle::Resolver::Shared::Tls.build_server_context(cert_path: cpath, key_path: kpath, chain_path: chpath) : nil
@@ -185,7 +185,10 @@ module Carbuncle
                 # Wait for ResolveReply (Q2: serial).
                 reply = ::Ractor.receive
                 if reply.respond_to?(:response_bytes)
-                  Carbuncle::Resolver::Engines::Ractor::Listener.send_back(t, sock, conn, from, reply.response_bytes)
+                  # Phase 6 spec C-6 (ADR-071): only UDP is cut to the client's buffer.
+                  out = reply.response_bytes
+                  out = Carbuncle::Resolver::Pure::Wire.fit_udp(out, query, lims) if t == :udp
+                  Carbuncle::Resolver::Engines::Ractor::Listener.send_back(t, sock, conn, from, out)
                   response_sent_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
                   # Denominator-mate of listener_handshake_ok (ADR-051): counted
                   # per response actually sent over DoT, before any query_log

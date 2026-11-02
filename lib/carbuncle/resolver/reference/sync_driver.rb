@@ -262,6 +262,9 @@ module Carbuncle
           packet, from = @udp_sock.recvfrom(4096)
           response_bytes = handle(packet)
           return if response_bytes.nil?
+          # Phase 6 spec C-6 (ADR-071): only UDP is cut to the client's buffer.
+          # handle decoded the packet already, so this decode cannot fail.
+          response_bytes = Pure::Wire.fit_udp(response_bytes, Pure::Wire.decode(packet), @limits)
           @udp_sock.send(response_bytes, 0, from[3], from[1])
         end
 

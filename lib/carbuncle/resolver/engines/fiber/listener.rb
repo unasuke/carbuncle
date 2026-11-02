@@ -123,7 +123,8 @@ module Carbuncle
             query = decode(packet)
             return if query.nil?
             bytes, meta = @engine.iterator.handle(query)
-            @socket.send(bytes, 0, from[3], from[1])
+            # Phase 6 spec C-6 (ADR-071): only UDP is cut to the client's buffer.
+            @socket.send(W.fit_udp(bytes, query, @engine.limits), 0, from[3], from[1])
             after_send(query, meta, client_addr, recv_at, :udp)
           rescue IOError, Errno::EBADF
             nil

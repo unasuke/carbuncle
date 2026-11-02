@@ -1,0 +1,10 @@
+module Carbuncle
+  module Resolver
+    module Pure
+      module Wire
+        def self.fit_udp: (String, Message?, untyped) -> String
+        def self.udp_limit: (Message?, untyped) -> Integer
+      end
+    end
+  end
+end

@@ -64,6 +64,8 @@ module Carbuncle
         target_fetch_policy: [3, 2, 1, 0, 0].freeze,
         max_response_bytes_no_edns: 512,
         max_response_bytes_edns: 4096,
+        # Not read anywhere: client UDP responses are cut by bytes, not by RR
+        # count (Phase 6 spec C-6 / ADR-071). Kept so existing configs load.
         max_rrs_per_message: 64,
         negative_max_ttl: 3600,
         positive_max_ttl: 86400,

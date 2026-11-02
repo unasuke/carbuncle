@@ -1899,6 +1899,8 @@ coalescing のメカニズムは Ractor (中央 Ractor) と Fiber (`Async::Condi
 
 **スコープ外 (別タスク)**: 応答→クライアント方向の TC/truncate (resolver が返す応答を EDNS udp_size 超過時に truncate して tc:1 を立てる処理) は未実装 (`codec.rb` `estimate_size` 未使用、`response_skeleton` tc:0 固定)。本 ADR は上流方向のみ。
 
+**2026-11-02 訂正**: 「別タスク」のまま、クライアントへの UDP 応答はクライアントの EDNS バッファを見ずに丸ごと送られていた。EDNS を付けない (512 バイトの) クライアントにも 512 を超える応答を TC=0 で送っていたので、512 バイトで読むクライアントには途中で切れたデータグラムが届き、TC が無いので TCP で取り直すきっかけも無かった。フォワーダも上流の TC=1 を TC=0 に書き換えてキャッシュしていた (Phase 6 spec R-21)。ADR-071 で、3 エンジンの UDP 送信箇所で切り詰めるようにした。
+
 **関連**: ADR-040 (DNSSEC 検証 / dnssec_state)、ADR-041 (DNSSEC telemetry)、`pure/iterative/state_machine.rb`、`engines/{fiber,ractor}/iterator.rb`、`reference/sync_driver.rb`
 
 ---
@@ -2333,6 +2335,19 @@ sudo journalctl -u carbuncle-resolver --since "-7d" -o cat \
 - DNSSEC の有効・無効にかかわらず適用する。結果として、NS のホスト名をクライアントが引くと、初回は上流に問い合わせる。
 
 **関連**: ADR-069、Phase 6 spec B-6、`pure/cache/entry.rb`、`pure/cache/lru.rb`、`shared/cache_write.rb`、`pure/iterative/state_machine.rb`、各エンジンの iterator。
+
+### ADR-071: クライアントへの UDP 応答を受け取れる大きさに切り詰める
+
+**背景**: ADR-042 は上流の TC=1 を TCP で取り直す方向だけを入れ、クライアントへの方向は別タスクにしていた。そのまま、3 エンジンとも UDP 応答をクライアントのバッファにかかわらず丸ごと送り、TC も立てなかった (`response_skeleton` の `tc: 0` 固定、`limits.max_response_bytes_*` は未使用)。フォワーダは上流の TC=1 を TC=0 に書き換えてキャッシュしていた (Phase 6 spec R-21)。
+
+**決定**:
+- pure 層の `Pure::Wire.fit_udp(bytes, query, limits)` がエンコード済みの応答を受け、収まればそのまま、収まらなければ切り詰めた応答を返す。上限は、クエリに EDNS があれば `min(max(udp_size, 512), limits.max_response_bytes_edns)` (RFC 6891 §6.2.5: 512 未満は 512 とみなす)、無ければ `limits.max_response_bytes_no_edns` (512)。
+- 超えた応答は header と question と OPT だけを残し、answer / authority / additional を空にして TC=1 を立てる。セクションの途中では切らない (半端な RRset は無いより悪い。Unbound も同じ)。クライアントは TCP で取り直す (RFC 2181 §9、RFC 7766 §5)。
+- 通すのは UDP の送信箇所だけ (Fiber `Listener#respond_udp`、Ractor listener の ResolveReply 送信、SyncDriver `handle_udp`)。TCP / DoT / DoH は全体を返す。Ractor listener は `limits:` を受け取るようにした。
+- フォワーダは上流の TC を `relay_response` でそのまま渡し、`CacheWrite.build_answer_entry` は TC=1 の応答をキャッシュしない。
+- `max_rrs_per_message` は使わない。送る側はバイト数で切れば足りる。既存の設定が読めるようキーは残す。
+
+**関連**: ADR-042 (訂正)、Phase 6 spec C-6、`pure/wire/truncation.rb`、`pure/forwarding/forwarder.rb`、`shared/cache_write.rb`、`test/engines/conformance/test_udp_truncation.rb`。
 
 ### ADR-072: FiberEngine の権威 IP ごとの同時問い合わせ上限と、上流待ちの期限
 

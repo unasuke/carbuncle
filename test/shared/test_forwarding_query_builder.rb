@@ -113,4 +113,27 @@ class TestForwardingQueryBuilder < Minitest::Test
     relayed = F.relay_response(upstream, cq)
     assert_nil relayed.edns
   end
+
+  # Phase 6 spec C-6 (R-21): an upstream TC=1 used to be relayed as TC=0, so
+  # the client took a truncated answer as complete, and it was cached too.
+  def test_relay_response_keeps_upstream_truncation
+    cq = client_query
+    upstream = WireBuilder.response(query: client_query)
+    upstream = upstream.with(header: upstream.header.with(tc: 1))
+    relayed = F.relay_response(upstream, cq)
+    assert_equal 1, relayed.header.tc
+  end
+
+  def test_a_truncated_response_is_not_cached
+    cq = client_query
+    upstream = WireBuilder.response(
+      query: client_query,
+      answers: [W::RR::A.new(name: "example.com.", ttl: 60, addr: IPAddr.new("192.0.2.1").freeze)]
+    )
+    whole = F.relay_response(upstream, cq)
+    cut = F.relay_response(upstream.with(header: upstream.header.with(tc: 1)), cq)
+    args = {question: cq.questions.first, limits: Carbuncle::Resolver::Shared::LIMITS_V0, now: 0.0}
+    refute_nil Carbuncle::Resolver::Shared::CacheWrite.answer_entry(response: whole, **args)
+    assert_nil Carbuncle::Resolver::Shared::CacheWrite.answer_entry(response: cut, **args)
+  end
 end

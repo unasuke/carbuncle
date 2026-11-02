@@ -14,7 +14,11 @@ module Carbuncle
             rate_limit_burst: Integer,
             ?bucket_capacity: Integer,
             ?query_log: Symbol,
-            ?engine_name: String
+            ?engine_name: String,
+            ?tls: Hash[Symbol, String?]?,
+            ?handshake_timeout_ms: Integer,
+            ?idle_timeout_ms: Integer,
+            ?limits: untyped
           ) -> ::Ractor
 
           def self?.build_socket: (Symbol, String, Integer) -> untyped

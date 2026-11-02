@@ -83,6 +83,10 @@ module Carbuncle
         def build_answer_entry(question, response, limits, now)
           return nil unless response.is_a?(Pure::Wire::Message)
           return nil if question.nil?
+          # A truncated response is incomplete (Phase 6 spec C-6): the
+          # forwarder relays an upstream TC=1 as-is, and it must not be served
+          # from the cache as if it were the whole answer.
+          return nil if response.header.tc == 1
           rcode = response.header.rcode
 
           if rcode == Pure::Wire::RCODE[:nxdomain] || (rcode == Pure::Wire::RCODE[:noerror] && response.answers.empty?)

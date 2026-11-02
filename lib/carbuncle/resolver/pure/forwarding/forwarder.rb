@@ -73,7 +73,9 @@ module Carbuncle
 
         # Rebuild the client-facing response from an upstream answer. The upstream
         # used our own TXID, so the header is reconstructed: id = client's id,
-        # qr=1/ra=1/aa=0/tc=0, rd echoed, ad=0 (cleared — when DNSSEC is on the
+        # qr=1/ra=1/aa=0, tc copied from upstream (Phase 6 spec C-6: a truncated
+        # upstream answer stays marked truncated, and CacheWrite does not cache
+        # it), rd echoed, ad=0 (cleared — when DNSSEC is on the
         # later finalize_dnssec sets AD via apply). rcode and the answer/authority/
         # additional sections are relayed verbatim. The EDNS OPT is reconstructed
         # from the client (present only if the client sent EDNS), mirroring
@@ -90,7 +92,7 @@ module Carbuncle
           edns = client_query.edns ? rebuild_edns(client_query) : nil
           header = W::Header.new(
             id: client_query.header.id,
-            qr: 1, opcode: client_query.header.opcode, aa: 0, tc: 0,
+            qr: 1, opcode: client_query.header.opcode, aa: 0, tc: upstream_msg.header.tc,
             rd: client_query.header.rd, ra: 1, z: 0, ad: 0, cd: client_query.header.cd,
             rcode: upstream_msg.header.rcode,
             qd_count: questions.length,
