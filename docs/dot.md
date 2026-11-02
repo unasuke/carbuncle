@@ -134,6 +134,7 @@ cert/key の権限と 853 番ポートの開放については `docs/operations.
 | `dot_listener_handshake_timeout_ms` | 3000 | inbound ハンドシェイク deadline（1 メッセージの読み取り上限も兼ねる） |
 | `dot_listener_idle_timeout_ms` | 30000 | inbound DoT 接続を無通信で保持する上限（延ばしても効かない。下記参照） |
 | `tcp_listener_idle_timeout_ms` | 10000 | 平文 TCP 接続を無通信で保持する上限 |
+| `tcp_listener_read_timeout_ms` | 3000 | 平文 TCP で 1 フレームを読み切る (と応答を書き切る) 上限。最初の 1 バイトから数える（FiberEngine） |
 | `tcp_max_connections` | 256 | listener 毎の同時 **平文 TCP** 接続上限（FiberEngine で強制） |
 | `dot_max_concurrent_handshakes` | 64 | listener 毎の同時進行 TLS ハンドシェイク（超過分は待つ） |
 | `dot_max_connections` | 512 | listener 毎の同時 DoT 接続上限（FiberEngine で強制） |
@@ -146,6 +147,9 @@ DoT リスナも平文 TCP リスナも、**1 接続で任意個のクエリ**�
 - クライアントが閉じた / EOF
 - 無通信が `dot_listener_idle_timeout_ms`（DoT）/ `tcp_listener_idle_timeout_ms`
   （平文 TCP）を超えた
+- フレームの途中で止まった: 読み始めてから `dot_listener_handshake_timeout_ms`（DoT）/
+  `tcp_listener_read_timeout_ms`（平文 TCP）以内にフレームが揃わない、または応答を
+  書き切れない
 - 不正なフレーム、デコード不能なクエリ、レートリミット超過
 
 DoT の idle が長いのは、TLS ハンドシェイクの再実行コストが高く、RFC 7858 §3.4 が

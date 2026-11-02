@@ -37,6 +37,9 @@ module Carbuncle
           # for HTTP/2, which is what makes this work at all.
           CLIENT_ADDR_KEY = :carbuncle_doh_client_addr
 
+          # How often #run checks Engine#stopped? (same as Listener).
+          POLL_INTERVAL = 0.5
+
           def initialize(engine:, id:, host:, port:, path:, tls:, bucket_capacity: 10_000)
             @engine = engine
             @id = id
@@ -66,7 +69,17 @@ module Carbuncle
             # Driving accept ourselves (instead of server.run) is what gives us
             # the per-connection hook: the cap, the client address and the
             # handshake counter all live here.
-            endpoint.accept { |peer, address| serve(server, peer, address) }
+            #
+            # Phase 6 spec C-2 (R-27): the accept loop runs in a child task so
+            # this one can watch #stopped? like every other listener. Stopping
+            # the child unwinds the endpoint's bind block, which closes the
+            # socket, and stops the connection tasks under it.
+            accept_task = Async::Task.current.async do
+              endpoint.accept { |peer, address| serve(server, peer, address) }
+            end
+            sleep POLL_INTERVAL until @engine.stopped?
+          ensure
+            accept_task&.stop
           end
 
           private

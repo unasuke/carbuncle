@@ -20,7 +20,11 @@ module Carbuncle
           def accept_tcp: (untyped task) -> void
           def respond_udp: (String packet, untyped from, untyped client_addr, Float recv_at) -> void
           def respond_tcp: (untyped conn, Float recv_at) -> void
-          def write_tcp: (untyped conn, String bytes) -> void
+          def write_tcp: (untyped conn, String bytes, Float deadline) -> bool
+          def io_read_n: (untyped io, Integer n, Float deadline) -> (String | :timeout | nil)
+          def wait_readable_or_stop: (untyped io, Float deadline) -> bool
+          def wait_writable_or_stop: (untyped io, Float deadline) -> bool
+          def tcp_frame_timeout: (untyped client_addr) -> nil
           def rate_ok?: (untyped client_addr, String packet) { (String) -> void } -> bool
           def build_refused: (String packet) -> String?
           def decode: (String packet) -> untyped

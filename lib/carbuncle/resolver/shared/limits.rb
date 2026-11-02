@@ -25,6 +25,9 @@ module Carbuncle
         # Inbound stream listeners: how long a connection may sit idle between
         # queries before we close it (RFC 7766 §6.2.3 / RFC 7858 §3.4).
         :tcp_listener_idle_timeout_ms,
+        # How long the rest of a plain-TCP frame may take once its first byte
+        # is in (Phase 6 spec C-1).
+        :tcp_listener_read_timeout_ms,
         :dot_listener_idle_timeout_ms,
         :tcp_max_connections,
         # Phase 5 DoH (RFC 8484). Only the FiberEngine reads these (ADR-056).
@@ -82,6 +85,11 @@ module Carbuncle
         # RFC 7858 §3.4 treats a completed TLS handshake as both parties opting
         # in to keeping the connection open.
         tcp_listener_idle_timeout_ms: 10000,
+        # Once a plain-TCP frame has started, the rest of it (and the reply's
+        # write) must finish within this, so a client that sends one byte and
+        # goes quiet cannot hold a tcp_max_connections slot. DoT bounds the
+        # same thing with dot_listener_handshake_timeout_ms (ADR-049).
+        tcp_listener_read_timeout_ms: 3000,
         dot_listener_idle_timeout_ms: 30000,
         # Concurrent connections per plain-TCP listener (ADR-053). Lower than
         # the DoT cap because 53/TCP is mostly UDP truncation fallback, so

@@ -127,23 +127,32 @@ module Carbuncle
           # after the first response breaks every client that reuses its
           # connection (systemd-resolved, stubby, ...) while leaving one-shot
           # clients like kdig working, which is why this went unnoticed.
+          #
+          # Phase 6 spec C-1 (R-26): once a frame's first byte is in, the rest
+          # of it and the reply's write get tcp_listener_read_timeout_ms. Every
+          # wait is also cut into POLL_INTERVAL slices that check #stopped?, so
+          # neither a quiet nor a half-sent connection holds up shutdown.
           def respond_tcp(conn, recv_at)
             client_addr = peer_addr(conn)
             idle = @engine.limits.tcp_listener_idle_timeout_ms / 1000.0
+            frame_timeout = @engine.limits.tcp_listener_read_timeout_ms / 1000.0
             loop do
-              return unless conn.wait_readable(idle)
+              return unless wait_readable_or_stop(conn, monotonic + idle)
               recv_at ||= monotonic
-              len_bytes = conn.read(2)
-              return if len_bytes.nil? || len_bytes.bytesize < 2
+              deadline = monotonic + frame_timeout
+              len_bytes = io_read_n(conn, 2, deadline)
+              return tcp_frame_timeout(client_addr) if len_bytes == :timeout
+              return if len_bytes.nil?
               plen = len_bytes.unpack1("n")
               return if plen > 65535
-              packet = conn.read(plen)
-              return if packet.nil? || packet.bytesize < plen
-              return unless rate_ok?(client_addr, packet) { |refused| write_tcp(conn, refused) }
+              packet = io_read_n(conn, plen, deadline)
+              return tcp_frame_timeout(client_addr) if packet == :timeout
+              return if packet.nil?
+              return unless rate_ok?(client_addr, packet) { |refused| write_tcp(conn, refused, monotonic + frame_timeout) }
               query = decode(packet)
               return if query.nil?
               bytes, meta = @engine.iterator.handle(query)
-              write_tcp(conn, bytes)
+              return tcp_frame_timeout(client_addr) unless write_tcp(conn, bytes, monotonic + frame_timeout)
               after_send(query, meta, client_addr, recv_at, :tcp)
               recv_at = nil # the next query's clock starts when its bytes arrive
             end
@@ -158,8 +167,63 @@ module Carbuncle
             end
           end
 
-          def write_tcp(conn, bytes)
-            conn.write([bytes.bytesize].pack("n") + bytes)
+          # @return [Boolean] false when the peer stopped reading past `deadline`
+          #   (or the engine is stopping)
+          def write_tcp(conn, bytes, deadline)
+            rest = [bytes.bytesize].pack("n") + bytes
+            until rest.empty?
+              n = conn.write_nonblock(rest, exception: false)
+              if n == :wait_writable
+                return false unless wait_writable_or_stop(conn, deadline)
+                next
+              end
+              rest = rest.byteslice(n..)
+            end
+            true
+          end
+
+          # Exact-n read with a deadline. Returns the bytes, :timeout when the
+          # deadline passed, or nil on EOF / engine stop.
+          def io_read_n(io, n, deadline)
+            buf = "".b
+            while buf.bytesize < n
+              chunk = io.read_nonblock(n - buf.bytesize, exception: false)
+              case chunk
+              when nil
+                return nil
+              when :wait_readable
+                return nil if @engine.stopped?
+                return :timeout unless wait_readable_or_stop(io, deadline)
+              else
+                buf << chunk
+              end
+            end
+            buf
+          end
+
+          # Wait for `io` until `deadline`, in POLL_INTERVAL slices so a stopped
+          # engine is noticed. False on timeout or stop.
+          def wait_readable_or_stop(io, deadline)
+            loop do
+              return false if @engine.stopped?
+              remaining = deadline - monotonic
+              return false if remaining <= 0
+              return true if io.wait_readable([remaining, POLL_INTERVAL].min)
+            end
+          end
+
+          def wait_writable_or_stop(io, deadline)
+            loop do
+              return false if @engine.stopped?
+              remaining = deadline - monotonic
+              return false if remaining <= 0
+              return true if io.wait_writable([remaining, POLL_INTERVAL].min)
+            end
+          end
+
+          def tcp_frame_timeout(client_addr)
+            @engine.log(:debug, "listener.tcp_frame_timeout", client: client_addr)
+            nil
           end
 
           # Phase 5 DoT (ADR-047). Accept a connection and service it (TLS

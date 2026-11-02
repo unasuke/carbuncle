@@ -2210,6 +2210,8 @@ coalescing のメカニズムは Ractor (中央 Ractor) と Fiber (`Async::Condi
 - RactorEngine は ADR-052 と同じ理由で対象外 (ワーカーあたり 1 接続、`workers_per_listener` で構造的に頭打ち)。
 - 上限は listener 単位でクライアント単位ではない。
 
+**2026-11-02 訂正**: 接続数の上限は入ったが、平文 TCP にはフレームの読み取りの期限が無かった。`respond_tcp` は最初の 1 バイトで無通信の待ちを抜けると、その後の `conn.read(2)` / `conn.read(plen)` を期限なしで待っていたので、1 バイトだけ送って止まる接続が 256 本あれば上限が埋まり、その fiber は `stopped?` も見ないので停止も止めていた (Phase 6 spec R-26)。DoT は ADR-049 のときから `dot_listener_handshake_timeout_ms` でフレームを縛っている。新しい limits `tcp_listener_read_timeout_ms` (既定 3000) で、フレームの残りと応答の書き込みを縛るようにした。待ちはすべて `POLL_INTERVAL` ごとに `stopped?` を見る。
+
 **関連**: ADR-049 (持続接続にした変更)、ADR-052 (DoT 側・同じ形)、`engines/fiber/listener.rb`、`test/engines/fiber/test_tcp_listener_e2e.rb`。
 
 ### ADR-051: DoT 観測性 層 2 — `dot_*` 時間別カウンタ
