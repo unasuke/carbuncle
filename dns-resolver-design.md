@@ -1882,6 +1882,8 @@ coalescing のメカニズムは Ractor (中央 Ractor) と Fiber (`Async::Condi
 
 **許容した制限**: in-memory タリーは再起動で揮発するため、**進行中 (provisional) hour の DNSSEC 件数は再起動で部分喪失する** (closed hour は確定済みで安定)。allow が永続化されない `blocked_only` では本質的に不可避なので許容する。未知の `dnssec_state` 値は列にマップせず無視し (contract v1 のまま吸収)、必要になれば additive 列追加で別タスク対応。
 
+**2026-11-02 訂正**: `blocked_only` の許可クエリは「`stats_hourly.total` にのみ反映される」(`docs/telemetry-schema.md`、`TelemetryWriter.skip_for_blocked_only?` のコメント) はずだったが、どちらのエンジンも `rollup_hour` に `extra_total` を渡しておらず、`total` / `cached` / `avg_latency_ms` は blocked 行だけから計算されていた (ブロック率がほぼ 100% に見えた、Phase 6 spec R-33)。この ADR と同じ形のタリー (Fiber は writer Thread の `@skipped_by_hour`、Ractor は TelemetryRactor の `skipped_by_hour`、件数・キャッシュヒット件数・遅延の合計) を持ち、`rollup_hour(extra_total:, extra_cached:, extra_latency_sum_ms:)` で足すようにした (F-1)。`avg_latency_ms` は `AVG` をやめ、partition の `SUM(latency_ms)` とタリーの合計を全件数で割る。`query_log: full` では許可行も partition に入るのでタリーは持たない。
+
 **関連**: ADR-024 (rollup タイマー / provisional)、ADR-026 (sqlite writer Thread 所有)、ADR-040 (検証と dnssec_state)、`control/schema/README.md` §4.7、`docs/telemetry-schema.md`
 
 ---

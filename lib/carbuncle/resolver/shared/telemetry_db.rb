@@ -160,7 +160,10 @@ module Carbuncle
         #   contract again (ADR-058).
         # @param extra_adot [Hash{String=>Integer}] per-ADOT_EVENTS counts, same
         #   contract (ADoT spec §6.5).
-        def rollup_hour(hour_ms, engine:, provisional: false, extra_total: 0, extra_dnssec: {}, extra_dot: {}, extra_doh: {}, extra_adot: {})
+        # extra_total / extra_cached / extra_latency_sum_ms are the allow rows
+        # query_log: blocked_only kept out of queries_* (Phase 6 spec F-1 /
+        # R-33), tallied in memory by the engine like extra_dnssec (ADR-041).
+        def rollup_hour(hour_ms, engine:, provisional: false, extra_total: 0, extra_cached: 0, extra_latency_sum_ms: 0, extra_dnssec: {}, extra_dot: {}, extra_doh: {}, extra_adot: {})
           table = partition_name(hour_ms)
           ensure_partition!(table)
           binds = BLOCKED_DECISIONS + CACHED_VALUES + [hour_ms, hour_ms + 3_600_000]
@@ -168,16 +171,16 @@ module Carbuncle
             SELECT COUNT(*) AS c,
                    SUM(CASE WHEN decision IN (#{BLOCKED_DECISIONS.map { "?" }.join(",")}) THEN 1 ELSE 0 END) AS blocked,
                    SUM(CASE WHEN cache    IN (#{CACHED_VALUES.map { "?" }.join(",")}) THEN 1 ELSE 0 END) AS cached,
-                   AVG(latency_ms) AS avg_latency_ms
+                   SUM(latency_ms) AS latency_sum_ms
             FROM #{table}
             WHERE ts >= ? AND ts < ?
           SQL
           # SQLite returns nil cells for empty sets; coerce.
           partition_total = (row && row[0]) || 0
           blocked = (row && row[1]) || 0
-          cached = (row && row[2]) || 0
-          avg_latency_ms = row && row[3]
+          cached = ((row && row[2]) || 0) + extra_cached
           total = partition_total + extra_total
+          avg_latency_ms = average_latency((row && row[3]) || 0, extra_latency_sum_ms, total)
           dnssec = DNSSEC_STATES.map { |s| extra_dnssec[s] || 0 }
           dot = DOT_EVENTS.map { |e| extra_dot[e] || 0 }
           doh = DOH_EVENTS.map { |e| extra_doh[e] || 0 }
@@ -207,7 +210,14 @@ module Carbuncle
               #{ADOT_EVENTS.map { |e| "adot_#{e} = excluded.adot_#{e}" }.join(",\n              ")}
           SQL
 
-          rollup_hour_by_engine(table, hour_ms, provisional, extra_total, engine, extra_dnssec, extra_dot, extra_doh, extra_adot)
+          rollup_hour_by_engine(table, hour_ms, provisional, extra_total, engine, extra_dnssec, extra_dot, extra_doh, extra_adot,
+            extra_cached: extra_cached, extra_latency_sum_ms: extra_latency_sum_ms)
+        end
+
+        # Mean over every query of the hour, recorded or tallied; nil for none.
+        def average_latency(partition_sum, extra_sum, total)
+          return nil if total.zero?
+          (partition_sum + extra_sum).to_f / total
         end
 
         # Per-engine breakdown of the same hour window into stats_hourly_by_engine.
@@ -215,28 +225,30 @@ module Carbuncle
         # blocked_only allow count, which is not in queries_*) to the *current*
         # engine's row — exact for a single-engine run, an approximation only if
         # engines were switched within this wall-clock hour.
-        def rollup_hour_by_engine(table, hour_ms, provisional, extra_total, current_engine, extra_dnssec = {}, extra_dot = {}, extra_doh = {}, extra_adot = {})
+        def rollup_hour_by_engine(table, hour_ms, provisional, extra_total, current_engine, extra_dnssec = {}, extra_dot = {}, extra_doh = {}, extra_adot = {}, extra_cached: 0, extra_latency_sum_ms: 0)
           binds = BLOCKED_DECISIONS + CACHED_VALUES + [hour_ms, hour_ms + 3_600_000]
           agg = {}
-          @db.execute(<<~SQL, binds).each do |eng, c, blocked, cached, avg_latency_ms|
+          @db.execute(<<~SQL, binds).each do |eng, c, blocked, cached, latency_sum_ms|
             SELECT engine,
                    COUNT(*) AS c,
                    SUM(CASE WHEN decision IN (#{BLOCKED_DECISIONS.map { "?" }.join(",")}) THEN 1 ELSE 0 END) AS blocked,
                    SUM(CASE WHEN cache    IN (#{CACHED_VALUES.map { "?" }.join(",")}) THEN 1 ELSE 0 END) AS cached,
-                   AVG(latency_ms) AS avg_latency_ms
+                   SUM(latency_ms) AS latency_sum_ms
             FROM #{table}
             WHERE ts >= ? AND ts < ?
             GROUP BY engine
           SQL
-            agg[eng] = {total: c || 0, blocked: blocked || 0, cached: cached || 0, avg: avg_latency_ms}
+            agg[eng] = {total: c || 0, blocked: blocked || 0, cached: cached || 0, latency_sum: latency_sum_ms || 0}
           end
 
           # extra_total and the whole dnssec tally belong to the current engine,
           # even if it has no rows in queries_* this hour (blocked_only: it served
           # only allows). dnssec is never summed from the partition (ADR-041), so
           # other engines' rows get zero dnssec.
-          cur = (agg[current_engine] ||= {total: 0, blocked: 0, cached: 0, avg: nil})
+          cur = (agg[current_engine] ||= {total: 0, blocked: 0, cached: 0, latency_sum: 0})
           cur[:total] += extra_total
+          cur[:cached] += extra_cached
+          cur[:latency_sum] += extra_latency_sum_ms
           cur[:dnssec] = DNSSEC_STATES.map { |s| extra_dnssec[s] || 0 }
           cur[:dot] = DOT_EVENTS.map { |e| extra_dot[e] || 0 }
           cur[:doh] = DOH_EVENTS.map { |e| extra_doh[e] || 0 }
@@ -247,7 +259,8 @@ module Carbuncle
             dot = a[:dot] || Array.new(DOT_EVENTS.size, 0)
             doh = a[:doh] || Array.new(DOH_EVENTS.size, 0)
             adot = a[:adot] || Array.new(ADOT_EVENTS.size, 0)
-            @db.execute(<<~SQL, [hour_ms, eng, a[:total], a[:blocked], a[:cached], a[:avg], nil, provisional ? 1 : 0, *dnssec, *dot, *doh, *adot])
+            avg = average_latency(a[:latency_sum], 0, a[:total])
+            @db.execute(<<~SQL, [hour_ms, eng, a[:total], a[:blocked], a[:cached], avg, nil, provisional ? 1 : 0, *dnssec, *dot, *doh, *adot])
               INSERT INTO stats_hourly_by_engine
                 (hour, engine, total, blocked, cached, avg_latency_ms, p99_latency_ms, provisional,
                  dnssec_secure, dnssec_insecure, dnssec_bogus, dnssec_indeterminate,
@@ -302,6 +315,17 @@ module Carbuncle
         # Extracted as a pure class method so the timer Thread itself (which
         # sleeps 60s) need not be tested.
         #
+        # Add one blocked_only-skipped row to a per-hour tally (Phase 6 spec F-1).
+        # Shared by the Fiber writer Thread and the TelemetryRactor, which each
+        # own their tally.
+        def self.tally_skipped(tally, hour_ms, cached, latency_ms)
+          t = (tally[hour_ms] ||= {total: 0, cached: 0, latency_sum_ms: 0.0})
+          t[:total] += 1
+          t[:cached] += 1 if cached
+          t[:latency_sum_ms] += latency_ms.to_f
+          t
+        end
+
         # @param last_hour_ms [Integer, nil] hour last rolled, or nil on first tick
         # @param now_ms [Integer] current epoch ms
         # @return [Array] each element is [:rollup, hour_ms, provisional_bool] or [:finalize_sweep]

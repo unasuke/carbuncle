@@ -27,7 +27,7 @@ Phase 2 freezes contract v1. A future migration that breaks any of the rules in 
 | `stats_hourly`     | per-file      | one row per UTC hour         | never deleted (small enough)           |
 | `stats_hourly_by_engine` | per-file | one row per UTC hour × engine | never deleted (small enough)         |
 
-`stats_hourly_by_engine` (added in Phase 3, additive — still contract v1) is the per-engine breakdown of `stats_hourly`: `PRIMARY KEY (hour, engine)`, same value columns. UPSERT'd by `TelemetryDB#rollup_hour` alongside `stats_hourly`. Under `query_log=blocked_only`, the allow count not stored in `queries_*` (`rollup_hour`'s `extra_total`) is attributed to the engine that performed the rollup.
+`stats_hourly_by_engine` (added in Phase 3, additive — still contract v1) is the per-engine breakdown of `stats_hourly`: `PRIMARY KEY (hour, engine)`, same value columns. UPSERT'd by `TelemetryDB#rollup_hour` alongside `stats_hourly`. Under `query_log=blocked_only`, the allow rows not stored in `queries_*` are tallied in memory per hour and folded into `total`, `cached` and `avg_latency_ms` by `rollup_hour` (`extra_total`, `extra_cached`, `extra_latency_sum_ms`); `avg_latency_ms` is the mean over every query of the hour. In `stats_hourly_by_engine` that tally is attributed to the engine that performed the rollup. Like the DNSSEC tally (§4.7), it loses the in-progress hour's share across a restart.
 
 Both `stats_hourly` and `stats_hourly_by_engine` also carry four Phase 4 `dnssec_*` columns and the Phase 5 `dot_*` (8) / `doh_*` (4) / `adot_*` (6) columns (all additive — still contract v1); see §4.7 and §4.8.
 
@@ -114,7 +114,8 @@ Queries with `dnssec_state = NULL` (DNSSEC layer disabled) are not counted in an
 of the four.
 
 **Source — in-memory tally, not the partition.** Unlike `total`/`blocked`/`cached`
-(which `rollup_hour` aggregates from `queries_*`), these four are written from an
+(which `rollup_hour` aggregates from `queries_*`, plus the blocked_only allow tally
+of §2 for `total`/`cached`), these four are written from an
 in-memory per-hour tally kept by the resolver and are **never SUM'd from
 `queries_*`**. This is deliberate: under `query_log=blocked_only` the `allow` rows
 — exactly the queries DNSSEC protects — are not stored in `queries_*`, so a

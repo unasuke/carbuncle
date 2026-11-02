@@ -109,7 +109,10 @@ module Carbuncle
             # DNSSEC tally observation, independent of the blocked_only skip below
             # (allow rows are dropped from queries_* but still counted). ADR-041.
             @engine.telemetry.observe_dnssec(row[:ts], row[:dnssec_state]) if row[:dnssec_state]
-            unless qlog == :blocked_only && TW.skip_for_blocked_only?(row)
+            if qlog == :blocked_only && TW.skip_for_blocked_only?(row)
+              # Not in queries_*, but still one of the hour's queries (F-1).
+              @engine.telemetry.observe_skipped(row)
+            else
               @engine.incr(:queries_recorded)
               @engine.incr(:"queries_decision_#{row[:decision]}") if row[:decision]
               @engine.telemetry.record_query(row)

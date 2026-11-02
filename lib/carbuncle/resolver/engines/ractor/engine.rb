@@ -268,7 +268,11 @@ module Carbuncle
                 begin
                   case msg.first
                   when :db_write then database.insert_query(msg[1])
-                  when :rollup then database.rollup_hour(msg[1], provisional: msg[2], engine: NAME, extra_dnssec: msg[3] || {}, extra_dot: msg[4] || {})
+                  when :rollup
+                    skipped = msg[5] || {}
+                    database.rollup_hour(msg[1], provisional: msg[2], engine: NAME, extra_dnssec: msg[3] || {}, extra_dot: msg[4] || {},
+                      extra_total: skipped[:total] || 0, extra_cached: skipped[:cached] || 0,
+                      extra_latency_sum_ms: skipped[:latency_sum_ms] || 0)
                   when :finalize_sweep then database.finalize_stale_provisional(Time.now)
                   when :sweep then database.drop_old_partitions(Time.now)
                   end

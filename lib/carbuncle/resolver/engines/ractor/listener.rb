@@ -240,7 +240,11 @@ module Carbuncle
                       if tel && row[:dnssec_state]
                         tel << [:dnssec_observe, row[:ts], row[:dnssec_state]]
                       end
-                      unless qlog == :blocked_only && Carbuncle::Resolver::Shared::TelemetryWriter.skip_for_blocked_only?(row)
+                      if qlog == :blocked_only && Carbuncle::Resolver::Shared::TelemetryWriter.skip_for_blocked_only?(row)
+                        # Not in queries_*, but still one of the hour's queries (F-1).
+                        cached = Carbuncle::Resolver::Shared::TelemetryDB::CACHED_VALUES.include?(row[:cache])
+                        tel << [:skipped_observe, row[:ts], cached, row[:latency_ms]]
+                      else
                         tel << [:record_query, row]
                       end
                     end

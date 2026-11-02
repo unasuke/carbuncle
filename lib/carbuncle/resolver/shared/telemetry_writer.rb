@@ -55,8 +55,8 @@ module Carbuncle
         # The Listener uses this gate before sending [:record_query, row] to the
         # TelemetryRactor. In `full` mode the gate always returns false (record all).
         # In `blocked_only` mode rows with `decision == "allow"` are dropped from
-        # SQLite (stats_hourly still counts them via the in-memory counter; see
-        # Phase 2 spec §6.1 / Q14).
+        # SQLite; the listener hands them to the per-hour skipped tally instead,
+        # so stats_hourly still counts them (Phase 6 spec F-1, ADR-041).
         def skip_for_blocked_only?(row)
           row[:decision] == "allow"
         end

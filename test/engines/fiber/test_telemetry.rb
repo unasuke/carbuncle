@@ -96,6 +96,59 @@ class TestFiberTelemetry < Minitest::Test
     end
   end
 
+  # Phase 6 spec F-1 (R-33): an allow row skipped from queries_* under
+  # query_log: blocked_only still counts in stats_hourly's total, cached and
+  # mean latency.
+  def test_observe_skipped_rolled_up_into_totals
+    tmp = Dir.mktmpdir("fiber_skipped")
+    db_path = File.join(tmp, "t.db")
+    hour_ms = (Time.now.utc.to_i / 3600 * 3600) * 1000
+    tel = F::Telemetry.new(db_path: db_path, retention_days: 30, engine_name: "fiber")
+    tel.start
+    begin
+      tel.observe_skipped({ts: hour_ms + 1000, cache: "hit", latency_ms: 1.0})
+      tel.observe_skipped({ts: hour_ms + 2000, cache: "miss", latency_ms: 5.0})
+      tel.instance_variable_get(:@queue).push([:rollup, hour_ms, false])
+
+      wait_until(timeout: 5) { stats_dnssec(db_path, hour_ms) }
+      row = stats_dnssec(db_path, hour_ms)
+      assert_equal 2, row["total"]
+      assert_equal 1, row["cached"]
+      assert_in_delta 3.0, row["avg_latency_ms"], 0.001
+      assert_equal 0, partition_row_count(db_path)
+    ensure
+      tel.stop
+      FileUtils.rm_rf(tmp)
+    end
+  end
+
+  # The listener side of F-1: a real allow query under blocked_only reaches
+  # the tally, not the partition.
+  def test_blocked_only_allow_query_counts_in_the_hourly_total
+    tmp = Dir.mktmpdir("fiber_blocked_only_total")
+    db_path = File.join(tmp, "t.db")
+    engine, port, thread = start_fiber_engine(stub: @stub, telemetry_db_path: db_path, query_log: :blocked_only)
+    begin
+      2.times { ask(port, "host.example.com.", W::TYPE[:A]) }
+      hour_ms = (Time.now.utc.to_i / 3600 * 3600) * 1000
+      queue = engine.telemetry.instance_variable_get(:@queue)
+      wait_until(timeout: 5) do
+        queue.push([:rollup, hour_ms, true])
+        sleep 0.05
+        (stats_dnssec(db_path, hour_ms) || {})["total"].to_i >= 2
+      end
+      row = stats_dnssec(db_path, hour_ms)
+      assert_equal 2, row["total"]
+      assert_equal 0, row["blocked"]
+      assert_equal 1, row["cached"], "the second ask is a cache hit"
+      refute_nil row["avg_latency_ms"]
+      assert_equal 0, partition_row_count(db_path), "allow rows stay out of queries_*"
+    ensure
+      stop_fiber_engine(engine, thread)
+      FileUtils.rm_rf(tmp)
+    end
+  end
+
   private
 
   def stats_dnssec(db_path, hour_ms)

@@ -92,6 +92,53 @@ class TestTelemetryDB < Minitest::Test
     assert_equal 0, row["cached"]
   end
 
+  # Phase 6 spec F-1 (R-33): no engine passed extra_total, so under
+  # query_log: blocked_only stats_hourly counted only blocked queries (a block
+  # rate of ~100%). The allow rows' tally now also feeds cached and the mean
+  # latency, which is taken over every query of the hour.
+  def test_rollup_hour_folds_the_skipped_allow_tally_in
+    hour = Time.utc(2026, 5, 23, 12, 0, 0)
+    hour_ms = (hour.to_f * 1000).to_i
+    @db.insert_query(sample_row(ts: hour + 60, decision: "block_nxdomain", cache: "miss", latency_ms: 1.0, engine: "fiber"))
+    @db.insert_query(sample_row(ts: hour + 120, decision: "block_nxdomain", cache: "miss", latency_ms: 3.0, engine: "fiber"))
+
+    @db.rollup_hour(hour_ms, engine: "fiber", extra_total: 8, extra_cached: 6, extra_latency_sum_ms: 36.0)
+
+    row = raw_stats_hourly(hour_ms)
+    assert_equal 10, row["total"]
+    assert_equal 2, row["blocked"]
+    assert_equal 6, row["cached"]
+    assert_in_delta 4.0, row["avg_latency_ms"], 0.001, "(1 + 3 + 36) / 10"
+
+    fiber = raw_by_engine(hour_ms).find { |r| r["engine"] == "fiber" }
+    assert_equal 10, fiber["total"]
+    assert_equal 6, fiber["cached"]
+    assert_in_delta 4.0, fiber["avg_latency_ms"], 0.001
+  end
+
+  def test_rollup_hour_with_only_the_tally
+    hour_ms = (Time.utc(2026, 5, 23, 12, 0, 0).to_f * 1000).to_i
+    @db.rollup_hour(hour_ms, engine: "fiber", extra_total: 2, extra_cached: 1, extra_latency_sum_ms: 5.0)
+    row = raw_stats_hourly(hour_ms)
+    assert_equal 2, row["total"]
+    assert_in_delta 2.5, row["avg_latency_ms"], 0.001
+  end
+
+  def test_rollup_hour_with_no_queries_has_no_mean_latency
+    hour_ms = (Time.utc(2026, 5, 23, 12, 0, 0).to_f * 1000).to_i
+    @db.rollup_hour(hour_ms, engine: "fiber")
+    assert_nil raw_stats_hourly(hour_ms)["avg_latency_ms"]
+  end
+
+  def test_tally_skipped_accumulates_per_hour
+    tally = {}
+    DB.tally_skipped(tally, 3_600_000, true, 2.5)
+    DB.tally_skipped(tally, 3_600_000, false, 1.5)
+    DB.tally_skipped(tally, 7_200_000, true, 1.0)
+    assert_equal({total: 2, cached: 1, latency_sum_ms: 4.0}, tally[3_600_000])
+    assert_equal({total: 1, cached: 1, latency_sum_ms: 1.0}, tally[7_200_000])
+  end
+
   def test_rollup_hour_provisional_then_finalize_upserts
     hour = Time.utc(2026, 5, 23, 12, 0, 0)
     hour_ms = (hour.to_f * 1000).to_i

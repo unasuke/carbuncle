@@ -52,6 +52,20 @@ class TestTelemetryRactor < Minitest::Test
     assert_equal({"secure" => 2, "bogus" => 1}, msg[3])
   end
 
+  # Phase 6 spec F-1 (R-33): blocked_only allow rows are tallied per hour and
+  # shipped as the rollup relay's 6th element.
+  def test_skipped_observe_accumulates_and_relays_on_rollup
+    tel = @runner.register(:tel, TR.spawn(level: :error, db_enabled: true, main_ractor: Ractor.current))
+    hour = 3_600_000
+    tel << [:skipped_observe, hour + 1000, true, 2.0]
+    tel << [:skipped_observe, hour + 2000, false, 4.0]
+    tel << [:rollup_now, hour, false]
+
+    msg = Ractor.receive
+    assert_equal [:rollup, hour, false], msg[0, 3]
+    assert_equal({total: 2, cached: 1, latency_sum_ms: 6.0}, msg[5])
+  end
+
   def test_dnssec_observe_discarded_without_relay_target
     # db_enabled defaults to false, so there is no relay target: dnssec_observe
     # must be dropped (not accumulated unboundedly) and the Ractor stays healthy.

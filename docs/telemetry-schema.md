@@ -34,8 +34,11 @@ logging:
 ```
 
 - `logging.query_log` が `blocked_only` (default) のとき、`decision = 'allow'` の行は
-  `queries_YYYYMMDD` に **insert されない**。許可クエリの件数は `stats_hourly.total`
-  にのみ反映される。プライバシー上、許可ドメイン名を残したくない家庭内運用での既定。
+  `queries_YYYYMMDD` に **insert されない**。許可クエリはエンジンがメモリ上で時間ごとに
+  数え、rollup で `stats_hourly` (と `stats_hourly_by_engine`) の `total` / `cached` /
+  `avg_latency_ms` に足す (`avg_latency_ms` は許可も含む全クエリの平均)。この集計は
+  `dnssec_*` と同じく再起動で進行中の時間のぶんが消える。プライバシー上、許可ドメイン名を
+  残したくない家庭内運用での既定。
 - `full` にすると全クエリ (qname 込み) が partition に記録される。
 - `cache.* / fetch_limiter.* / iterator.upstream_query` の debug イベントは
   `logging.level: debug` のときだけ JSON ログに出る。これらは SQLite には書かれない

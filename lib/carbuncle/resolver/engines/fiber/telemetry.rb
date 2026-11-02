@@ -38,6 +38,10 @@ module Carbuncle
             # And the same for DoH (ADR-058) and ADoT (ADoT spec §6.5).
             @doh_by_hour = {}
             @adot_by_hour = {}
+            # And for the allow rows query_log: blocked_only keeps out of
+            # queries_* (Phase 6 spec F-1): {hour_ms => {total:, cached:,
+            # latency_sum_ms:}}, shipped as rollup_hour's extra_* arguments.
+            @skipped_by_hour = {}
           end
 
           def enabled?
@@ -70,6 +74,13 @@ module Carbuncle
           # RactorEngine's target gating (ADR-041).
           def observe_dnssec(ts, state)
             @queue&.push([:dnssec_observe, ts, state])
+          end
+
+          # A row the blocked_only gate kept out of record_query: still counted
+          # in stats_hourly's total / cached / avg_latency_ms (F-1).
+          def observe_skipped(row)
+            cached = Carbuncle::Resolver::Shared::TelemetryDB::CACHED_VALUES.include?(row[:cache])
+            @queue&.push([:skipped_observe, row[:ts], cached, row[:latency_ms]])
           end
 
           # @param key [String] one of TelemetryDB::DOT_EVENTS
@@ -125,8 +136,15 @@ module Carbuncle
                 when :adot_observe
                   hour = msg[1] - (msg[1] % 3_600_000)
                   (@adot_by_hour[hour] ||= Hash.new(0))[msg[2]] += 1
+                when :skipped_observe
+                  hour = msg[1] - (msg[1] % 3_600_000)
+                  Carbuncle::Resolver::Shared::TelemetryDB.tally_skipped(@skipped_by_hour, hour, msg[2], msg[3])
                 when :rollup
+                  skipped = @skipped_by_hour[msg[1]] || {}
                   @db.rollup_hour(msg[1], provisional: msg[2], engine: @engine_name,
+                    extra_total: skipped[:total] || 0,
+                    extra_cached: skipped[:cached] || 0,
+                    extra_latency_sum_ms: skipped[:latency_sum_ms] || 0,
                     extra_dnssec: @dnssec_by_hour[msg[1]] || {},
                     extra_dot: @dot_by_hour[msg[1]] || {},
                     extra_doh: @doh_by_hour[msg[1]] || {},
@@ -136,6 +154,7 @@ module Carbuncle
                     @dot_by_hour.delete(msg[1])
                     @doh_by_hour.delete(msg[1])
                     @adot_by_hour.delete(msg[1])
+                    @skipped_by_hour.delete(msg[1])
                   end
                 when :finalize_sweep then @db.finalize_stale_provisional(Time.now)
                 when :sweep then @db.drop_old_partitions(Time.now)

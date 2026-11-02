@@ -15,8 +15,10 @@ module Carbuncle
         def close: () -> void
         def partition_name: (Integer) -> String
         def insert_query: (Hash[Symbol, untyped]) -> void
-        def rollup_hour: (Integer, engine: String, ?provisional: bool, ?extra_total: Integer, ?extra_dnssec: Hash[String, Integer]) -> void
-        def rollup_hour_by_engine: (String, Integer, bool, Integer, String, ?Hash[String, Integer]) -> void
+        def rollup_hour: (Integer, engine: String, ?provisional: bool, ?extra_total: Integer, ?extra_cached: Integer, ?extra_latency_sum_ms: Numeric, ?extra_dnssec: Hash[String, Integer], ?extra_dot: Hash[String, Integer], ?extra_doh: Hash[String, Integer], ?extra_adot: Hash[String, Integer]) -> void
+        def rollup_hour_by_engine: (String, Integer, bool, Integer, String, ?Hash[String, Integer], ?Hash[String, Integer], ?Hash[String, Integer], ?Hash[String, Integer], ?extra_cached: Integer, ?extra_latency_sum_ms: Numeric) -> void
+        def average_latency: (Numeric, Numeric, Integer) -> Float?
+        def self.tally_skipped: (Hash[Integer, Hash[Symbol, Numeric]], Integer, bool, Numeric?) -> Hash[Symbol, Numeric]
         def finalize_stale_provisional: (Time) -> Integer
         def self.tick_rollups: (Integer?, Integer) -> Array[Array[untyped]]
         def drop_old_partitions: (Time) -> Array[String]
