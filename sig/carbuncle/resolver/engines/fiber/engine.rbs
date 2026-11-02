@@ -5,6 +5,7 @@ module Carbuncle
         class Engine < Carbuncle::Resolver::Engines::Base
           NAME: String
           DEFAULT_CACHE_SIZE: Integer
+          ANCHOR_CHECK_INTERVAL_SEC: Integer
 
           attr_reader config: untyped
           attr_reader policy_snapshot: Carbuncle::Resolver::Pure::Policy::Snapshot
@@ -25,12 +26,18 @@ module Carbuncle
           @logger: Carbuncle::Resolver::Shared::JsonLogger?
           @control: Carbuncle::Resolver::Engines::Fiber::ControlPlane?
           @sockets: Array[untyped]
+          @anchor_check_interval: Numeric
+          @anchor_status: String
+          @anchor_checked_at: Integer?
+          @anchor_reload_requested: bool
+          @trust_anchors: untyped
 
-          def initialize: (untyped config, ?adot_port_for: (^(untyped) -> Integer?)?) -> void
+          def initialize: (untyped config, ?adot_port_for: (^(untyped) -> Integer?)?, ?anchor_check_interval: Numeric) -> void
           def adot_config: () -> Carbuncle::Resolver::Shared::Config::Adot?
           def start: () -> void
           def stop: () -> void
           def stats: () -> Hash[Symbol, untyped]
+          def request_anchor_reload: () -> void
           def reload_policy: () -> void
           def flush_cache: () -> void
           def stopped?: () -> bool
@@ -52,6 +59,10 @@ module Carbuncle
           def should_refresh?: () -> bool
           def refresh_loop: () -> void
           def install_signal_traps: () -> void
+          def anchor_loop: () -> void
+          def run_anchor_check: () -> void
+          def record_anchor_status: (Symbol status, Hash[Symbol, untyped] details) -> void
+          def reload_trust_anchor: () -> bool
           def monotonic: () -> Float
           def log_level: () -> Symbol
           def cache_size: () -> Integer

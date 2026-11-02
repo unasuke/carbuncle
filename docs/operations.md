@@ -112,6 +112,8 @@ Type=simple
 User=carbuncle
 Group=carbuncle
 ExecStart=/usr/local/bin/carbuncle-resolver --config /etc/carbuncle/resolver.yaml
+# SIGHUP re-reads dnssec.trust_anchor (FiberEngine, ADR-066).
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=2s
 
@@ -161,6 +163,9 @@ WantedBy=multi-user.target
   `... -m644 dot.crt /etc/carbuncle/dot.crt`。`ReadOnlyPaths=/etc/carbuncle` 配下で可。
   証明書は起動時に一度だけ読むので、更新したら `systemctl restart carbuncle-resolver`。
   設定例は `docs/dot.md` / `docs/resolver.example.yaml`。
+- **`ExecReload`** は SIGHUP を送り、FiberEngine に `dnssec.trust_anchor` だけを読み直させる
+  (ADR-066)。`dns-root-data` を apt で更新したら `systemctl reload carbuncle-resolver`。
+  RactorEngine は再読込できないので warn を出すだけ (再起動が要る)。
 - `SystemCallFilter=@system-service` で syscall を絞る。bind / sqlite3 が EPERM で
   落ちないことは P2-S2 spike (`spikes/phase2/p2_s2.md`、Phase 2 残作業) で auditctl 検証
   して `SystemCallFilter` を補完する想定。サンドボックスを足して落ちたら、まず

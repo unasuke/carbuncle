@@ -102,8 +102,9 @@ dnssec:
 ```
 
 - `dnssec.trust_anchor`: anchor のファイルパス (read-only)。
-  **設定した時点で DNSSEC 検証が有効化される**。**起動時に 1 度だけ読む**ので、
-  ファイルを更新したらリゾルバを再起動する。
+  **設定した時点で DNSSEC 検証が有効化される**。起動時と SIGHUP のときだけ読むので、
+  ファイルを更新したら `systemctl reload carbuncle-resolver` する (FiberEngine。
+  RactorEngine は再起動)。
 - `dnssec.managed_keys_path`: RFC 5011 の管理状態を置く予定の read-write ファイル。
   設定としては受け付けるが、**現状はどのエンジンも読み書きしない** (次節)。未指定なら
   trust anchor と同じディレクトリの `carbuncle-managed-keys.json`。
@@ -116,15 +117,34 @@ root (パッケージ管理) かリゾルバ専用 UID に限る (§9.3.6)。
 **carbuncle は root KSK のロールオーバーに自動では追従しない。** RFC 5011 の状態機械
 (`Pure::DNSSEC::ManagedKeys`: add-pending / hold-down 30 日 / Valid / Missing /
 Revoked) は純粋層にあるが、どのエンジンからも呼ばれておらず、`managed_keys_path` も
-読み書きされない (ADR-036 の 2026-11-02 訂正)。trust anchor は起動時に
-`dnssec.trust_anchor` を 1 度読むだけ。
+読み書きされない (ADR-036 の 2026-11-02 訂正、ADR-066)。trust anchor は起動時と
+SIGHUP のときに `dnssec.trust_anchor` を読むだけ。
 
 運用で追従する:
 
 - `dns-root-data` の場合: パッケージ更新で `/usr/share/dns/root.key` に新しい KSK が
-  入る。**更新後に carbuncle を再起動する** (`systemctl restart carbuncle-resolver`)。
-- `unbound-anchor` の場合: 定期的に再実行してファイルを更新し、変わったら再起動する。
+  入る。**更新後に `systemctl reload carbuncle-resolver`** で anchor を読み直す (unit の
+  `ExecReload` が SIGHUP を送る)。RactorEngine は再読込に対応していないので再起動する。
+- `unbound-anchor` の場合: 定期的に再実行してファイルを更新し、変わったら reload する。
 - ロールオーバーの予定は IANA が告知する (<https://www.iana.org/dnssec>)。
+
+### anchor の健全性チェック (FiberEngine)
+
+FiberEngine は起動直後と 1 時間ごと、および SIGHUP で読み直した直後に、`. DNSKEY` を
+解決して anchor で検証できるかを確かめる (ADR-066)。結果は 3 通り:
+
+| 状態 | 意味 | ログ |
+|------|------|------|
+| `ok` | root の DNSKEY RRset を anchor で検証できた | 起動後最初と、`ok` に戻ったときだけ `dnssec.anchor_ok` (info) |
+| `unhealthy` | RRset は取れたが検証できない (anchor が古い) | 毎回 `dnssec.anchor_unhealthy` (error)。payload の `signing_key_tags` と `anchor_key_tags` を見比べる |
+| `unknown` | root の DNSKEY RRset を取れなかった (上流に届かない等) | 毎回 `dnssec.anchor_check_failed` (warn) |
+
+状態は制御面 `stats` の `dnssec_anchor_status` と `dnssec_anchor_checked_at` (epoch ms) でも
+見られる。不健全でも起動は止めない。
+
+SIGHUP で読み直すのは trust anchor だけ。パースに失敗したら古い anchor のまま
+`dnssec.anchor_reload_failed` (error) を出し、成功したら `dnssec.anchor_reloaded` (info) を
+出してすぐ健全性チェックを走らせる。
 
 ## サポートするアルゴリズム
 
@@ -221,8 +241,10 @@ dig +dnssec +short . DNSKEY | grep '^DNSKEY'
 grep -E '38696|AwEAAa96jeuk' /usr/share/dns/root.key
 ```
 
-鍵が無ければ anchor を更新して (`dns-root-data` を更新する、または上の DS 行を足す)
-再起動する。anchor は起動時にしか読まない。
+FiberEngine なら、ログの `dnssec.anchor_unhealthy` と `stats` の
+`dnssec_anchor_status: "unhealthy"` で先に気づける。鍵が無ければ anchor を更新して
+(`dns-root-data` を更新する、または上の DS 行を足す) `systemctl reload carbuncle-resolver`
+する (RactorEngine は再起動)。
 
 ### AD ビットが立たない
 

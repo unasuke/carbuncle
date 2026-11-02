@@ -46,6 +46,55 @@ module Carbuncle
           Result.new(dnssec_state: dnssec_state, ad: ad, ede_options: ede, servfail: servfail)
         end
 
+        # Phase 6 spec A-1 / ADR-066: can the configured trust anchor still
+        # validate the live root DNSKEY RRset? Resolves ". DNSKEY" through the
+        # same resolve_message the 2nd pass uses and drives the ordinary Chain
+        # over it, so no separate validation logic exists to drift.
+        #
+        # @return [Array(Symbol, Hash)] one of
+        #   [:ok, {anchor_key_tags:, signing_key_tags:}]
+        #   [:unhealthy, {reason:, anchor_key_tags:, signing_key_tags:}] —
+        #     the RRset arrived but did not validate (stale anchor)
+        #   [:unknown, {error:, anchor_key_tags:}] — the RRset could not be
+        #     fetched, so the anchor cannot be judged either way
+        def check_anchor(resolve_message:, verify:, trust_anchors:, now:, limits:)
+          anchor_tags = anchor_key_tags(trust_anchors)
+          msg = resolve_message.call(".", W::TYPE[:DNSKEY])
+          unless msg.is_a?(W::Message)
+            return [:unknown, {error: "no response", anchor_key_tags: anchor_tags}]
+          end
+          unless msg.header.rcode == W::RCODE[:noerror]
+            return [:unknown, {error: "rcode #{msg.header.rcode}", anchor_key_tags: anchor_tags}]
+          end
+          rrset = answer_rrset(msg, ".", W::TYPE[:DNSKEY])
+          if rrset.nil? || rrset.type != W::TYPE[:DNSKEY]
+            return [:unknown, {error: "no root DNSKEY RRset", anchor_key_tags: anchor_tags}]
+          end
+
+          signing_tags = rrset.rrsigs.map(&:key_tag).uniq.sort
+          start = build_chain(msg, anchor_probe_query, trust_anchors, now, limits)
+          state, reason = start.is_a?(Symbol) ? [start, :rrsigs_missing] : drive(start, resolve_message, verify)
+          details = {anchor_key_tags: anchor_tags, signing_key_tags: signing_tags}
+          (state == :secure) ? [:ok, details] : [:unhealthy, details.merge(reason: reason)]
+        end
+
+        # Key tags the configured root anchor carries: DS records name theirs,
+        # DNSKEY records get one computed (RFC 4034 App. B).
+        def anchor_key_tags(trust_anchors)
+          root = trust_anchors.for(".")
+          (root[:ds].map(&:key_tag) + root[:dnskeys].map { |k| W::DnssecRR.key_tag(k) }).uniq.sort
+        end
+
+        # The client query check_anchor validates against: ". DNSKEY", DO=1.
+        def anchor_probe_query
+          header = W::Header.new(id: 0, qr: 0, opcode: 0, aa: 0, tc: 0, rd: 1, ra: 0,
+            z: 0, ad: 0, cd: 0, rcode: 0, qd_count: 1, an_count: 0, ns_count: 0, ar_count: 1)
+          edns = W::Edns.new(udp_size: 1232, extended_rcode: 0, version: 0, do_flag: true, options: [].freeze)
+          W::Message.new(header: header,
+            questions: [W::Question.new(qname: ".", qtype: W::TYPE[:DNSKEY], qclass: W::CLASS_IN)].freeze,
+            answers: [].freeze, authority: [].freeze, additional: [].freeze, edns: edns)
+        end
+
         # Apply a validation Result to the resolved response: fail closed with
         # SERVFAIL+EDE on bogus, otherwise set the AD bit (ADR-040). Drivers call
         # this to produce the client-facing message — last touch before the

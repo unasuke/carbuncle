@@ -187,7 +187,11 @@ module Carbuncle
             # wake it. A thread blocked in IO is not counted that way. Queue#pop
             # with a timeout would also avoid the check, but a trap does not
             # interrupt it, so a stop would wait for the timeout.
-            @stop_reader.read(1)
+            # "h" is a SIGHUP: this engine cannot re-read the trust anchor
+            # (ADR-066), so say so and keep waiting. Anything else is a stop.
+            while @stop_reader.read(1) == "h"
+              telemetry << [:event, :warn, "driver.reload_unsupported", {}]
+            end
             shutdown_sequence
           end
 
@@ -367,6 +371,9 @@ module Carbuncle
             %w[INT TERM].each do |sig|
               Signal.trap(sig) { stop }
             end
+            # SIGHUP's default action would end the process; turn it into a
+            # warning instead (ADR-066: only the FiberEngine reloads anchors).
+            Signal.trap("HUP") { @stop_writer.write_nonblock("h", exception: false) }
           rescue ArgumentError
             # Signal not available (e.g. tests in unusual envs); ignore.
           end

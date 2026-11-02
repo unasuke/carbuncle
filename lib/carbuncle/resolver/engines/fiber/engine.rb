@@ -25,14 +25,24 @@ module Carbuncle
 
           DEFAULT_CACHE_SIZE = 100_000
 
+          # Trust-anchor health check period (ADR-066). Deliberately not a
+          # setting; tests shorten it through the constructor.
+          ANCHOR_CHECK_INTERVAL_SEC = 3600
+
           attr_reader :config, :policy_snapshot, :cache, :telemetry, :adot
 
           # @param adot_port_for [#call, nil] test hook: where ADoT sends DoT
           #   for a given upstream address (Fiber::Adot::DEFAULT_PORT_FOR if nil)
-          def initialize(config, adot_port_for: nil)
+          # @param anchor_check_interval [Numeric] test hook: seconds between
+          #   trust-anchor health checks (ANCHOR_CHECK_INTERVAL_SEC)
+          def initialize(config, adot_port_for: nil, anchor_check_interval: ANCHOR_CHECK_INTERVAL_SEC)
             super(config)
             @config = config
             @adot_port_for = adot_port_for
+            @anchor_check_interval = anchor_check_interval
+            @anchor_status = "unknown"
+            @anchor_checked_at = nil
+            @anchor_reload_requested = false
             @adot = nil
             @counters = Hash.new(0)
             @stopped = false
@@ -84,6 +94,7 @@ module Carbuncle
               @adot&.start(task)
               task.async { @control.run(task) } if @control
               task.async { refresh_loop } if should_refresh?
+              task.async { anchor_loop } if dnssec_enabled?
               log(:info, "driver.started", engine: NAME, listener_count: @sockets.size + doh_listen_specs.size)
             end
 
@@ -111,7 +122,18 @@ module Carbuncle
             snap[:engine] = NAME
             snap[:uptime_sec] = @started_at ? (monotonic - @started_at) : 0.0
             snap.merge!(@adot.stats) if @adot
+            if dnssec_enabled?
+              snap[:dnssec_anchor_status] = @anchor_status
+              snap[:dnssec_anchor_checked_at] = @anchor_checked_at if @anchor_checked_at
+            end
             snap
+          end
+
+          # Ask the anchor task to re-read dnssec.trust_anchor (SIGHUP, ADR-066).
+          # Only sets a flag: safe from a signal trap, and the file is read in
+          # the reactor rather than in trap context.
+          def request_anchor_reload
+            @anchor_reload_requested = true
           end
 
           # Fire-and-forget: re-read the local blocklist/allowlist files and
@@ -316,8 +338,76 @@ module Carbuncle
             %w[INT TERM].each do |sig|
               Signal.trap(sig) { stop }
             end
+            # SIGHUP re-reads the trust anchor (ADR-066). Trapped even with
+            # DNSSEC off, where it does nothing: the default action would end
+            # the process.
+            Signal.trap("HUP") { request_anchor_reload }
           rescue ArgumentError
             nil
+          end
+
+          # Trust-anchor health check (ADR-066): once after the listeners are
+          # up, then every @anchor_check_interval, and right after a SIGHUP
+          # reload. Polls #stopped? every second like refresh_loop.
+          def anchor_loop
+            run_anchor_check
+            tick = [@anchor_check_interval, 1].min
+            elapsed = 0
+            until @stopped
+              sleep tick
+              elapsed += tick
+              if @anchor_reload_requested
+                @anchor_reload_requested = false
+                if reload_trust_anchor
+                  elapsed = 0
+                  run_anchor_check
+                end
+                next
+              end
+              next if elapsed < @anchor_check_interval
+              elapsed = 0
+              run_anchor_check
+            end
+          end
+
+          def run_anchor_check
+            status, details = @iterator.check_trust_anchor
+            record_anchor_status(status, details)
+          rescue => e
+            record_anchor_status(:unknown, {error: "#{e.class}: #{e.message}"})
+          end
+
+          # Failures log every time; success only on the first check and on
+          # recovery, so a healthy resolver stays quiet.
+          def record_anchor_status(status, details)
+            previous = @anchor_status
+            @anchor_status = status.to_s
+            @anchor_checked_at = (Time.now.to_f * 1000).to_i
+            case status
+            when :ok
+              log(:info, "dnssec.anchor_ok", anchor_key_tags: details[:anchor_key_tags]) unless previous == "ok"
+            when :unhealthy
+              log(:error, "dnssec.anchor_unhealthy", reason: details[:reason],
+                signing_key_tags: details[:signing_key_tags], anchor_key_tags: details[:anchor_key_tags])
+            else
+              log(:warn, "dnssec.anchor_check_failed", error: details[:error])
+            end
+          end
+
+          # Re-read dnssec.trust_anchor. A file that fails to parse (or holds no
+          # keys) keeps the old anchors.
+          # @return [Boolean] whether the anchors were replaced
+          def reload_trust_anchor
+            path = @config.dnssec.trust_anchor
+            anchors = Carbuncle::Resolver::Pure::DNSSEC::TrustAnchor.load_file(path)
+            raise ArgumentError, "no DNSKEY/DS records found" if anchors.empty?
+            @trust_anchors = anchors
+            log(:info, "dnssec.anchor_reloaded", path: path,
+              anchor_key_tags: Carbuncle::Resolver::Shared::DnssecValidation.anchor_key_tags(anchors))
+            true
+          rescue => e
+            log(:error, "dnssec.anchor_reload_failed", path: path, error: "#{e.class}: #{e.message}")
+            false
           end
 
           def monotonic

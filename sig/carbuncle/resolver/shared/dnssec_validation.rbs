@@ -15,6 +15,9 @@ module Carbuncle
 
         def self?.validate: (response: untyped, client_query: untyped, trust_anchors: untyped, now: untyped, limits: untyped, resolve_message: untyped, verify: untyped) -> Result
         def self?.apply: (untyped, untyped, Result) -> untyped
+        def self?.check_anchor: (resolve_message: untyped, verify: untyped, trust_anchors: untyped, now: Integer, limits: untyped) -> [ Symbol, Hash[Symbol, untyped] ]
+        def self?.anchor_key_tags: (untyped) -> Array[Integer]
+        def self?.anchor_probe_query: () -> untyped
         def self?.synthesize_negative: (untyped, Symbol, untyped) -> untyped
         def self?.aggressive_insert: (untyped, untyped, Numeric, untyped) -> void
         def self?.aggressive_ttl: (Array[untyped], untyped, untyped) -> Numeric

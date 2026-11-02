@@ -107,6 +107,11 @@ methods:
         adot_probes_queued:      {type: integer}
         adot_probes_dropped:     {type: integer}
         adot_sessions_exhausted: {type: integer}
+        # Trust-anchor health (ADR-066), FiberEngine with DNSSEC on only.
+        # Status is "unknown" until the first check completes; checked_at
+        # appears once a check has run.
+        dnssec_anchor_status:     {type: string, enum: [ok, unhealthy, unknown]}
+        dnssec_anchor_checked_at: {type: integer}
         ractor_died:          {type: integer}
       required: [engine, uptime_sec]
 

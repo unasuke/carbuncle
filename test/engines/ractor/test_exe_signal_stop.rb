@@ -35,6 +35,12 @@ class TestRactorExeSignalStop < Minitest::Test
       sleep 0.5 # the deadlock killed the process within milliseconds of driver.started
       assert_nil Process.wait2(pid, Process::WNOHANG), "exited before SIGTERM: #{File.read(stderr)[0, 300]}"
 
+      # ADR-066: SIGHUP's default action would end the process. The Ractor
+      # engine cannot reload the trust anchor, so it warns and keeps running.
+      Process.kill(:HUP, pid)
+      assert read_until(out, '"driver.reload_unsupported"'), "SIGHUP was not turned into a warning"
+      assert_nil Process.wait2(pid, Process::WNOHANG), "exited on SIGHUP: #{File.read(stderr)[0, 300]}"
+
       Process.kill(:TERM, pid)
       status = wait_for_exit(pid, timeout: 10)
       assert status, "still running 10s after SIGTERM"

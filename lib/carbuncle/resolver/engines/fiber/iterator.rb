@@ -104,6 +104,18 @@ module Carbuncle
             [W.encode(response), {decision: "refused", cache: "miss", dnssec_state: nil, upstream: nil, rcode: response.header.rcode}]
           end
 
+          # Phase 6 spec A-1 / ADR-066: does the trust anchor still validate the
+          # live root DNSKEY RRset? Runs in the caller's fiber.
+          # @return [Array(Symbol, Hash)] see DnssecValidation.check_anchor
+          def check_trust_anchor
+            now = Process.clock_gettime(Process::CLOCK_REALTIME).to_i
+            resolve_message, verify = dnssec_callables(now)
+            Carbuncle::Resolver::Shared::DnssecValidation.check_anchor(
+              resolve_message: resolve_message, verify: verify,
+              trust_anchors: @engine.trust_anchors, now: now, limits: @engine.limits
+            )
+          end
+
           private
 
           # DNSSEC 2nd pass (ADR-033): validate via the shared orchestration, fail
@@ -116,23 +128,31 @@ module Carbuncle
             now = Process.clock_gettime(Process::CLOCK_REALTIME).to_i
             limits = @engine.limits
             dv = Carbuncle::Resolver::Shared::DnssecValidation
+            resolve_message, verify = dnssec_callables(now)
             result = dv.validate(
               response: response, client_query: query, trust_anchors: @engine.trust_anchors,
-              now: now, limits: limits,
-              # DNSSEC sub-resolutions ask for a specific (name, type) pair (DS,
-              # DNSKEY) — QMin's intermediate NS probes are wrong here. The
-              # reference SyncDriver already sets qmin=false for resolve_internal;
-              # do the same for fiber to keep the chain working in production.
-              resolve_message: lambda { |name, qtype|
-                sub = dnssec_subquery(name, qtype)
-                (@engine.forwarding? ? run_forwarder(sub) : run_state_machine(sub, dnssec: true, qname_minimization: false)).first
-              },
-              verify: ->(canonical, rrsig, keys) { Carbuncle::Resolver::Pure::DNSSEC.validate_rrset(canonical, rrsig, keys, now, limits: limits) }
+              now: now, limits: limits, resolve_message: resolve_message, verify: verify
             )
             if result.dnssec_state == :secure && (rcode == W::RCODE[:nxdomain] || negative_noerror?(response))
               dv.aggressive_insert(@engine.aggressive_cache, response, monotonic, limits)
             end
             [dv.apply(response, query, result), result.dnssec_state]
+          end
+
+          # The two callables DnssecValidation drives the Chain with. DNSSEC
+          # sub-resolutions ask for a specific (name, type) pair (DS, DNSKEY) —
+          # QMin's intermediate NS probes are wrong here. The reference
+          # SyncDriver already sets qmin=false for resolve_internal; do the same
+          # for fiber to keep the chain working in production.
+          # @return [Array(Proc, Proc)] [resolve_message, verify]
+          def dnssec_callables(now)
+            limits = @engine.limits
+            resolve_message = lambda { |name, qtype|
+              sub = dnssec_subquery(name, qtype)
+              (@engine.forwarding? ? run_forwarder(sub) : run_state_machine(sub, dnssec: true, qname_minimization: false)).first
+            }
+            verify = ->(canonical, rrsig, keys) { Carbuncle::Resolver::Pure::DNSSEC.validate_rrset(canonical, rrsig, keys, now, limits: limits) }
+            [resolve_message, verify]
           end
 
           # RFC 8198: try local synthesis from validated NSEC/NSEC3 ranges before

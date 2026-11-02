@@ -8,6 +8,9 @@ Type=simple
 User=carbuncle
 Group=carbuncle
 ExecStart=/usr/local/bin/carbuncle-resolver --config /etc/carbuncle/resolver.yaml
+# SIGHUP re-reads dnssec.trust_anchor (FiberEngine, ADR-066), e.g. after
+# dns-root-data is upgraded: `systemctl reload carbuncle-resolver`.
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=2s
 

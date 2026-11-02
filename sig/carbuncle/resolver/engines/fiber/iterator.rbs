@@ -7,8 +7,10 @@ module Carbuncle
 
           def initialize: (engine: untyped) -> void
           def handle: (untyped query) -> [ String, Hash[Symbol, untyped] ]
+          def check_trust_anchor: () -> [ Symbol, Hash[Symbol, untyped] ]
 
           private
+          def dnssec_callables: (Integer now) -> [ untyped, untyped ]
           def run_state_machine: (untyped query) -> [ untyped, Hash[Symbol, untyped] ]
           def unwrap_addr: (untyped addr) -> Array[untyped]
           def udp_send_recv: (untyped addr, String packet, Integer timeout_ms) -> String?

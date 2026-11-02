@@ -2251,6 +2251,21 @@ sudo journalctl -u carbuncle-resolver --since "-7d" -o cat \
 
 **関連**: ADR-041 (先行事例)、ADR-047 / ADR-049 (層 1 のイベントと接続再利用)、`Shared::TelemetryDB::DOT_EVENTS`、各エンジンの telemetry、`docs/telemetry-schema.md` §4。
 
+### ADR-066: trust anchor の健全性チェックと SIGHUP 再読込 (RFC 5011 は接続しない)
+
+**背景**: RFC 5011 の状態機械 (`Pure::DNSSEC::ManagedKeys`) はエンジンに接続されておらず (ADR-036 の 2026-11-02 訂正)、trust anchor は起動時に 1 度読むだけだった。2026-10-11 の root KSK ロールオーバー以降、KSK-2017 だけの anchor では署名付きゾーンがすべて SERVFAIL になる。本番は Debian `dns-root-data` の `/usr/share/dns/root.key` を使っていて、apt の更新で KSK-2024 を得ていたため無事だった。加えて、RRSIG の無い応答を DS をたどって未署名と証明するように直すと (ADR-067)、anchor が古いときの被害は「署名付きゾーンだけ」から「全ドメイン」に広がる。厳格化の前に、anchor の異常が見え、再起動なしに直せる状態にする必要がある。
+
+**決定**:
+- **RFC 5011 は当面接続しない。** 本番は `dns-root-data` のパッケージ更新で鍵が入れ替わる。接続するには ADR-036 の訂正にある 3 つの落とし穴 (書き込み先がパッケージ管理ディレクトリになる、DS 形式の anchor が 30 日検証できない、保存が原子的でない) を先に解く必要がある。
+- **健全性チェック (FiberEngine)**: `. DNSKEY` を DO=1 で解決し、既存の検証パス (`DnssecValidation.check_anchor` → `build_chain` / `drive`) にかける。結果は `ok` (secure)、`unhealthy` (RRset は取れたが secure にならない)、`unknown` (RRset が取れない) の 3 値。リスナ起動後に 1 回、以後 1 時間ごと (定数 `Engine::ANCHOR_CHECK_INTERVAL_SEC`、設定項目にしない)、SIGHUP の再読込の直後に走らせる。起動は止めない。
+- **ログ**: `dnssec.anchor_unhealthy` (error、`reason` / `signing_key_tags` / `anchor_key_tags`) は不健全な間ずっと毎回、`dnssec.anchor_check_failed` (warn) は `unknown` のたびに、`dnssec.anchor_ok` (info) は起動後最初と回復したときだけ出す。毎時の成功は出さない。
+- **stats**: `dnssec_anchor_status` と `dnssec_anchor_checked_at` (epoch ms) を足す。additive なので `contract_version` は 1 のまま。DNSSEC 無効時はキーを出さない。
+- **SIGHUP**: FiberEngine は trust anchor だけを読み直す (ポリシーは既存の `reload_policy` RPC のまま)。trap ではフラグを立てるだけで、リアクタ側の定期タスクが読む。パース失敗は古い anchor のまま `dnssec.anchor_reload_failed` (error)、成功は `dnssec.anchor_reloaded` (info) を出して即チェック。DNSSEC 無効時は何もしない。RactorEngine は SIGHUP を trap して `driver.reload_unsupported` (warn) を出すだけ (trap しないと既定動作でプロセスが終わる)。unit に `ExecReload=/bin/kill -HUP $MAINPID` を足し、`dns-root-data` の更新後は `systemctl reload` で済むようにする。
+
+**許容した制限**: RactorEngine には健全性チェックも再読込も無い。Ractor は本番で使っておらず、既定エンジンでもない (ADR-073)。
+
+**関連**: ADR-036 (訂正)、ADR-067、ADR-073、Phase 6 spec A-1 / A-2、`shared/dnssec_validation.rb`、`engines/fiber/engine.rb`、`docs/dnssec.md`。
+
 ### ADR-073: 既定エンジンを fiber にする
 
 **背景**: `Config.build` は `engine` を省略すると `"ractor"` を選んでいた。本番 (vanadium) は FiberEngine で動いており、Phase 5 の DoH / ADoT は Fiber 限定 (ADR-056 / ADR-062)。一方 RactorEngine は、安全網として設計した Supervisor が一度も起動されておらず (ADR-021 の訂正)、Ractor が死んでも再生成されない。設定を省略しただけで、本番で使っていない、監視も無いエンジンが選ばれる状態だった。設計レビュー (Phase 6 spec R-29) で指摘された。
