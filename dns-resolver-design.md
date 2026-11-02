@@ -1145,7 +1145,7 @@ ADR-006 の方針に対応する具体値。**Unbound の既定値を出発点�
 | Target-fetch policy (深さ別) | `3 2 1 0 0` | `Pure::Iterative` | Unbound `target-fetch-policy` 既定 |
 | 応答メッセージ最大サイズ (UDP, EDNS なし) | 512 B | `Pure::Wire` | RFC 1035 |
 | 応答メッセージ最大サイズ (UDP, EDNS あり) | 4096 B | `Pure::Wire` / EDNS | Unbound `edns-buffer-size` 既定 |
-| 1 メッセージあたりの RR 総数 | 64 | `Pure::Wire` | 解凍爆弾対策 |
+| 1 メッセージあたりの RR 総数 | 64 | (未使用) | 解凍爆弾対策として置いたが、どこからも読まれていない。クライアントへの UDP 応答はバイト数で切る (ADR-071)。既存の設定が読めるようキーは残す |
 | Negative cache 最大 TTL | 3600 s | `Pure::Cache` | §8.1 で既出 |
 | Positive cache 最大 TTL | 86400 s | `Pure::Cache` | Unbound `cache-max-ttl` 既定 |
 | DNSSEC 署名検証回数 / 1 クエリ | 32 | `Pure::DNSSEC` | KeyTrap (CVE-2023-50387) 対策 |
