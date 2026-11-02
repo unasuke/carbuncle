@@ -56,6 +56,21 @@ class TestDnssecDenial < Minitest::Test
     assert_equal :not_a_cut, Denial.ds_absence([cover], "b.example.", "example.")
   end
 
+  # A zone can only deny names inside it. The last NSEC of sub.example. wraps
+  # to the apex and so "covers" example., its parent; that must not prove
+  # anything about example. (automated security review of the B-2 commit).
+  def test_nsec_cannot_deny_a_name_outside_its_zone
+    wrap = D::NSEC.new(name: "z.sub.example.", ttl: 300, next_domain: "sub.example.", types: [T[:A], T[:NSEC]].freeze)
+    assert_nil Denial.verify_nsec_denial([wrap], "example.", T[:A], "sub.example.")
+    assert_nil Denial.verify_nsec_denial([wrap], "other.", T[:A], "sub.example.")
+  end
+
+  def test_nsec3_cannot_deny_a_name_outside_its_zone
+    types = {"example." => [T[:SOA], T[:NS], T[:DNSKEY], T[:RRSIG]]}
+    chain = build_chain(["example.", "a.example."], types)
+    assert_nil Denial.verify_nsec3_denial(chain, "other.", T[:A], "example.")
+  end
+
   def test_ds_absence_reads_the_bitmap
     cut = D::NSEC.new(name: "c.example.", ttl: 300, next_domain: "d.example.", types: [T[:NS], T[:NSEC]].freeze)
     host = D::NSEC.new(name: "h.example.", ttl: 300, next_domain: "i.example.", types: [T[:A], T[:NSEC]].freeze)

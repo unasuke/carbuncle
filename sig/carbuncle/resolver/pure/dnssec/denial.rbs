@@ -10,7 +10,7 @@ module Carbuncle
           def self?.name_cmp: (String, String) -> Integer
           def self?.covered_by?: (String, String, String) -> bool
           def self?.canonical_labels: (String) -> Array[String]
-          def self?.verify_nsec_denial: (Array[untyped], String, Integer, String) -> Symbol?
+          def self?.verify_nsec_denial: (Array[untyped], String, Integer, String?) -> Symbol?
           def self?.nsec_closest_encloser: (untyped, String) -> String?
           def self?.delegation_nsec?: (untyped) -> bool
           def self?.ds_absence: (Array[untyped], String, String, ?limits: untyped) -> Symbol?

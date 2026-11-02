@@ -64,8 +64,13 @@ module Carbuncle
           # === NSEC (RFC 4035 §5.4) ==========================================
 
           # @param nsec_rrs [Array<DnssecRR::NSEC>] verified NSEC records
-          def verify_nsec_denial(nsec_rrs, qname, qtype, _zone)
+          # @param zone [String, nil] the zone whose NSECs these are (the signer);
+          #   it can only deny names at or below its apex
+          def verify_nsec_denial(nsec_rrs, qname, qtype, zone)
             qname = normalize(qname)
+            # A wrap-around NSEC (next = apex) "covers" names above the zone too;
+            # those are not the zone's to deny.
+            return nil if zone && !ancestor_or_equal?(normalize(zone), qname)
             # NODATA: an NSEC whose owner == qname and bitmap lacks qtype + CNAME.
             match = nsec_rrs.find { |n| name_cmp(n.name, qname) == 0 }
             if match
@@ -197,6 +202,7 @@ module Carbuncle
             return nil if nsec3_rrs.empty?
             qname = normalize(qname)
             zone = normalize(zone)
+            return nil unless ancestor_or_equal?(zone, qname) # only names in the zone
             params = nsec3_rrs.first
             # §8.2: reject mixed params; §8.1: only hash alg 1 (SHA-1) defined.
             return nil unless nsec3_rrs.all? { |n| same_params?(n, params) }
