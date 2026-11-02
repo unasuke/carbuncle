@@ -333,6 +333,9 @@ conformance (3 経路 + Knot 署名ゾーン) / KeyTrap fuzz。
   改竄→bogus / 未署名委任→insecure / DS 不一致→bogus / NXDOMAIN→secure (5 例 green)。
   現状の制約: 単一 answer RRset (CNAME 連鎖の複数ゾーンは後続)、境界は per-label 降下
   (cut 間 ENT は NODATA-DS で continue 扱い)。
+  **2026-11-02 訂正**: 「cut 間 ENT は continue 扱い」は実装されていなかった。DS の NODATA は
+  NS ビットを見ずにすべて未署名の委任 (insecure) とされ、ENT の NODATA 証明 (覆う NSEC の next が
+  子孫) は認識されずに bogus になっていた。Phase 6 spec B-2 で直した (ADR-067)。
 - 2026-06-16: チェックリスト 11 完了。新 DNSSEC クラスの rbs を追加
   (`sig/.../pure/wire/dnssec_rr.rbs` 更新、`codec.rbs` に canonical_rdata/canonical_name、
   `sig/.../pure/dnssec/{validator,trust_anchor,ede,denial,chain}.rbs` 新規、

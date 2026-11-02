@@ -123,6 +123,65 @@ class TestDnssecChain < Minitest::Test
     assert_equal :secure, dnssec_state, "reason=#{reason}"
   end
 
+  # Phase 6 spec B-2 (R-03): a DS NODATA whose NSEC lacks the NS bit is not a
+  # zone cut. The chain must step over the name instead of calling the rest of
+  # the tree unsigned.
+  def test_empty_non_terminal_between_cuts_is_stepped_over
+    # example. delegates a.b.example. directly; b.example. is an empty
+    # non-terminal with no NSEC of its own.
+    child = DnssecSigner::Zone.new("a.b.example.")
+    ent_proof = D::NSEC.new(name: "example.", ttl: 3600, next_domain: "a.b.example.",
+      types: [W::TYPE[:SOA], W::TYPE[:NS], W::TYPE[:RRSIG], W::TYPE[:NSEC], W::TYPE[:DNSKEY]].freeze)
+    fetches = base_fetches.merge(
+      ["b.example.", :DS] => Chain::Fetch.new(rrset: nil, denial: [@example.sign_rrset("example.", W::TYPE[:NSEC], [ent_proof])]),
+      ["a.b.example.", :DS] => Chain::Fetch.new(rrset: @example.sign_rrset("a.b.example.", W::TYPE[:DS], [child.ds]), denial: nil),
+      ["a.b.example.", :DNSKEY] => Chain::Fetch.new(rrset: child.dnskey_rrset, denial: nil)
+    )
+    rrs = [W::RR::A.new(name: "www.a.b.example.", ttl: 300, addr: IPAddr.new("192.0.2.9"))]
+    answer = child.sign_rrset("www.a.b.example.", W::TYPE[:A], rrs)
+    state = Chain.start(query: {qname: "www.a.b.example.", qtype: W::TYPE[:A], qclass: 1},
+      kind: :positive, answer: answer, trust_anchors: @anchors, now: NOW)
+    dnssec_state, = drive(state, fetches)
+    assert_equal :secure, dnssec_state
+  end
+
+  # What authorities really send for an empty non-terminal: one NSEC whose
+  # next name lies below it, and no wildcard proof (RFC 4035 §3.1.3.2).
+  def test_empty_non_terminal_with_only_a_covering_nsec_is_stepped_over
+    child = DnssecSigner::Zone.new("a.b.example.")
+    ent_proof = D::NSEC.new(name: "a.example.", ttl: 3600, next_domain: "a.b.example.",
+      types: [W::TYPE[:A], W::TYPE[:RRSIG], W::TYPE[:NSEC]].freeze)
+    fetches = base_fetches.merge(
+      ["b.example.", :DS] => Chain::Fetch.new(rrset: nil, denial: [@example.sign_rrset("a.example.", W::TYPE[:NSEC], [ent_proof])]),
+      ["a.b.example.", :DS] => Chain::Fetch.new(rrset: @example.sign_rrset("a.b.example.", W::TYPE[:DS], [child.ds]), denial: nil),
+      ["a.b.example.", :DNSKEY] => Chain::Fetch.new(rrset: child.dnskey_rrset, denial: nil)
+    )
+    rrs = [W::RR::A.new(name: "www.a.b.example.", ttl: 300, addr: IPAddr.new("192.0.2.9"))]
+    answer = child.sign_rrset("www.a.b.example.", W::TYPE[:A], rrs)
+    state = Chain.start(query: {qname: "www.a.b.example.", qtype: W::TYPE[:A], qclass: 1},
+      kind: :positive, answer: answer, trust_anchors: @anchors, now: NOW)
+    dnssec_state, = drive(state, fetches)
+    assert_equal :secure, dnssec_state
+  end
+
+  def test_signer_that_is_not_a_zone_is_bogus_not_insecure
+    # An RRSIG naming www.example. (a host, not a zone) as signer. The parent's
+    # DS NODATA for www.example. has no NS bit, so it is no unsigned
+    # delegation — and a "zone" with no cut cannot have signed anything.
+    fake = DnssecSigner::Zone.new("www.example.")
+    rrs = [W::RR::A.new(name: "www.example.", ttl: 300, addr: IPAddr.new("198.51.100.66"))]
+    answer = fake.sign_rrset("www.example.", W::TYPE[:A], rrs)
+    host_nsec = D::NSEC.new(name: "www.example.", ttl: 3600, next_domain: "zzz.example.",
+      types: [W::TYPE[:A], W::TYPE[:RRSIG], W::TYPE[:NSEC]].freeze)
+    fetches = base_fetches.merge(
+      ["www.example.", :DS] => Chain::Fetch.new(rrset: nil, denial: [@example.sign_rrset("www.example.", W::TYPE[:NSEC], [host_nsec])])
+    )
+    state = Chain.start(query: {qname: "www.example.", qtype: W::TYPE[:A], qclass: 1},
+      kind: :positive, answer: answer, trust_anchors: @anchors, now: NOW)
+    dnssec_state, = drive(state, fetches)
+    assert_equal :bogus, dnssec_state
+  end
+
   def flip(bytes)
     out = bytes.dup
     out.setbyte(out.bytesize - 1, out.getbyte(out.bytesize - 1) ^ 0x01)

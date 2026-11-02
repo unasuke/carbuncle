@@ -84,6 +84,12 @@ module Carbuncle
             usable = nsec_rrs.reject { |n| delegation_nsec?(n) && ancestor_or_equal?(n.name, qname) }
             cover = usable.find { |n| covered_by?(n.name, n.next_domain, qname) }
             return nil unless cover
+            # Empty non-terminal (RFC 4035 §3.1.3.2): the covering NSEC's next
+            # name lies below qname, so qname exists but owns no RRset at all.
+            # The authority sends just this NSEC, without a wildcard proof.
+            if ancestor_or_equal?(qname, cover.next_domain) && name_cmp(qname, cover.next_domain) != 0
+              return :nodata
+            end
             ce = nsec_closest_encloser(cover, qname)
             return nil unless ce
             wildcard = "*.#{ce}"
@@ -93,6 +99,45 @@ module Carbuncle
             return nil if nsec_rrs.any? { |n| name_cmp(n.name, wildcard) == 0 }
             wc_cover = usable.any? { |n| covered_by?(n.name, n.next_domain, wildcard) }
             wc_cover ? :nxdomain : nil
+          end
+
+          # Phase 6 spec B-2 (R-03): what an authenticated "no DS here" says about
+          # `name`, from the parent zone's NSEC/NSEC3:
+          #   :unsigned_delegation — a zone cut (NS, no SOA) without DS
+          #   :insecure_delegation — covered by an NSEC3 Opt-Out span
+          #   :not_a_cut           — the name holds no NS (an empty non-terminal
+          #                          or a host), or the parent says it does not
+          #                          exist at all; either way no delegation is
+          #                          there, so the chain steps over it
+          #   nil                  — the proof does not hold (DS present, a
+          #                          child-apex NSEC, or a broken proof)
+          def ds_absence(rrs, name, parent, limits: Shared::LIMITS_V0)
+            name = normalize(name)
+            nsec3 = rrs.select { |r| r.is_a?(Wire::DnssecRR::NSEC3) }
+            nsec = rrs.select { |r| r.is_a?(Wire::DnssecRR::NSEC) }
+            if !nsec3.empty?
+              proof = verify_nsec3_denial(nsec3, name, Wire::TYPE[:DS], parent, limits: limits)
+              return proof if proof == :insecure_delegation
+              return :not_a_cut if proof == :nxdomain
+              return nil unless proof == :nodata
+              indexed = index_nsec3(nsec3)
+              match = indexed && nsec3_match(indexed, name, nsec3.first)
+              return match ? cut_from_bitmap(match.types) : nil
+            elsif !nsec.empty?
+              proof = verify_nsec_denial(nsec, name, Wire::TYPE[:DS], parent)
+              return :not_a_cut if proof == :nxdomain
+              return nil unless proof == :nodata
+              match = nsec.find { |n| name_cmp(n.name, name) == 0 }
+              # No NSEC owned by the name: verify_nsec_denial proved it an
+              # empty non-terminal, which holds no NS.
+              return match ? cut_from_bitmap(match.types) : :not_a_cut
+            end
+            nil
+          end
+
+          def cut_from_bitmap(types)
+            return nil if types.include?(Wire::TYPE[:DS]) || types.include?(Wire::TYPE[:SOA])
+            types.include?(Wire::TYPE[:NS]) ? :unsigned_delegation : :not_a_cut
           end
 
           # NS without SOA: the parent side of a zone cut.

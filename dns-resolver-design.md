@@ -2268,6 +2268,18 @@ sudo journalctl -u carbuncle-resolver --since "-7d" -o cat \
 
 **関連**: ADR-036 (訂正)、ADR-067、ADR-073、Phase 6 spec A-1 / A-2、`shared/dnssec_validation.rb`、`engines/fiber/engine.rb`、`docs/dnssec.md`。
 
+### ADR-067: insecure は DS の認証付き不在に限る (ゾーンカットの判定)
+
+**背景**: Chain は RRSIG の signer からゾーン境界を作り (signer の全サフィックス)、境界ごとに DS を取る。DS が無いと認証されたら、その名前が本当にゾーンカットかを見ずに「以下は未署名」(insecure) と決めていた (`Denial.verify_nsec_denial` の `_zone` 引数は未使用で、型ビットマップの NS / SOA も見ない)。偽の RRSIG の signer を署名付きゾーン内のホスト名にすれば、そのホストの DS NODATA (NS 無し) だけで答えが insecure になる。逆に、空の非終端 (ENT) を挟む委任では、ENT の NODATA 証明 (覆う NSEC の next が子孫、ワイルドカードの証明は無い。RFC 4035 §3.1.3.2) を認識できずに bogus になっていた。Phase 4 spec の「cut 間 ENT は NODATA-DS で continue 扱い」は実装されていなかった。設計レビュー (Phase 6 spec R-03) で判明した。
+
+**決定**: DS の不在の証明を `Denial.ds_absence` で 3 通りに読み分ける。
+- **NS あり・SOA なし・DS なし** (`:unsigned_delegation`) と **NSEC3 Opt-Out の被覆** (`:insecure_delegation`): 未署名の委任。以下は insecure。
+- **NS なし** (ENT やホスト)、または**名前が存在しない** (署名付き NXDOMAIN): `:not_a_cut`。そこに委任は無いので、鍵を変えずに次のラベルへ進む (`Chain.step_over`)。答えがある以上その名前は存在するはずだが、ENT に NXDOMAIN を返す権威 (Route53 など) が実際にあり、bogus にするとその配下が引けなくなる。進んだ先が signer 自身なら、signer はゾーンではないので bogus (`:signer_not_a_zone`)。
+- それ以外 (ビットマップに DS や SOA がある、証明が成り立たない): bogus。
+- `verify_nsec_denial` は、覆う NSEC の next が qname の子孫なら ENT の NODATA (`:nodata`) と判定する。
+
+**関連**: ADR-033 / ADR-034、ADR-068 (CNAME のホップごとの検証)、Phase 4 spec (訂正)、Phase 6 spec B-2、`pure/dnssec/chain.rb`、`pure/dnssec/denial.rb`。
+
 ### ADR-073: 既定エンジンを fiber にする
 
 **背景**: `Config.build` は `engine` を省略すると `"ractor"` を選んでいた。本番 (vanadium) は FiberEngine で動いており、Phase 5 の DoH / ADoT は Fiber 限定 (ADR-056 / ADR-062)。一方 RactorEngine は、安全網として設計した Supervisor が一度も起動されておらず (ADR-021 の訂正)、Ractor が死んでも再生成されない。設定を省略しただけで、本番で使っていない、監視も無いエンジンが選ばれる状態だった。設計レビュー (Phase 6 spec R-29) で指摘された。

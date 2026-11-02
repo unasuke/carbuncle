@@ -48,6 +48,23 @@ class TestDnssecDenial < Minitest::Test
     assert_equal :nxdomain, Denial.verify_nsec_denial(set, "b.example.", T[:A], "example.")
   end
 
+  # Phase 6 spec B-2: an empty non-terminal's NODATA proof is one NSEC
+  # covering it whose next name is its descendant.
+  def test_nsec_empty_non_terminal_nodata
+    cover = D::NSEC.new(name: "a.example.", ttl: 300, next_domain: "x.b.example.", types: [T[:A], T[:NSEC]].freeze)
+    assert_equal :nodata, Denial.verify_nsec_denial([cover], "b.example.", T[:A], "example.")
+    assert_equal :not_a_cut, Denial.ds_absence([cover], "b.example.", "example.")
+  end
+
+  def test_ds_absence_reads_the_bitmap
+    cut = D::NSEC.new(name: "c.example.", ttl: 300, next_domain: "d.example.", types: [T[:NS], T[:NSEC]].freeze)
+    host = D::NSEC.new(name: "h.example.", ttl: 300, next_domain: "i.example.", types: [T[:A], T[:NSEC]].freeze)
+    signed = D::NSEC.new(name: "s.example.", ttl: 300, next_domain: "t.example.", types: [T[:NS], T[:DS], T[:NSEC]].freeze)
+    assert_equal :unsigned_delegation, Denial.ds_absence([cut], "c.example.", "example.")
+    assert_equal :not_a_cut, Denial.ds_absence([host], "h.example.", "example.")
+    assert_nil Denial.ds_absence([signed], "s.example.", "example."), "the bitmap says the DS exists"
+  end
+
   def test_nsec_nxdomain_fails_without_wildcard_proof
     set = [nsec("a.example.", "c.example.", [T[:A], T[:RRSIG], T[:NSEC]])]
     # covers b.example but no wildcard NSEC → cannot prove → nil (bogus)

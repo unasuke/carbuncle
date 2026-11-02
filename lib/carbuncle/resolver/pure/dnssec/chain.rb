@@ -300,16 +300,30 @@ module Carbuncle
           end
 
           def confirm_insecure_delegation(state)
-            # The parent authenticated that no DS exists at this boundary. Verify
-            # the proof structure (NODATA for the DS type) and mark insecure.
+            # The parent authenticated that no DS exists at this name. What that
+            # means depends on whether the name is a zone cut at all (Phase 6
+            # spec B-2, R-03): only an NSEC/NSEC3 with NS and without SOA (or an
+            # Opt-Out span) is an unsigned delegation.
             zone = state.scratch[:insecure_from]
-            proof = denial_result(state, state.scratch[:denial_all], zone, Wire::TYPE[:DS], parent: parent_zone(zone))
-            if proof == :nodata || proof == :insecure_delegation
+            rrs = state.scratch[:denial_all].flat_map(&:rrs)
+            case Denial.ds_absence(rrs, zone, parent_zone(zone), limits: state.limits)
+            when :unsigned_delegation, :insecure_delegation
               # Insecure from here down: the final answer cannot be secure.
               state.with(result: {state: :insecure, reason: :unsigned_delegation})
+            when :not_a_cut
+              step_over(state, zone)
             else
               bogus(state, :ds_denial_invalid)
             end
+          end
+
+          # `zone` turned out not to be a zone cut (an empty non-terminal, a
+          # host, or a name the parent says does not exist): keep the keys we
+          # have and move on to the next label. If it was the signer itself,
+          # the RRSIG named something that is no zone.
+          def step_over(state, zone)
+            return bogus(state, :signer_not_a_zone) if zone == state.signer_zone
+            advance_zone(state.with(scratch: state.scratch.except(:denial_rrset, :denial_all, :ds_denial_remaining, :insecure_from)))
           end
 
           def confirm_denial(state)
