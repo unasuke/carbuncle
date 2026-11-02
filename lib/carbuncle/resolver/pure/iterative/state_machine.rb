@@ -197,6 +197,8 @@ module Carbuncle
           # walk like any other name.
           if state.sidequery
             if entry.nil?
+              # An in-zone glueless NS is only looked up, never resolved (R-20).
+              return resume_parent(state, []) if state.sidequery[:cache_only]
               return state.with(phase: :need_delegation)
             end
             rr_class = (state.qtype == Wire::TYPE[:AAAA]) ? Wire::RR::AAAA : Wire::RR::A
@@ -508,9 +510,20 @@ module Carbuncle
           )
         end
 
+        # Every TTL the client sees is capped at positive_max_ttl (Phase 6 spec
+        # D-4 / R-23), as a cache hit already is; on a miss the upstream's
+        # values went out as received. RRSIGs are verified with their Original
+        # TTL, so capping the TTL field does not affect validation.
         def self.build_response(state, rcode:, answers:, authority:, additional:)
-          response_skeleton(state.client_query, rcode: rcode, answers: answers, authority: authority, additional: additional)
+          max = state.limits.positive_max_ttl
+          response_skeleton(state.client_query, rcode: rcode,
+            answers: cap_ttls(answers, max), authority: cap_ttls(authority, max), additional: cap_ttls(additional, max))
         end
+
+        def self.cap_ttls(rrs, max)
+          rrs.map { |rr| (rr.respond_to?(:ttl) && rr.ttl > max) ? rr.with(ttl: max) : rr }
+        end
+        private_class_method :cap_ttls
         private_class_method :build_response
 
         Question = Wire::Question
@@ -990,14 +1003,24 @@ module Carbuncle
         private_class_method :retry_or_fallback
 
         # Begin (or skip) a sidequery for an address-less NS candidate. Guards:
-        #   - in-domain glueless NS (lame: resolving it needs its own zone) → skip
+        #   - in-domain glueless NS (resolving it needs its own zone) → cache
+        #     lookup only; skipped on a miss (Phase 6 spec D-4)
         #   - an ancestor is already resolving this name (cycle) → skip
         #   - max_out_of_bailiwick_target reached → skip
         #   - sidequery_budget exhausted → fail (folds to parent if we are a sub)
         # When skipping we advance past the candidate and retry the same step.
         def self.start_sidequery(state, candidate, bytes)
-          if Delegation.bailiwick?(zone: candidate.zone_cut, name: candidate.name) ||
-              ancestor_resolving?(state, candidate.name) ||
+          # Phase 6 spec D-4 (R-20): an in-zone NS with no glue cannot be
+          # resolved through its own zone, but its address may already be in
+          # the cache (an answer, or glue from another referral). Look there
+          # only — no upstream query, no budget — and drop it on a miss.
+          if Delegation.bailiwick?(zone: candidate.zone_cut, name: candidate.name)
+            return build_sidequery_state(
+              ns_name: candidate.name, family: :A, parent: state,
+              budget: state.sidequery_budget, oob: state.oob_targets_used, cache_only: true
+            )
+          end
+          if ancestor_resolving?(state, candidate.name) ||
               state.oob_targets_used >= state.limits.max_out_of_bailiwick_target
             return apply_random_bytes(advance_past_candidate(state), bytes)
           end
@@ -1047,7 +1070,7 @@ module Carbuncle
             )
           elsif sq[:family] == :A
             # No A address — fall back to AAAA for the same NS name.
-            build_sidequery_state(ns_name: sq[:ns_name], family: :AAAA, parent: parent, budget: budget, oob: oob)
+            build_sidequery_state(ns_name: sq[:ns_name], family: :AAAA, parent: parent, budget: budget, oob: oob, cache_only: sq[:cache_only])
           else
             # Neither A nor AAAA — this NS is unresolvable; drop it and continue.
             tried = parent.current_ns_candidates.select { |c| c.name == sq[:ns_name] && c.addr.nil? }
@@ -1067,7 +1090,7 @@ module Carbuncle
         # hit straight back to the parent via apply_cache_hit) and otherwise starts
         # from the closest cached delegation. Inherits the parent's root hints,
         # minimization policy, and shared budget pool.
-        def self.build_sidequery_state(ns_name:, family:, parent:, budget:, oob:)
+        def self.build_sidequery_state(ns_name:, family:, parent:, budget:, oob:, cache_only: false)
           qtype = (family == :AAAA) ? Wire::TYPE[:AAAA] : Wire::TYPE[:A]
           State.new(
             client_query: build_subquery_message(ns_name, qtype, parent.qclass),
@@ -1094,7 +1117,7 @@ module Carbuncle
             inflight_addr: nil,
             parent: parent,
             oob_targets_used: oob,
-            sidequery: {ns_name: ns_name, family: family}.freeze,
+            sidequery: {ns_name: ns_name, family: family, cache_only: cache_only}.freeze,
             pending_cache_puts: [].freeze,
             started_from_delegation_cache: false,
             dnssec: parent.dnssec,

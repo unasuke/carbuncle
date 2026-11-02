@@ -82,13 +82,15 @@ module Carbuncle
         # response_skeleton; DNSSEC RR stripping for non-DO clients still happens
         # downstream in DnssecValidation.apply.
         #
+        # @param max_ttl [Integer, nil] cap on every TTL the client sees
+        #   (limits.positive_max_ttl, Phase 6 spec D-4), as on a cache hit
         # @return [Wire::Message]
-        def relay_response(upstream_msg, client_query)
+        def relay_response(upstream_msg, client_query, max_ttl: nil)
           q = client_query.questions.first
           questions = [W::Question.new(qname: q.qname, qtype: q.qtype, qclass: q.qclass)]
-          answers = upstream_msg.answers
-          authority = upstream_msg.authority
-          additional = upstream_msg.additional
+          answers = cap_ttls(upstream_msg.answers, max_ttl)
+          authority = cap_ttls(upstream_msg.authority, max_ttl)
+          additional = cap_ttls(upstream_msg.additional, max_ttl)
           edns = client_query.edns ? rebuild_edns(client_query) : nil
           header = W::Header.new(
             id: client_query.header.id,
@@ -108,6 +110,11 @@ module Carbuncle
             additional: additional,
             edns: edns
           )
+        end
+
+        def cap_ttls(rrs, max_ttl)
+          return rrs if max_ttl.nil?
+          rrs.map { |rr| (rr.respond_to?(:ttl) && rr.ttl > max_ttl) ? rr.with(ttl: max_ttl) : rr }
         end
 
         # Reconstruct a client-facing response from a cached Cache::Entry, for

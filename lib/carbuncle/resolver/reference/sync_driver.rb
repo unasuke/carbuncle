@@ -475,7 +475,7 @@ module Carbuncle
           )
           return Pure::Iterative.fail_response_for_query(query, :servfail) if result.nil?
           msg, = result
-          relayed = Pure::Forwarding.relay_response(msg, query)
+          relayed = Pure::Forwarding.relay_response(msg, query, max_ttl: @limits.positive_max_ttl)
           if defer_cache
             (@run_outcome ||= {})[:deferred] = true # cached after validation (B-5)
             return relayed

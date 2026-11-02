@@ -121,12 +121,42 @@ class TestIterativeSidequery < Minitest::Test
   def test_in_domain_glueless_ns_is_skipped_not_sidequeried
     state = primed("www.example.com.", candidates: [parent_server("com.")])
     # In-domain NS (ns.example.com.) with no glue is a lame delegation; resolving
-    # it would require example.com. itself → skip rather than loop.
+    # it would require example.com. itself → never resolve it, only look it up
+    # in the cache (Phase 6 spec D-4 / R-20), and skip it on a miss.
     state = apply(state, glueless_referral(state, "example.com.", "ns.example.com."))
     state = reprime(state, 2.0)
-    assert_nil state.sidequery, "must not sidequery an in-domain glueless NS"
+    assert state.sidequery[:cache_only], "an in-domain glueless NS is only looked up"
+    assert_equal :cache_lookup, I.next_action(state)[0]
+    state = I.apply_cache_hit(state, nil) # A: miss
+    assert_equal :AAAA, state.sidequery[:family]
+    assert state.sidequery[:cache_only]
+    state = I.apply_cache_hit(state, nil) # AAAA: miss
+    assert_nil state.sidequery
+    state = reprime(state, 3.0)
     assert_equal :failed, state.phase
     assert_equal :servfail, state.final
+  end
+
+  def test_in_domain_glueless_ns_uses_a_cached_address
+    state = primed("www.example.com.", candidates: [parent_server("com.")])
+    state = apply(state, glueless_referral(state, "example.com.", "ns.example.com."))
+    budget = state.sidequery_budget
+    state = reprime(state, 2.0)
+    key, = I.next_action(state)[1]
+    assert_equal "ns.example.com.", key.name_lc
+    assert I.next_action(state)[3], "glue from another referral is fine for an NS address"
+    a = W::RR::A.new(name: "ns.example.com.", ttl: 3600, addr: IPAddr.new("198.51.100.53").freeze)
+    entry = Carbuncle::Resolver::Pure::Cache::Entry.new(
+      owner: "ns.example.com.", type: W::TYPE[:A], rdata: [a].freeze, ttl: 3600, inserted_at: 0.0,
+      dnssec_state: :indeterminate, rrsig: nil, negative: false, negative_soa: nil
+    )
+    state = I.apply_cache_hit(state, entry)
+    assert_nil state.sidequery, "back at the parent"
+    assert_equal budget, state.sidequery_budget, "a cache lookup costs no sidequery budget"
+    state = reprime(state, 3.0)
+    state = I.apply_cache_put_done(state) while I.next_action(state)[0] == :cache_put # the referral's NS
+    assert_equal :query_ns, I.next_action(state)[0]
+    assert_equal "198.51.100.53", state.inflight_addr.to_s, "the cached address is queried"
   end
 
   def test_sidequery_skipped_when_oob_target_limit_reached

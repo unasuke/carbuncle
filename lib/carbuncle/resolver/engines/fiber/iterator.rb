@@ -448,7 +448,7 @@ module Carbuncle
               upstream_addr = fwd.address
               @engine.incr(:queries_forwarded)
               forward_query_event(query, fwd)
-              relayed = FWD.relay_response(msg, query)
+              relayed = FWD.relay_response(msg, query, max_ttl: @engine.limits.positive_max_ttl)
               succeeded = true
               return [relayed, {cache: "miss", upstream: upstream_addr, deferred_key: key}] if defer_cache
               entry = CW.answer_entry(question: q, response: relayed, limits: @engine.limits, now: monotonic)
@@ -472,7 +472,7 @@ module Carbuncle
             )
             return [I.fail_response_for_query(query, :servfail), {cache: "miss", upstream: nil}] if fp.nil?
             msg, fwd = fp
-            relayed = FWD.relay_response(msg, query)
+            relayed = FWD.relay_response(msg, query, max_ttl: @engine.limits.positive_max_ttl)
             entry = CW.answer_entry(question: q, response: relayed, limits: @engine.limits, now: monotonic)
             cache.store(key, entry) if entry
             [relayed, {cache: "miss", upstream: fwd.address}]

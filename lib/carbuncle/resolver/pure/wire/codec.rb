@@ -275,6 +275,9 @@ module Carbuncle
                 edns = decode_edns(name, klass, ttl, rdata)
                 rrs << {opt: true, edns: edns}
               else
+                # RFC 2181 §8: a TTL with the top bit set counts as zero
+                # (Phase 6 spec D-4 / R-23). OPT's TTL field holds flags.
+                ttl = 0 if ttl >= 0x80000000
                 rrs << decode_rr(name, type, ttl, rdata, buf, pos)
               end
               pos += rdlength

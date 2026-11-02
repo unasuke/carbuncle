@@ -4,7 +4,8 @@ module Carbuncle
       module Forwarding
         def self.build_query: (untyped client_query, dnssec: bool) -> [String, Integer]
         def self.parse_response: (String? bytes, Integer expected_txid, untyped client_query) -> untyped
-        def self.relay_response: (untyped upstream_msg, untyped client_query) -> untyped
+        def self.relay_response: (untyped upstream_msg, untyped client_query, ?max_ttl: Integer?) -> untyped
+        def self.cap_ttls: (Array[untyped], Integer?) -> Array[untyped]
         def self.response_from_entry: (untyped client_query, untyped entry, Float now) -> untyped
         def self.client_do?: (untyped client_query) -> bool
         def self.rebuild_edns: (untyped client_query) -> untyped

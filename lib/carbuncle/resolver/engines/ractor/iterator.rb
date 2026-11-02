@@ -464,7 +464,7 @@ module Carbuncle
               )
               return [Pure::Iterative.fail_response_for_query(query, :servfail), {cache: "miss", upstream: nil}] if fp.nil?
               upstream_msg, fwd = fp
-              relayed = Pure::Forwarding.relay_response(upstream_msg, query)
+              relayed = Pure::Forwarding.relay_response(upstream_msg, query, max_ttl: limits.positive_max_ttl)
               entry = Carbuncle::Resolver::Shared::CacheWrite.answer_entry(question: q, response: relayed, limits: limits, now: monotonic)
               cache_r << [:put, key, entry, false] if entry
               return [relayed, {cache: "miss", upstream: fwd.address}]
@@ -505,7 +505,7 @@ module Carbuncle
               end
               upstream_msg, fwd = fp
               tel_r << [:increment, :queries_forwarded] if tel_r
-              relayed = Pure::Forwarding.relay_response(upstream_msg, query)
+              relayed = Pure::Forwarding.relay_response(upstream_msg, query, max_ttl: limits.positive_max_ttl)
               if defer_cache
                 drained = true # handed to finalize_dnssec via :deferred_key
                 return [relayed, {cache: "miss", upstream: fwd.address, deferred_key: key}]
