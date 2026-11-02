@@ -145,6 +145,29 @@ class TestCacheWriteDnssec < Minitest::Test
     assert(final.authority.any? { |rr| rr.is_a?(D::RRSIG) && rr.type_covered == W::TYPE[:NSEC] })
   end
 
+  # Phase 6 spec R-17 (b): a CNAME chain that ended in NXDOMAIN comes back
+  # from the cache with the chain (and its RRSIG) in the answer section.
+  def test_cache_hit_keeps_the_cname_chain_of_a_negative
+    cname = W::RR::CNAME.new(name: "x.example.", ttl: 60, target: "gone.other.")
+    cname_sig = fake_rrsig(name: "x.example.", type_covered: W::TYPE[:CNAME], signer: "example.")
+    soa = W::RR::SOA.new(name: "other.", ttl: 60, mname: "ns.other.", rname: "h.other.",
+      serial: 1, refresh: 1, retry: 1, expire: 1, minimum: 60)
+    nsec = D::NSEC.new(name: "other.", ttl: 60, next_domain: "z.other.", types: [W::TYPE[:SOA], W::TYPE[:NSEC]].freeze)
+    nsec_sig = fake_rrsig(name: "other.", type_covered: W::TYPE[:NSEC], signer: "other.")
+    q = W::Question.new(qname: "x.example.", qtype: W::TYPE[:A], qclass: W::CLASS_IN)
+    entry = CW.answer_entry(question: q,
+      response: fake_response(rcode: W::RCODE[:nxdomain], answers: [cname, cname_sig], authority: [soa, nsec, nsec_sig]),
+      limits: S::LIMITS_V0, now: 1.0)
+    assert_equal :nxdomain, entry.negative
+
+    final = I.apply_cache_hit(primed_for_qname("x.example."), entry, 1.0).final
+    assert_equal W::RCODE[:nxdomain], final.header.rcode
+    assert(final.answers.any? { |rr| rr.is_a?(W::RR::CNAME) }, "the chain is still in the answer")
+    assert(final.answers.any? { |rr| rr.is_a?(D::RRSIG) && rr.type_covered == W::TYPE[:CNAME] })
+    assert(final.authority.any? { |rr| rr.is_a?(D::NSEC) })
+    refute(final.authority.any? { |rr| rr.is_a?(D::RRSIG) && rr.type_covered == W::TYPE[:CNAME] })
+  end
+
   def test_cache_hit_reconstructs_nxdomain_with_nsec_and_rrsigs
     soa = W::RR::SOA.new(name: "example.", ttl: 300, mname: "ns.example.", rname: "a.example.",
       serial: 1, refresh: 3600, retry: 600, expire: 1_209_600, minimum: 300)

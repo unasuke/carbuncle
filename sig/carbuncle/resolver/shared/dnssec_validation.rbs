@@ -13,6 +13,8 @@ module Carbuncle
 
         PASSTHROUGH: Result
 
+        STATE_RANK: Hash[Symbol, Integer]
+
         def self?.validate: (response: untyped, client_query: untyped, trust_anchors: untyped, now: untyped, limits: untyped, resolve_message: untyped, verify: untyped) -> Result
         def self?.apply: (untyped, untyped, Result) -> untyped
         def self?.check_anchor: (resolve_message: untyped, verify: untyped, trust_anchors: untyped, now: Integer, limits: untyped) -> [ Symbol, Hash[Symbol, untyped] ]
@@ -22,6 +24,11 @@ module Carbuncle
         def self?.aggressive_insert: (untyped, untyped, Numeric, untyped) -> void
         def self?.aggressive_ttl: (Array[untyped], untyped, untyped) -> Numeric
         def self?.drive: (untyped, untyped, untyped, ?max_steps: Integer) -> Array[untyped]
+        def self?.drive_counted: (untyped, untyped, untyped, ?max_steps: Integer) -> Array[untyped]
+        def self?.evaluate: (untyped, untyped, untyped, untyped, untyped, untyped, untyped) -> Array[untyped]
+        def self?.chain_outcome: (Hash[Symbol, untyped], Symbol, untyped, Array[untyped], untyped, untyped, untyped, Integer, untyped, untyped) -> Array[untyped]
+        def self?.cname_rrset: (untyped, String) -> untyped
+        def self?.exact_rrset: (untyped, String, Integer) -> untyped
         def self?.build_chain: (untyped, untyped, untyped, untyped, untyped) -> untyped
         def self?.message_to_fetch: (untyped, String, Integer) -> untyped
         def self?.negative?: (untyped, Integer) -> bool

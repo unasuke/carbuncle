@@ -1922,6 +1922,7 @@ coalescing のメカニズムは Ractor (中央 Ractor) と Fiber (`Async::Condi
 **許容した制限**:
 - RRSIG `expiration` での `entry.ttl` cap 未対応 (実出り時に別タスク)。
 - CNAME 複数ホップの per-hop RRSIG 保持なし: `finalize_answer` は `name == state.qname` (= 最終ホップの owner) の RRSIG だけ拾う。Chain は最終回答を検証する設計のため実害は限定的。state 拡張 + `follow_cname` 改修が要るため別タスク。
+  - **2026-11-02 訂正**: 「Chain は最終回答を検証する設計のため実害は限定的」は誤りだった。検証側の `answer_rrset` は元の qname に qtype の RRset が無いと CNAME を選び、その CNAME の RRSIG はここで捨てられているので、CNAME を経由した応答は常に insecure になり、最終の RRset はどの経路でも検証されていなかった。ADR-068 でホップごとに検証するようにした。
 - `dnssec_state` の `:secure`/`:insecure` キャッシュ最適化なし (現状 hit 毎再検証で正しさは確保)。
 - FiberEngine の QMin と多段 delegation の signed stub との相互作用は本タスク範囲外 (E2E テストは skip; SyncDriver E2E でカバー)。
 
@@ -2279,6 +2280,19 @@ sudo journalctl -u carbuncle-resolver --since "-7d" -o cat \
 - `verify_nsec_denial` は、覆う NSEC の next が qname の子孫なら ENT の NODATA (`:nodata`) と判定する。
 
 **関連**: ADR-033 / ADR-034、ADR-068 (CNAME のホップごとの検証)、Phase 4 spec (訂正)、Phase 6 spec B-2、`pure/dnssec/chain.rb`、`pure/dnssec/denial.rb`。
+
+### ADR-068: CNAME 鎖のホップごとの検証
+
+**背景**: ADR-043 は「CNAME 複数ホップの per-hop RRSIG 保持なし。Chain は最終回答を検証する設計のため実害は限定的」として制限を受け入れた。実際には、検証側の `answer_rrset` は元の qname に qtype の RRset が無いと CNAME を選び、状態機械はその CNAME の RRSIG を捨てていた (`finalize_answer` が残すのは最終ホップの owner の RRSIG だけ) ので、CNAME を経由した応答は常に RRSIG 無しの insecure になっていた。最終の RRset はどの経路でも検証されておらず、CNAME の向き先も最終のアドレスも書き換えられた。CNAME の後の NXDOMAIN は元の qname について否認を確かめるので、正しい証明でも bogus になった。設計レビュー (Phase 6 spec R-04) で判明した。
+
+**決定**:
+- 状態機械の `follow_cname` は、DNSSEC 有効時に、たどった CNAME を覆う RRSIG も `cname_answer_rrs` に積む。DO=0 のクライアントには `DnssecValidation.apply` がこれまでどおり剥がす。
+- `DnssecValidation.evaluate` は、質問の名前から CNAME を順にたどり、各ホップの CNAME RRset、最終の RRset (無ければ最後の名前についての否認) を、それぞれ別の Chain で検証する。RFC 4035 §5 のとおり、クライアントが頼るすべての RRset を検証する。
+- 全体の状態は各ホップのうち最も悪いもの (bogus > indeterminate > insecure > secure)。すべて secure のときだけ AD を立てる。
+- `dnssec_max_sig_verify` は 1 解決全体の予算なので、ホップをまたいで共有する (KeyTrap)。
+- 否定応答のキャッシュは CNAME 鎖とその RRSIG を保存し、ヒットで鎖ごと返す (Phase 6 spec R-17 (b) を前倒し)。そうしないと、ヒットした応答の否認を元の qname について確かめることになる。
+
+**関連**: ADR-043 (訂正)、ADR-067、Phase 6 spec B-3、`pure/iterative/state_machine.rb`、`shared/dnssec_validation.rb`、`shared/cache_write.rb`。
 
 ### ADR-073: 既定エンジンを fiber にする
 

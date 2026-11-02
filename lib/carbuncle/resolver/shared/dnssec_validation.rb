@@ -32,18 +32,86 @@ module Carbuncle
         def validate(response:, client_query:, trust_anchors:, now:, limits:, resolve_message:, verify:)
           return PASSTHROUGH if DNS::Response.cd_passthrough?(client_query)
 
-          start = build_chain(response, client_query, trust_anchors, now, limits)
-          dnssec_state, reason =
-            if start.is_a?(Symbol)
-              [start, nil] # short-circuit (e.g. :insecure unsigned answer)
-            else
-              drive(start, resolve_message, verify)
-            end
+          dnssec_state, reason = evaluate(response, client_query, trust_anchors, now, limits, resolve_message, verify)
 
           ad = DNS::Response.ad_value(dnssec_state, client_query)
           servfail = DNS::Response.fail_closed?(dnssec_state)
           ede = servfail ? [DNS::EDE.option_for(reason || :dnssec_bogus)].freeze : [].freeze
           Result.new(dnssec_state: dnssec_state, ad: ad, ede_options: ede, servfail: servfail)
+        end
+
+        # Worst first: the response is only as trustworthy as its weakest RRset.
+        STATE_RANK = {bogus: 3, indeterminate: 2, insecure: 1, secure: 0}.freeze
+
+        # Phase 6 spec B-3 (R-04) / ADR-068: validate every RRset the client
+        # will rely on — each CNAME hop from the question, then the final
+        # RRset (or the denial for the chain's last name) — each with its own
+        # Chain. The resolution-wide dnssec_max_sig_verify budget is shared
+        # across them (KeyTrap). The combined state is the worst one.
+        # @return [Array(Symbol, Symbol?)] [dnssec_state, reason]
+        def evaluate(response, client_query, trust_anchors, now, limits, resolve_message, verify)
+          q = client_query.questions.first
+          qtype = q.qtype
+          name = q.qname.downcase
+          budget = limits.dnssec_max_sig_verify
+          outcomes = []
+
+          unless qtype == W::TYPE[:CNAME]
+            seen = {}
+            while (cname = cname_rrset(response, name)) && !seen[name] && seen.size < limits.max_cname_chain
+              seen[name] = true
+              state, reason, used = chain_outcome({qname: name, qtype: W::TYPE[:CNAME], qclass: q.qclass},
+                :positive, cname, [], trust_anchors, now, limits, budget, resolve_message, verify)
+              outcomes << [state, reason]
+              budget -= used
+              name = cname.rrs.first.target.downcase
+              name = "#{name}." unless name.end_with?(".")
+            end
+          end
+
+          query = {qname: name, qtype: qtype, qclass: q.qclass}
+          denial = denial_rrsets(response)
+          final = exact_rrset(response, name, qtype)
+          state, reason, =
+            if final
+              chain_outcome(query, :positive, final, denial, trust_anchors, now, limits, budget, resolve_message, verify)
+            else
+              chain_outcome(query, :negative, nil, denial, trust_anchors, now, limits, budget, resolve_message, verify)
+            end
+          outcomes << [state, reason]
+          outcomes.max_by { |s, _| STATE_RANK.fetch(s, 3) }
+        end
+
+        # One Chain run within the remaining verify budget.
+        # @return [Array(Symbol, Symbol?, Integer)] [state, reason, verifies used]
+        def chain_outcome(query, kind, answer, denial, trust_anchors, now, limits, budget, resolve_message, verify)
+          if kind == :positive
+            return [:insecure, :no_rrsig, 0] if answer.rrsigs.empty?
+          elsif denial.empty? || denial.all? { |s| s.rrsigs.empty? }
+            return [:insecure, :no_rrsig, 0]
+          end
+          return [:bogus, :sig_verify_exceeded, 0] if budget <= 0
+          start = DNS::Chain.start(query: query, kind: kind, answer: answer, denial: denial,
+            trust_anchors: trust_anchors, now: now, limits: limits.with(dnssec_max_sig_verify: budget))
+          drive_counted(start, resolve_message, verify)
+        end
+
+        # The CNAME RRset owned by `owner`, nil when there is none.
+        def cname_rrset(message, owner)
+          owner_lc = owner.downcase
+          rrs = message.answers.select { |rr| rr_type(rr) == W::TYPE[:CNAME] && rr.name.downcase == owner_lc }
+          return nil if rrs.empty?
+          DNS::Chain::RRSet.new(owner: owner_lc, type: W::TYPE[:CNAME], rrs: rrs.freeze,
+            rrsigs: rrsigs_for(message.answers, owner_lc, W::TYPE[:CNAME]))
+        end
+
+        # The (owner, type) RRset itself, without answer_rrset's CNAME fallback.
+        def exact_rrset(message, owner, type_int)
+          owner_lc = owner.downcase
+          rrs = message.answers.select { |rr| rr_type(rr) == type_int && rr.name.downcase == owner_lc }
+          return nil if rrs.empty?
+          DNS::Chain::RRSet.new(owner: owner_lc, type: type_int, rrs: rrs.freeze,
+            rrsigs: rrsigs_for(message.answers, owner_lc, type_int))
         end
 
         # Phase 6 spec A-1 / ADR-066: can the configured trust anchor still
@@ -176,6 +244,12 @@ module Carbuncle
 
         # Run the Chain to a terminal dnssec_state. Returns [state_sym, reason].
         def drive(state, resolve_message, verify, max_steps: 512)
+          drive_counted(state, resolve_message, verify, max_steps: max_steps).first(2)
+        end
+
+        # drive, plus how many signature verifications the run used.
+        # @return [Array(Symbol, Symbol?, Integer)]
+        def drive_counted(state, resolve_message, verify, max_steps: 512)
           max_steps.times do
             action = DNS::Chain.next_action(state)
             case action[0]
@@ -187,10 +261,10 @@ module Carbuncle
               _, _label, canonical, rrsig, dnskey_set = action
               state = DNS::Chain.apply_verify(state, verify.call(canonical, rrsig, dnskey_set))
             when :done
-              return [action[1], action[2]]
+              return [action[1], action[2], state.verify_count]
             end
           end
-          [:bogus, :chain_did_not_terminate]
+          [:bogus, :chain_did_not_terminate, state.verify_count]
         end
 
         # Decide the starting Chain state (or a short-circuit Symbol) from the

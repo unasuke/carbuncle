@@ -87,6 +87,18 @@ class TestIterativeDnssecRecordsPreserved < Minitest::Test
     assert(st.final.authority.any? { |rr| rr.is_a?(D::RRSIG) && rr.type_covered == W::TYPE[:NSEC] })
   end
 
+  # Phase 6 spec B-3: the RRSIG over each followed CNAME stays in the final
+  # answer so every hop can be validated.
+  def test_followed_cname_keeps_its_rrsig
+    st = primed("x.example.")
+    I.next_action(st) # :query_ns
+    cname = W::RR::CNAME.new(name: "x.example.", ttl: 60, target: "y.example.")
+    sig = fake_rrsig(name: "x.example.", type_covered: W::TYPE[:CNAME], signer: "example.")
+    st = I.apply_response(st, W.encode(mkmsg(st, answers: [cname, sig])), st.inflight_addr)
+    assert(st.cname_answer_rrs.any? { |rr| rr.is_a?(D::RRSIG) && rr.type_covered == W::TYPE[:CNAME] },
+      "the CNAME's RRSIG is carried with the chain")
+  end
+
   def test_nxdomain_preserves_nsec_and_rrsigs_in_authority
     st = primed("missing.example.")
     I.next_action(st)

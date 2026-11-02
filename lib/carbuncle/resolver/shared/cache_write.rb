@@ -71,10 +71,15 @@ module Carbuncle
                 rr.is_a?(Pure::Wire::DnssecRR::NSEC3) ||
                 rr.is_a?(Pure::Wire::DnssecRR::RRSIG)
             end
+            # A CNAME chain in front of the negative belongs to the answer
+            # (RFC 2308 §1): keep it, and its RRSIGs, so a hit returns the same
+            # chain and the 2nd pass can validate each hop (Phase 6 R-17 b).
+            chain = response.answers.reject { |rr| rr.is_a?(Pure::Wire::DnssecRR::RRSIG) }
+            dnssec_aux += response.answers.select { |rr| rr.is_a?(Pure::Wire::DnssecRR::RRSIG) }
             Pure::Cache::Entry.new(
               owner: question.qname,
               type: question.qtype,
-              rdata: [].freeze,
+              rdata: chain.freeze,
               ttl: ttls.min,
               inserted_at: now,
               dnssec_state: :indeterminate,

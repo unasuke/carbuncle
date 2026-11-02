@@ -191,6 +191,14 @@ NXDOMAIN の closest encloser 証明、wildcard 存在/不在証明、NSEC3 opt-
 - **ワイルドカード名そのものの NSEC/NSEC3** はワイルドカードが存在する証拠なので、
   NXDOMAIN の証明に使わない。
 
+### CNAME 鎖 (ADR-068)
+
+CNAME をたどった応答は、各ホップの CNAME RRset と最終の RRset (CNAME の後に
+NXDOMAIN / NODATA なら最後の名前についての否認) を、それぞれ検証する。全体の結果は
+最も悪いもの (bogus > indeterminate > insecure > secure) で、すべて secure のときだけ
+AD が立つ。署名付きゾーンから未署名ゾーンへの CNAME は insecure になる。
+`dnssec_max_sig_verify` は鎖全体で共有する。
+
 ### aggressive NSEC (RFC 8198)
 
 検証済みの NSEC/NSEC3 範囲をキャッシュに保持し、その範囲に収まる後続クエリは

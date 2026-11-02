@@ -367,7 +367,7 @@ module Carbuncle
             # the negative stands as-is.
             cname = msg.answers.find { |rr| rr.is_a?(Wire::RR::CNAME) && rr.name == state.qname }
             if cname && state.qtype != Wire::TYPE[:CNAME]
-              return follow_cname(state, cname)
+              return follow_cname(state, cname, msg)
             end
             return finalize_nx(state, msg, zone_cut)
           end
@@ -382,7 +382,7 @@ module Carbuncle
 
           cname = msg.answers.find { |rr| rr.is_a?(Wire::RR::CNAME) && rr.name == state.qname }
           if cname
-            return follow_cname(state, cname)
+            return follow_cname(state, cname, msg)
           end
 
           authority_ns = msg.authority.select do |rr|
@@ -507,12 +507,17 @@ module Carbuncle
           rrsigs = (entry.rrsig || []).map { |rr| age.call(rr) }
           if entry.negative
             authority = entry.negative_soa ? [age.call(entry.negative_soa)] : []
-            authority += rrsigs
+            # A chain that ended in the negative (CNAME ... then NXDOMAIN/NODATA)
+            # is kept in rdata and its RRSIGs among entry.rrsig (R-17 b); those
+            # go back to the answer section, the denial to the authority.
+            chain_sigs, denial = rrsigs.partition { |rr| rr.is_a?(Wire::DnssecRR::RRSIG) && rr.type_covered == Wire::TYPE[:CNAME] }
+            authority += denial
             # entry.negative is :nxdomain or :nodata; a NODATA must keep NOERROR
             # (only the name's absence is NXDOMAIN). Inferring from rdata.empty?
             # was wrong because both negatives store empty rdata.
             rcode = (entry.negative == :nxdomain) ? Wire::RCODE[:nxdomain] : Wire::RCODE[:noerror]
-            build_response(state, rcode: rcode, answers: state.cname_answer_rrs, authority: authority, additional: [])
+            answers = state.cname_answer_rrs + entry.rdata.map { |rr| age.call(rr) } + chain_sigs
+            build_response(state, rcode: rcode, answers: answers, authority: authority, additional: [])
           else
             # A positive entry may also carry the authority's NSEC/NSEC3 proof
             # for a wildcard expansion (R-05); those go back to the authority.
@@ -736,7 +741,7 @@ module Carbuncle
         end
         private_class_method :settle
 
-        def self.follow_cname(state, cname)
+        def self.follow_cname(state, cname, msg)
           new_chain = state.cname_chain + [state.qname]
           target = cname.target.downcase
           if new_chain.include?(target)
@@ -763,10 +768,19 @@ module Carbuncle
           # so a reset there would refill the parent's shared budget and defeat the
           # per-resolution DoS guard. (NS hostnames should not be CNAMEs anyway.)
           top_level = state.parent.nil?
+          # Phase 6 spec B-3 (R-04): the 2nd pass validates every hop, so the
+          # RRSIGs over this CNAME travel with it (DO=0 clients still get them
+          # stripped by DnssecValidation.apply).
+          hop = [cname]
+          if state.dnssec
+            hop += msg.answers.select do |rr|
+              rr.is_a?(Wire::DnssecRR::RRSIG) && rr.name.downcase == state.qname && rr.type_covered == Wire::TYPE[:CNAME]
+            end
+          end
           state.with(
             qname: target,
             cname_chain: new_chain.freeze,
-            cname_answer_rrs: (state.cname_answer_rrs + [cname]).freeze,
+            cname_answer_rrs: (state.cname_answer_rrs + hop).freeze,
             current_ns_candidates: state.root_hints.dup.freeze,
             minimization_progress: initial_minimization_progress(target, state.qname_minimization),
             depth: 0,

@@ -20,6 +20,7 @@ class TestDnssecAttacks < Minitest::Test
     @root = DnssecSigner::Zone.new(".")
     @example = DnssecSigner::Zone.new("example.")
     @evil = DnssecSigner::Zone.new("evil.")
+    @other = DnssecSigner::Zone.new("other.")
     @anchors = DNS::TrustAnchor::Anchors.new(
       by_zone: {"." => {dnskeys: [@root.ksk_dnskey].freeze, ds: [].freeze}}.freeze
     )
@@ -28,7 +29,9 @@ class TestDnssecAttacks < Minitest::Test
       ["example.", T[:DS]] => msg("example.", [@root.sign_rrset("example.", T[:DS], [@example.ds])]),
       ["example.", T[:DNSKEY]] => msg("example.", [@example.dnskey_rrset]),
       ["evil.", T[:DS]] => msg("evil.", [@root.sign_rrset("evil.", T[:DS], [@evil.ds])]),
-      ["evil.", T[:DNSKEY]] => msg("evil.", [@evil.dnskey_rrset])
+      ["evil.", T[:DNSKEY]] => msg("evil.", [@evil.dnskey_rrset]),
+      ["other.", T[:DS]] => msg("other.", [@root.sign_rrset("other.", T[:DS], [@other.ds])]),
+      ["other.", T[:DNSKEY]] => msg("other.", [@other.dnskey_rrset])
     }
     @resolve = ->(name, type) { @fetches.fetch([name, type]) { flunk "unexpected fetch #{name} #{type}" } }
     @verify = ->(canonical, rrsig, keys) { DNS.validate_rrset(canonical, rrsig, keys, NOW) }
@@ -133,7 +136,47 @@ class TestDnssecAttacks < Minitest::Test
     refute_equal :secure, result.dnssec_state
   end
 
+  # --- R-04 (B-3): every hop of a CNAME chain is validated ----------------
+
+  def test_cname_across_two_signed_zones_is_secure
+    result = validate(response(answers: [www_cname, cdn_a]))
+    assert_equal :secure, result.dnssec_state
+    assert_equal 1, result.ad
+  end
+
+  def test_tampered_cname_hop_is_bogus
+    tampered = www_cname
+    sig = tampered.rrsigs.first
+    tampered = tampered.with(rrsigs: [sig.with(signature: sig.signature.reverse)].freeze)
+    assert_equal :bogus, validate(response(answers: [tampered, cdn_a])).dnssec_state
+  end
+
+  def test_tampered_final_answer_after_a_cname_is_bogus
+    final = cdn_a
+    sig = final.rrsigs.first
+    final = final.with(rrsigs: [sig.with(signature: sig.signature.reverse)].freeze)
+    assert_equal :bogus, validate(response(answers: [www_cname, final])).dnssec_state
+  end
+
+  def test_cname_to_an_nxdomain_is_proven_for_the_target
+    # The NXDOMAIN applies to the last name of the chain (RFC 2308 §1), so the
+    # denial is checked for cdn.other., not www.example.
+    apex = D::NSEC.new(name: "other.", ttl: 300, next_domain: "zzz.other.",
+      types: [T[:SOA], T[:NS], T[:DNSKEY], T[:RRSIG], T[:NSEC]].freeze)
+    proof = @other.sign_rrset("other.", T[:NSEC], [apex])
+    result = validate(response(rcode: W::RCODE[:nxdomain], answers: [www_cname], authority: [proof]))
+    assert_equal :secure, result.dnssec_state
+  end
+
   private
+
+  def www_cname
+    @example.sign_rrset("www.example.", T[:CNAME], [W::RR::CNAME.new(name: "www.example.", ttl: 300, target: "cdn.other.")])
+  end
+
+  def cdn_a
+    @other.sign_rrset("cdn.other.", T[:A], [a_rr("cdn.other.", "192.0.2.80")])
+  end
 
   def a_rr(name, addr)
     W::RR::A.new(name: name, ttl: 300, addr: IPAddr.new(addr))
