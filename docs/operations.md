@@ -218,7 +218,7 @@ systemd-analyze verify deploy/systemd/carbuncle-resolver.service
 engine: fiber            # 既定。ractor は明示したときだけ (Supervisor 未起動、ADR-073)
 
 listen:
-  udp: ["0.0.0.0:53"]    # default は 127.0.0.1:5353 (udp+tcp)
+  udp: ["0.0.0.0:53"]    # default は 127.0.0.1:5353 (udp+tcp)。下の注意を参照
   tcp: ["0.0.0.0:53"]
 
 cache:
@@ -245,6 +245,13 @@ control:
   ipc_socket: /run/carbuncle/control.sock
   token_file: /run/carbuncle/control.token
 ```
+
+> **オープンリゾルバにしないこと。** carbuncle には送信元によるアクセス制御 (ACL) が
+> 無く、届いたクエリにはすべて答える。`0.0.0.0:53` (や `[::]:53`) で listen するのは、
+> インターネットから届かないネットワークに限る。外から届くインタフェースで開くと
+> オープンリゾルバになり、送信元を偽装した反射・増幅攻撃の踏み台に使われる。グローバル
+> アドレスを持つホストでは、LAN 側のアドレスを明示して listen するか、ファイアウォールで
+> 53 番 (UDP / TCP、DoT なら 853、DoH なら設定したポート) を LAN からに絞る。
 
 - CLI フラグ (`--listen` / `--log-level` / `--block-mode` / `--write-token` 等) は
   YAML より優先される。全フラグは `carbuncle-resolver --help`。
