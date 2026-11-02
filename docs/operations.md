@@ -86,6 +86,17 @@ sudo systemd-sysusers
 - 実行ファイル: `carbuncle-resolver` を `/usr/local/bin/` に置く (gem install 時の
   `exe/carbuncle-resolver`)。
 - 設定: `/etc/carbuncle/resolver.yaml` を用意 (§4)。
+- root hints: `/etc/carbuncle/named.root` に IANA の named.root を置く。unit の `ExecStart` が
+  `--root-hints` でこれを読む。
+  ```sh
+  sudo curl -o /etc/carbuncle/named.root https://www.internic.net/domain/named.root
+  ```
+  Debian / Ubuntu の `dns-root-data` パッケージにある `/usr/share/dns/root.hints` も同じ形式で、
+  こちらを `--root-hints` に渡してもよい。指定したファイルが無いと起動しない (`root hints file not found`)。
+  **`--root-hints` を渡さないと、起動はするが警告も出さず、転送しない名前すべてに SERVFAIL を返す。**
+  ファイルは起動時に一度だけ読み、root への問い合わせにはそのアドレスを使う (priming はしない)。
+  root サーバのアドレスはめったに変わらず、13 系統あるので 1 つが古くなっても引けるが、IANA が
+  更新したら差し替えて `systemctl restart` する。
 
 ### 3.3 service unit
 
@@ -101,7 +112,8 @@ Wants=network-online.target
 Type=simple
 User=carbuncle
 Group=carbuncle
-ExecStart=/usr/local/bin/carbuncle-resolver --config /etc/carbuncle/resolver.yaml
+# --root-hints is required for iterative resolution (§3.2).
+ExecStart=/usr/local/bin/carbuncle-resolver --config /etc/carbuncle/resolver.yaml --root-hints /etc/carbuncle/named.root
 # SIGHUP re-reads dnssec.trust_anchor (FiberEngine, ADR-066).
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
@@ -332,10 +344,11 @@ printf 'auth: Bearer %s\n{"jsonrpc":"2.0","method":"engine_info","id":1}\n' "$TO
 
 | 症状 | 確認 |
 |------|------|
-| 起動直後に exit / restart ループ | `journalctl -u carbuncle-resolver` を見る。`EPERM` / `seccomp` 系なら §3.3 の `SystemCallFilter` がきつすぎる。`Address already in use` なら 53 を他の resolver (systemd-resolved 等) が握っている |
+| 起動直後に exit / restart ループ | `journalctl -u carbuncle-resolver` を見る。`EPERM` / `seccomp` 系なら §3.3 の `SystemCallFilter` がきつすぎる。`Address already in use` なら 53 を他の resolver (systemd-resolved 等) が握っている。`root hints file not found` なら §3.2 の named.root が無い |
 | port 53 を bind できない | `AmbientCapabilities=CAP_NET_BIND_SERVICE` が効いているか。`systemd-resolved` を止める / `DNSStubListener=no` |
 | SQLite が書けない | `telemetry.db_path` のディレクトリが `ReadWritePaths` に入っているか。`/var/lib/carbuncle` が `carbuncle` 所有か |
 | control socket が無い / 繋がらない | [`control-plane.md`](control-plane.md) §7。`/run/carbuncle` の権限と group |
+| どの名前も即座に SERVFAIL | root hints が渡っていない。`systemctl cat carbuncle-resolver` で `ExecStart` に `--root-hints` があるかを見る (§3.2) |
 | SERVFAIL が多い | telemetry SQLite で `rcode = 2` を集計 ([`telemetry-schema.md`](telemetry-schema.md) §4)。上流 / root hints / ネットワークを疑う |
 | 特定の名前だけ引けない | `carbuncle-resolve <name> --root-hints ...` で root から単発解決して切り分け。`--no-qmin` と比較して QMIN 起因かを確認 (§8.1) |
 | メモリ / CPU の sizing | [`ractor-engine.md`](ractor-engine.md) §2 の推奨値 (`iterators` / `workers` / `cache.max_entries`) |

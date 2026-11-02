@@ -7,7 +7,10 @@ Wants=network-online.target
 Type=simple
 User=carbuncle
 Group=carbuncle
-ExecStart=/usr/local/bin/carbuncle-resolver --config /etc/carbuncle/resolver.yaml
+# --root-hints is required for iterative resolution: without it the resolver
+# starts, logs nothing, and answers every name that is not forwarded with
+# SERVFAIL. Put IANA's named.root there (docs/operations.md §3.2).
+ExecStart=/usr/local/bin/carbuncle-resolver --config /etc/carbuncle/resolver.yaml --root-hints /etc/carbuncle/named.root
 # SIGHUP re-reads dnssec.trust_anchor (FiberEngine, ADR-066), e.g. after
 # dns-root-data is upgraded: `systemctl reload carbuncle-resolver`.
 ExecReload=/bin/kill -HUP $MAINPID
