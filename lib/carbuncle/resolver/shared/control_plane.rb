@@ -30,8 +30,6 @@ module Carbuncle
       # -32603 internal, -32001 unauthorized, -32002 restart_required,
       # -32003 validation_failed, -32602 invalid params.
       module ControlPlane
-        HOT_RELOADABLE = %i[policy logging telemetry].freeze
-
         # Longest request line accepted (Phase 6 spec C-5). The control plane
         # serves an operator on a UNIX socket, so this is a constant.
         MAX_REQUEST_BYTES = 65_536
@@ -61,27 +59,44 @@ module Carbuncle
             params = req["params"] || {}
             new_config = params["config"]
             return {jsonrpc: "2.0", error: {code: -32602, message: "missing params.config"}, id: id} unless new_config.is_a?(Hash)
-            process_set_config(new_config, backend.config_snapshot, backend, id)
+            process_set_config(new_config, backend.config_snapshot, id)
           else
             {jsonrpc: "2.0", error: {code: -32601, message: "Method not found"}, id: id}
           end
         end
 
-        # full-replace set_config — deep-diff to decide hot-reloadable vs
-        # restart_required. Only `policy.*` triggers a real reload via the
-        # backend; `logging.*` / `telemetry.*` are accepted as no-op at this
-        # layer (carrier wiring lives in the surrounding engine).
-        def process_set_config(new_config, current, backend, id)
+        # Full-replace set_config, which only checks (Phase 6 spec F-2 /
+        # ADR-074): nothing is applied without a restart. The payload must
+        # build into a Config exactly as at startup — so a missing blocklist
+        # file or a bad limit fails here with -32003 — and any top-level key
+        # that differs from the running config yields -32002 restart_required.
+        # Blocklist contents are refreshed by reload_policy, not by this.
+        def process_set_config(new_config, current, id)
+          candidate = deep_symbolize(new_config)
           begin
-            Carbuncle::Resolver::Shared::Config.validate!(deep_symbolize(new_config))
+            build_config(candidate)
           rescue Carbuncle::Resolver::Shared::Config::ValidationError => e
             return {jsonrpc: "2.0", error: {code: -32003, message: "validation_failed", data: {errors: e.errors}}, id: id}
+          rescue => e
+            errors = [{path: "", message: "#{e.class}: #{e.message}"}]
+            return {jsonrpc: "2.0", error: {code: -32003, message: "validation_failed", data: {errors: errors}}, id: id}
           end
-          diff_keys = deep_diff_keys(current, deep_symbolize(new_config))
-          bad = diff_keys.reject { |k| HOT_RELOADABLE.include?(k) }
-          return {jsonrpc: "2.0", error: {code: -32002, message: "restart_required", data: {fields: bad.map(&:to_s)}}, id: id} unless bad.empty?
-          backend.reload_policy("set_config") if diff_keys.include?(:policy)
-          {jsonrpc: "2.0", result: {accepted: true, applied: diff_keys.map(&:to_s)}, id: id}
+          # control.token is masked on both sides: get_config's output or the
+          # YAML on disk sent back as-is must show no difference, and the
+          # token is generated at startup, not read from the config.
+          diff_keys = deep_diff_keys(mask_secrets(current), mask_secrets(candidate))
+          return {jsonrpc: "2.0", error: {code: -32002, message: "restart_required", data: {fields: diff_keys.map(&:to_s)}}, id: id} unless diff_keys.empty?
+          {jsonrpc: "2.0", result: {accepted: true, applied: []}, id: id}
+        end
+
+        # Config.build reads the blocklists, which can take a while; on a
+        # Thread, a fiber waiting on #value leaves the reactor running.
+        def build_config(candidate)
+          Thread.new do
+            Thread.current.report_on_exception = false
+            Carbuncle::Resolver::Shared::Config.validate!(candidate)
+            Carbuncle::Resolver::Shared::Config.build(candidate)
+          end.value
         end
 
         def deep_symbolize(obj)
@@ -161,26 +176,26 @@ module Carbuncle
           false
         end
 
-        # Generate a 64-char hex control token and (when path is given) persist
-        # it to `path` with mode 0640 so the operator and a group-member web
-        # backend can read it. ADR-025. A nil path generates without persisting
-        # (tests / dev where the dir is not writable).
+        # Generate a 64-char hex control token and persist it to `path` with
+        # mode 0640 so the operator can read it (ADR-025). Without a path there
+        # is no token and no authentication: the socket's permissions (0660 in
+        # a 0750 directory, ADR-074) are the guard. A token kept only in memory
+        # locked everyone out, since nobody could read it (Phase 6 spec F-3).
         # @param path [String, nil]
-        # @return [String] the token
+        # @return [String, nil] the token, or nil when authentication is off
         def generate_and_write_token(path)
+          return nil if path.nil?
           token = SecureRandom.hex(32)
-          if path
+          begin
+            FileUtils.mkdir_p(File.dirname(path))
+            File.binwrite(path, token + "\n")
             begin
-              FileUtils.mkdir_p(File.dirname(path))
-              File.binwrite(path, token + "\n")
-              begin
-                File.chmod(0o640, path)
-              rescue
-                nil
-              end
-            rescue => e
-              warn "[control] failed to write control token to #{path}: #{e.class}: #{e.message}"
+              File.chmod(0o640, path)
+            rescue
+              nil
             end
+          rescue => e
+            warn "[control] failed to write control token to #{path}: #{e.class}: #{e.message}"
           end
           token
         end

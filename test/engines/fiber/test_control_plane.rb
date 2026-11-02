@@ -57,9 +57,21 @@ class TestFiberControlPlane < Minitest::Test
     assert_equal true, call("flush_cache")["accepted"]
   end
 
-  def test_get_config_masks_token
+  # Phase 6 spec F-2: the snapshot is the running config with only
+  # control.token masked. It used to replace the whole control section with
+  # {token: "******"}, inventing a token and dropping the real keys, so a
+  # get_config round trip always differed from the running config.
+  def test_get_config_does_not_invent_a_control_section
     result = call("get_config")
-    assert_equal "******", result["control"]["token"]
+    assert_equal "fiber", result["engine"]
+    assert_nil result["control"], "this engine's config has no control section"
+  end
+
+  def test_get_config_sent_back_is_accepted_with_nothing_applied
+    cfg = call("get_config")
+    result = call("set_config", params: {config: cfg})
+    assert_equal true, result["accepted"]
+    assert_equal [], result["applied"]
   end
 
   def test_unknown_method
@@ -75,6 +87,25 @@ class TestFiberControlPlane < Minitest::Test
   def test_bad_token_rejected
     reply = raw_call("stats", token: "deadbeef")
     assert_equal(-32001, reply["error"]["code"])
+  end
+
+  # Phase 6 spec F-3 (R-34): without control.token_file there is no token, so
+  # no authentication; the socket's permissions guard it. Before, a token was
+  # generated and kept only in memory, so nobody could use the control plane.
+  def test_no_token_file_means_no_authentication
+    socket = File.join(@tmp, "open.sock")
+    engine, _port, thread = start_fiber_engine(stub: @stub, control_socket: socket)
+    begin
+      wait_until { File.exist?(socket) }
+      conn = UNIXSocket.new(socket)
+      conn.puts(JSON.generate({jsonrpc: "2.0", method: "engine_info", id: 1}))
+      reply = JSON.parse(conn.gets)
+      assert_nil reply["error"], "expected no auth; got #{reply.inspect}"
+      assert_equal "fiber", reply["result"]["engine"]
+    ensure
+      conn&.close
+      stop_fiber_engine(engine, thread)
+    end
   end
 
   private

@@ -2,17 +2,17 @@ module Carbuncle
   module Resolver
     module Shared
       module ControlPlane
-        HOT_RELOADABLE: Array[Symbol]
         MAX_REQUEST_BYTES: Integer
 
         def self?.handle_method: (Hash[String, untyped], untyped backend) -> Hash[Symbol, untyped]
-        def self?.process_set_config: (Hash[String, untyped], Hash[Symbol | String, untyped], untyped backend, untyped id) -> Hash[Symbol, untyped]
+        def self?.process_set_config: (Hash[String, untyped], Hash[Symbol | String, untyped], untyped id) -> Hash[Symbol, untyped]
+        def self?.build_config: (Hash[Symbol, untyped]) -> untyped
         def self?.deep_symbolize: (untyped) -> untyped
         def self?.deep_diff_keys: (Hash[Symbol | String, untyped], Hash[Symbol | String, untyped]) -> Array[Symbol]
         def self?.mask_secrets: (untyped) -> untyped
         def self?.gets_with_timeout: (untyped, Float, ?String) -> String?
         def self?.token_ok?: (String?, String) -> bool
-        def self?.generate_and_write_token: (String?) -> String
+        def self?.generate_and_write_token: (String?) -> String?
 
         class RactorBackend
           @policy_gate: untyped

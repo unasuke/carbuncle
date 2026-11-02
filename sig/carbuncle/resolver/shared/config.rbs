@@ -3,7 +3,6 @@ module Carbuncle
     module Shared
       class Config
         DEFAULT_CONTROL_SOCKET: String
-        DEFAULT_CONTROL_TOKEN_FILE: String
         DEFAULT_CACHE_DIR: String
         SCHEMA: Hash[Symbol, Hash[Symbol, untyped]]
         BLOCKLIST_TYPES: Array[Symbol]
@@ -110,7 +109,9 @@ module Carbuncle
         def self.build_dot_tls: (Hash[Symbol, untyped]?) -> Hash[Symbol, String]
         def self.build_listen_specs: (Hash[Symbol, untyped], Hash[Symbol, untyped]) -> Array[Hash[Symbol, untyped]]
         def self.parse_listen_entry: (Symbol, String) -> Array[Hash[Symbol, untyped]]
+        LIMIT_RULES: Hash[Symbol, untyped]
         def self.build_limits: (Hash[Symbol, untyped], Hash[Symbol, untyped]) -> Carbuncle::Resolver::Shared::Limits
+        def self.limit_error: (Symbol, untyped) -> String?
         def self.policy_load_inputs: (Hash[Symbol, untyped], Hash[Symbol, untyped]) -> Hash[Symbol, untyped]
         def self.normalize_blocklist_sources: (untyped entries) -> Array[Hash[Symbol, untyped]]
         def self.build_root_hints: (Hash[Symbol, untyped], Hash[Symbol, untyped]) -> Array[Carbuncle::Resolver::Pure::Iterative::NSCandidate]

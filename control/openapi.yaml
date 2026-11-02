@@ -131,11 +131,13 @@ methods:
 
   set_config:
     description: |
-      Full-replace semantics. The server deep-diffs the incoming `config`
-      against the current snapshot. Top-level keys in HOT_RELOADABLE
-      (`policy`, `logging`, `telemetry`) may differ; anything else yields
-      -32002 restart_required. Schema-invalid payloads yield -32003
-      validation_failed.
+      Full-replace semantics, check only: nothing is applied without a
+      restart. The incoming `config` goes through the same validation and
+      build as at startup; a failure yields -32003 validation_failed. It is
+      then deep-diffed against the current snapshot (control.token masked on
+      both sides); any differing top-level key yields -32002
+      restart_required. An identical config yields accepted: true with an
+      empty `applied`.
     params:
       type: object
       properties:
@@ -182,7 +184,7 @@ errors:
     description: "auth header missing, malformed, or token mismatch"
   -32002:
     name: restart_required
-    description: "set_config touched a non-hot-reloadable top-level key"
+    description: "set_config config differs from the running config (a restart applies it)"
     data:
       type: object
       properties:
@@ -191,7 +193,7 @@ errors:
           items: {type: string}
   -32003:
     name: validation_failed
-    description: "set_config payload failed Config::Schema validation"
+    description: "set_config config failed the startup validation"
     data:
       type: object
       properties:

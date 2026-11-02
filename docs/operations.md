@@ -9,7 +9,7 @@ Phase 2 spec §6.5 / §6.6 / design doc §9.3.8 / §9.4.2 — resolver をホス
 - RactorEngine の sizing / 内部構成 → [`ractor-engine.md`](ractor-engine.md)
 
 > **状態の注記:** systemd unit ファイル (`deploy/systemd/carbuncle-resolver.service`
-> / `.sysusers` / `.tmpfiles`) はリポジトリに同梱済み。`systemd-analyze verify` は
+> / `.sysusers`) はリポジトリに同梱済み。`systemd-analyze verify` は
 > ディレクティブ妥当性 OK (dev 環境ではバイナリ未インストールの警告のみ)。実機での
 > 7 日連続稼働検証と P2-S2 サンドボックス syscall 検証は Phase 2 残作業。
 
@@ -54,42 +54,32 @@ dig @127.0.0.1 -p 5353 example.com.
 u carbuncle - "Carbuncle DNS" /var/lib/carbuncle /usr/sbin/nologin
 ```
 
-ランタイムディレクトリ `/run/carbuncle` は `carbuncle` 所有・group は
-`carbuncle-web` (control socket / token をその group が読めるように)。
-`systemd-tmpfiles` 形式 (`deploy/systemd/carbuncle-resolver.tmpfiles`):
-
-```
-d /run/carbuncle 0750 carbuncle carbuncle-web -
-```
-
 適用 (drop-in ディレクトリは存在しないことがあるので `install -D` で親ごと作る):
 
 ```sh
 sudo install -Dm644 deploy/systemd/carbuncle-resolver.sysusers /etc/sysusers.d/carbuncle-resolver.conf
-sudo install -Dm644 deploy/systemd/carbuncle-resolver.tmpfiles /etc/tmpfiles.d/carbuncle-resolver.conf
 sudo systemd-sysusers
-sudo systemd-tmpfiles --create
 ```
 
-`/etc/sysusers.d/` と `/etc/tmpfiles.d/` は `sysusers.d(5)` / `tmpfiles.d(5)` が読む正規の
-drop-in 先だが、ディストリ既定では未作成のことがある (`/usr/lib/...` 側だけ存在する)。
-`install -D` (または事前の `mkdir -p`) で作ってから配置する。
+`/etc/sysusers.d/` は `sysusers.d(5)` が読む正規の drop-in 先だが、ディストリ既定では
+未作成のことがある (`/usr/lib/...` 側だけ存在する)。`install -D` (または事前の
+`mkdir -p`) で作ってから配置する。
 
-> **`carbuncle-web` group の注意**: `.tmpfiles` は `/run/carbuncle` の group を
-> `carbuncle-web` にしている (web から socket/token を読ませるため)。その group が
-> 無い環境では `systemd-tmpfiles --create` が「unknown group」で失敗する。
-> carbuncle-web を入れないなら、配置した `/etc/tmpfiles.d/carbuncle-resolver.conf` の
-> group を `carbuncle` に書き換える (ファイル内コメント参照) か、先に
-> `sudo groupadd -r carbuncle-web` で作っておく。
-
-> **sysusers/tmpfiles を使わない手も可**: 手動 deploy なら drop-in を使わず直接
+> **sysusers を使わない手も可**: 手動 deploy なら drop-in を使わず直接
 > `sudo useradd -r -d /var/lib/carbuncle -s /usr/sbin/nologin carbuncle` でユーザを作っても
-> よい (`/run/carbuncle` は service unit の `RuntimeDirectory=carbuncle` が起動時に作る)。
+> よい。
 
-> `StateDirectory=carbuncle` / `RuntimeDirectory=carbuncle` を service unit が指定して
-> いるため、systemd 自身も起動時に `/var/lib/carbuncle` (0750) と `/run/carbuncle`
-> (0750) を用意する。tmpfiles はそれより前のタイミング (再起動をまたいだ group 設定
-> など) を担保する補完。
+ディレクトリは service unit の `StateDirectory=carbuncle` / `RuntimeDirectory=carbuncle`
+で systemd が起動時に作る: `/var/lib/carbuncle` (0750) と `/run/carbuncle` (0750)。
+どちらも `carbuncle:carbuncle` で、control socket (0660) と token (0640) はその中に
+置かれる。制御面を使う管理者は `carbuncle` group に入るか root で叩く
+([`control-plane.md`](control-plane.md) §1)。
+
+> **tmpfiles は不要**: 以前は `deploy/systemd/carbuncle-resolver.tmpfiles` で
+> `/run/carbuncle` の group を `carbuncle-web` にしていたが、`RuntimeDirectory=` が起動の
+> たびに group を `carbuncle` に戻すので効いていなかった (design doc ADR-010)。
+> 配置済みの `/etc/tmpfiles.d/carbuncle-resolver.conf` は消してよい:
+> `sudo rm /etc/tmpfiles.d/carbuncle-resolver.conf`。
 
 ### 3.2 バイナリと設定
 
@@ -264,10 +254,12 @@ control:
   フラグを併用した場合は YAML 側を完全に置き換える (上書き)。
 - `--write-token PATH` は起動時生成トークンの書き出し先を上書きする
   (`control.token_file` の override、[`control-plane.md`](control-plane.md) §2)。
+  `control.token_file` も `--write-token` も無ければ、制御面は認証しない (socket の
+  パーミッションだけで守る)。
 - `telemetry.db_path` を設定しない限り SQLite ファイルは作られない
   ([`telemetry-schema.md`](telemetry-schema.md) §1)。
-- 起動時、`control.token_file` に 64 文字 hex トークンが mode 0640 で書き出される
-  ([`control-plane.md`](control-plane.md) §2)。
+- `control.token_file` を設定すると、起動時にそこへ 64 文字 hex トークンが mode 0640 で
+  書き出され、制御面は認証を求める ([`control-plane.md`](control-plane.md) §2)。
 
 ---
 

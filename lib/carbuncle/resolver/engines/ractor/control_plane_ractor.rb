@@ -26,8 +26,8 @@ module Carbuncle
         #   -32700 parse error (JSON-RPC standard)
         #   -32603 internal error (JSON-RPC standard)
         #   -32001 unauthorized                — auth header missing / token mismatch
-        #   -32002 restart_required            — set_config touched a non-hot-reloadable field
-        #   -32003 validation_failed           — set_config payload failed Config::Schema.validate!
+        #   -32002 restart_required            — set_config differs from the running config
+        #   -32003 validation_failed           — set_config payload does not build into a Config
         #
         # Stop semantics: Ruby 4.0.4 has no Ractor.receive(timeout:) and no
         # Ractor.receive_if, so the Ractor's main loop blocks on IO.select +
@@ -39,7 +39,6 @@ module Carbuncle
           # moved to Shared::ControlPlane so the FiberEngine control fiber can
           # reuse it. The methods below remain as thin delegators preserving the
           # pre-Phase-3 signatures (exercised directly by test/control/*).
-          HOT_RELOADABLE = Carbuncle::Resolver::Shared::ControlPlane::HOT_RELOADABLE
 
           # @param socket_path [String]
           # @param policy_gate [::Ractor?]

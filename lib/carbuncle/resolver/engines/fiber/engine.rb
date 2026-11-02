@@ -272,9 +272,11 @@ module Carbuncle
             }
           end
 
-          # Raw config snapshot for get_config / set_config (token masked).
+          # Raw config snapshot for get_config / set_config. Only control.token
+          # is masked; replacing the whole control section made every
+          # get_config round trip differ from the running config (F-2).
           def config_snapshot
-            @config.raw.merge(control: {token: "******"})
+            Carbuncle::Resolver::Shared::ControlPlane.mask_secrets(@config.raw)
           end
 
           private

@@ -7,12 +7,16 @@ require "tmpdir"
 require "fileutils"
 require_relative "../engines/ractor/support/ractor_runner"
 
-# Phase 2 spec §6.3 / Q3 / Q5 — set_config hot-reload decisions.
+# set_config only checks (Phase 6 spec F-2 / ADR-074):
 #
-#   - changes to `policy.*` / `logging.*` / `telemetry.*` are accepted
-#   - everything else returns -32002 restart_required
-#   - schema-invalid payloads return -32003 validation_failed
-#   - get_config returns a snapshot with control.token masked
+#   - a payload identical to the running config is accepted, applied: []
+#   - any top-level difference returns -32002 restart_required with the keys
+#   - a payload that does not build into a Config returns -32003
+#   - get_config returns a snapshot with control.token masked, and sending it
+#     back shows no difference
+#
+# Before, policy / logging / telemetry changes were "accepted" although only
+# a policy reload ever happened, and the new values were never applied.
 #
 # Token auth is disabled in this suite (token: nil) so the cases focus on
 # set_config / get_config logic.
@@ -56,19 +60,47 @@ class TestControlPlaneSetConfig < Minitest::Test
     assert_equal "info", cfg["logging"]["level"]
   end
 
-  def test_set_config_accepts_policy_only_change
-    new_cfg = INITIAL_CONFIG.merge(policy: {block_mode: "refused"})
-    reply = call("set_config", {config: deep_stringify(new_cfg)})
+  def test_set_config_with_no_change_is_accepted_and_applies_nothing
+    reply = call("set_config", {config: deep_stringify(INITIAL_CONFIG)})
     assert_nil reply["error"], "expected accept; got #{reply.inspect}"
     assert_equal true, reply["result"]["accepted"]
-    assert_includes reply["result"]["applied"], "policy"
+    assert_equal [], reply["result"]["applied"]
   end
 
-  def test_set_config_accepts_logging_only_change
+  def test_get_config_sent_back_shows_no_difference
+    cfg = call("get_config")["result"]
+    reply = call("set_config", {config: cfg})
+    assert_nil reply["error"], "the masked token must not count as a change; got #{reply.inspect}"
+    assert_equal [], reply["result"]["applied"]
+  end
+
+  def test_set_config_policy_change_requires_a_restart
+    new_cfg = INITIAL_CONFIG.merge(policy: {block_mode: "refused"})
+    reply = call("set_config", {config: deep_stringify(new_cfg)})
+    assert_equal(-32002, reply["error"]["code"])
+    assert_equal ["policy"], reply["error"]["data"]["fields"]
+  end
+
+  def test_set_config_logging_change_requires_a_restart
     new_cfg = INITIAL_CONFIG.merge(logging: {level: "debug"})
     reply = call("set_config", {config: deep_stringify(new_cfg)})
-    assert_nil reply["error"]
-    assert_includes reply["result"]["applied"], "logging"
+    assert_equal(-32002, reply["error"]["code"])
+    assert_equal ["logging"], reply["error"]["data"]["fields"]
+  end
+
+  def test_set_config_rejects_a_missing_blocklist_file
+    new_cfg = INITIAL_CONFIG.merge(policy: {block_mode: "nxdomain", blocklists: [{type: "hosts", path: File.join(@tmp, "nope.txt")}]})
+    reply = call("set_config", {config: deep_stringify(new_cfg)})
+    assert_equal(-32003, reply["error"]["code"])
+    refute_empty reply["error"]["data"]["errors"]
+  end
+
+  def test_set_config_rejects_a_bad_limit
+    new_cfg = INITIAL_CONFIG.merge(limits: {upstream_timeout_ms: 0})
+    reply = call("set_config", {config: deep_stringify(new_cfg)})
+    assert_equal(-32003, reply["error"]["code"])
+    paths = reply["error"]["data"]["errors"].map { |e| e["path"] }
+    assert_includes paths, "limits.upstream_timeout_ms"
   end
 
   def test_set_config_rejects_engine_change_with_restart_required

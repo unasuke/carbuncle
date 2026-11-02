@@ -20,7 +20,7 @@ Phase 2 spec §6.3 / §6.4 — 稼働中の resolver を操作・問い合わせ
 | transport | line-delimited JSON-RPC 2.0 over UDS | — |
 | socket | `/run/carbuncle/control.sock` (default) | `control.ipc_socket` |
 | socket mode | `0660` | (固定) |
-| token file | `/run/carbuncle/control.token` (default) | `control.token_file` |
+| token file | なし (未設定なら認証しない) | `control.token_file` |
 
 ```yaml
 # /etc/carbuncle/resolver.yaml
@@ -29,9 +29,9 @@ control:
   token_file: /run/carbuncle/control.token
 ```
 
-socket は resolver の UID:GID が `0660` で所有する。呼び出す側 (operator、
-carbuncle-web) は同じ group に属している必要がある (運用上の group 設計は
-[`operations.md`](operations.md) を参照)。
+socket は resolver の UID:GID (`carbuncle:carbuncle`) が `0660` で所有し、親の
+`/run/carbuncle` は `0750`。呼び出す側 (operator) は `carbuncle` group に属しているか
+root である必要がある ([`operations.md`](operations.md) §3.1)。
 
 ---
 
@@ -39,7 +39,8 @@ carbuncle-web) は同じ group に属している必要がある (運用上の g
 
 `control.token_file` が設定されていると、resolver は起動時に 64 文字の hex
 トークン (`SecureRandom.hex(32)`) を生成し、そのファイルに **mode 0640 + 末尾改行付き**
-で書き出す。`token_file` が未設定 (テスト等) ならトークンはメモリ内のみで認証は無効。
+で書き出す。`token_file` が未設定ならトークンを作らず、**認証しない** (auth 行は不要)。
+その場合は socket のパーミッション (§1) だけが守りになる。
 
 書き出し先は CLI フラグ `--write-token PATH` で上書きできる (YAML の
 `control.token_file` より優先)。例: `carbuncle-resolver --config ... --write-token /run/carbuncle/control.token`。
@@ -77,7 +78,7 @@ TOKEN=$(cat /run/carbuncle/control.token)
 | `engine_info` | engine 名 / version / `contract_version` / 起動時刻 / uptime | なし。**consumer は最初にこれで contract_version を pin する** |
 | `stats` | Telemetry Ractor の in-memory カウンタ snapshot | なし。キーは open-ended (未知キーを許容すること) |
 | `get_config` | 現行 Config の snapshot。`control.token` は `******` でマスク | なし |
-| `set_config` | full-replace。差分が hot-reloadable なら適用 | 下記参照 |
+| `set_config` | full-replace。検証と差分の確認だけで、何も反映しない | なし。§5 参照 |
 | `reload_policy` | blocklist / allowlist の再読み込みを非同期トリガ | Policy Gate reload。idempotent |
 | `flush_cache` | 中央 LRU を全消去 + worker-local flush をブロードキャスト | idempotent |
 
@@ -137,19 +138,21 @@ sock.close
 
 ---
 
-## 5. set_config の hot-reload vs restart_required
+## 5. set_config は確認だけ
 
-`set_config` は **full-replace** セマンティクス。サーバは渡された config を現行
-snapshot と deep-diff し、差分のあるトップレベルキーを判定する:
+`set_config` は **full-replace** セマンティクスで、**検証と差分の確認だけ**を行う。
+設定を変えるには、YAML を書き換えて resolver を再起動する。ブロックリストの中身の
+更新は `reload_policy` (または定期再読込) を使う。
 
-- **hot-reloadable** (`policy` / `logging` / `telemetry`): 受理。`result.applied` に
-  変更されたキーが入る。実際に reload を起こすのは `policy.*` の変更時のみ
-  (Policy Gate に `:reload` を送る)。`logging.*` / `telemetry.*` は現状この層では
-  受理のみ (carrier 配線は後続)。
-- **それ以外** (`listen` / `cache` / `limits` / `control` など): `-32002
-  restart_required` を返し、`data.fields` に該当キーを列挙。これらは resolver の
-  再起動が必要。
-- **スキーマ不正**: `-32003 validation_failed`、`data.errors` に `{path, message}`。
+1. 渡された config を起動時と同じ検証と組み立てに通す。ブロックリストのファイルが
+   無い、limits の値が範囲外、などは `-32003 validation_failed`、`data.errors` に
+   `{path, message}`。
+2. 現行 snapshot と deep-diff し、差分のあるトップレベルキーがあれば、どのキーでも
+   `-32002 restart_required` を返し、`data.fields` に列挙する。
+3. 差分が無ければ `{accepted: true, applied: []}`。
+
+`control.token` は両側を伏せて比べるので、`get_config` の結果やディスクの YAML を
+そのまま送り返しても差分にならない。書き換えた YAML を再起動の前に検証する用途に使える。
 
 ---
 
@@ -158,8 +161,8 @@ snapshot と deep-diff し、差分のあるトップレベルキーを判定す
 | code | name | 意味 |
 |------|------|------|
 | `-32001` | unauthorized | auth 行が無い / 不正 / トークン不一致 |
-| `-32002` | restart_required | `set_config` が hot-reload 不可キーに触れた |
-| `-32003` | validation_failed | `set_config` ペイロードが Config スキーマ検証に失敗 |
+| `-32002` | restart_required | `set_config` の config が現行の設定と違う (反映には再起動が要る) |
+| `-32003` | validation_failed | `set_config` の config が起動時の検証を通らない |
 | `-32700` | parse error | JSON 不正 (標準 JSON-RPC) |
 | `-32601` | method not found | 未知メソッド (標準) |
 | `-32603` | internal error | サーバ内部例外 (標準) |

@@ -83,8 +83,9 @@ class TestOpenapiContract < Minitest::Test
   end
 
   def test_set_config_response_shape
+    # Only an unchanged config is accepted (Phase 6 spec F-2 / ADR-074).
     snapshot = {policy: {block_mode: "nxdomain"}}.freeze
-    new_cfg = {"policy" => {"block_mode" => "refused"}}
+    new_cfg = {"policy" => {"block_mode" => "nxdomain"}}
     res = call_wire("set_config", params: {"config" => new_cfg}, snapshot: snapshot)
     required = SPEC["methods"]["set_config"]["result"]["required"]
     required.each do |key|

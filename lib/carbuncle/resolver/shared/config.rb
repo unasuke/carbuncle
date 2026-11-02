@@ -11,7 +11,6 @@ module Carbuncle
       # exe/carbuncle-resolver and (Phase 2) by Control Plane set_config.
       class Config
         DEFAULT_CONTROL_SOCKET = "/run/carbuncle/control.sock"
-        DEFAULT_CONTROL_TOKEN_FILE = "/run/carbuncle/control.token"
         DEFAULT_CACHE_DIR = "/var/lib/carbuncle/blocklists"
 
         # Valid blocklist source types accepted in YAML `policy.blocklists` and
@@ -448,10 +447,40 @@ module Carbuncle
           [{transport: transport, host: host || "127.0.0.1", port: Integer(port)}]
         end
 
+        # Phase 6 spec F-2 (R-41): limits used to reach the engines unchecked,
+        # so a 0, a negative or a string surfaced as a crash or a silent
+        # misbehaviour far from the config. Keys not listed are Integers of at
+        # least 1.
+        LIMIT_RULES = {
+          target_fetch_policy: :fetch_policy,
+          max_response_bytes_no_edns: 512..65_535,
+          max_response_bytes_edns: 512..65_535,
+          nsec3_max_iterations: 0..,
+          dnssec_max_rsa_bits: 1024..16_384
+        }.freeze
+
         def self.build_limits(limits_block, _overrides)
           base = Carbuncle::Resolver::Shared::LIMITS_V0
           return base if limits_block.empty?
-          Carbuncle::Resolver::Shared::Limits.new(**base.to_h.merge(limits_block))
+          known = base.to_h
+          errors = limits_block.filter_map do |key, value|
+            message = known.key?(key) ? limit_error(key, value) : "unknown key"
+            {path: "limits.#{key}", message: message} if message
+          end
+          raise ValidationError.new(errors) unless errors.empty?
+          Carbuncle::Resolver::Shared::Limits.new(**known.merge(limits_block))
+        end
+
+        # @return [String, nil] what is wrong with `value`, or nil if it is fine
+        def self.limit_error(key, value)
+          rule = LIMIT_RULES.fetch(key, 1..)
+          if rule == :fetch_policy
+            ok = value.is_a?(Array) && value.size == 5 && value.all? { |v| v.is_a?(Integer) && v >= 0 }
+            return ok ? nil : "must be an array of 5 integers, each 0 or more"
+          end
+          return "must be an integer" unless value.is_a?(Integer)
+          return nil if rule.cover?(value)
+          rule.end ? "must be between #{rule.begin} and #{rule.end}" : "must be #{rule.begin} or more"
         end
 
         # Phase 3 (ADR-032): compute the inputs to Pure::Policy.load once so they

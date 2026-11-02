@@ -1121,8 +1121,9 @@ Ractor 構成では、暴走した Iterator / Validator Ractor を Supervisor �
 | `/etc/carbuncle/root.key` | DNSSEC trust anchor | `carbuncle:carbuncle`, 0640 (RFC 5011 は未接続で、現状は読むだけ。Debian `dns-root-data` を使うなら `/usr/share/dns/root.key` を直接指す) |
 | `/var/lib/carbuncle/stats.db` | telemetry SQLite (WAL ファイル含む) | `carbuncle:carbuncle`, 0640 |
 | `/var/lib/carbuncle/blocklists/` | blocklist HTTP キャッシュ | `carbuncle:carbuncle`, 0750 |
-| `/run/carbuncle/control.sock` | Control Plane IPC socket | `carbuncle:carbuncle-web`, 0660 (mode 0660 + 専用 group) |
-| `/run/carbuncle/control.token` | IPC token | `carbuncle:carbuncle-web`, 0640 |
+| `/run/carbuncle/` | ランタイムディレクトリ (unit の `RuntimeDirectory=`) | `carbuncle:carbuncle`, 0750 |
+| `/run/carbuncle/control.sock` | Control Plane IPC socket | `carbuncle:carbuncle`, 0660 |
+| `/run/carbuncle/control.token` | IPC token (`control.token_file` を設定したときだけ。未設定なら認証しない、ADR-074) | `carbuncle:carbuncle`, 0640 |
 
 これらは `/etc/carbuncle/resolver.yaml` で上書き可能。systemd unit の `ReadWritePaths=` / `RuntimeDirectory=` はこのパス前提で書く。
 
@@ -1478,6 +1479,8 @@ Engine 非依存。`test/pure/` 配下:
 **根拠**: 認可コンテキストが明示的になり、token ファイルへの読み取り許可で「誰が IPC を叩けるか」を group とは独立に制御できる。
 
 **トレードオフ**: 再起動で token が変わるため、Web UI backend は token ファイルを常時 watch するか毎リクエスト読み直す必要がある。LAN 内利用なので運用負担は小さい。
+
+**2026-11-02 訂正**: 「専用 group」(`carbuncle-web`) は一度も効いていなかった。`deploy/systemd/carbuncle-resolver.tmpfiles` が `/run/carbuncle` の group を `carbuncle-web` にしていたが、unit の `RuntimeDirectory=carbuncle` が起動のたびにディレクトリを作り直し、group を unit の `Group=carbuncle` に戻していた。Web UI (carbuncle-web) はデプロイしておらず予定も無いので、その前提を外して `carbuncle:carbuncle` に揃え、tmpfiles を削除した。また、`control.token_file` が未設定でもトークンをメモリ内に作っていたため認証が有効のままになり、誰もトークンを読めず制御面を使えなかった。未設定なら認証しないようにした (ADR-074、Phase 6 spec F-3 / R-34)。
 
 ### ADR-011: 同一クエリの coalescing を Engine 側で実装する
 
@@ -2377,6 +2380,24 @@ sudo journalctl -u carbuncle-resolver --since "-7d" -o cat \
 **影響**: `engine` を省略していた設定は Fiber で起動するようになる。`listen.doh` / `upstream.adot` を `engine` 省略で書いた設定は、これまで設定エラーだったが起動するようになる。`engine: ractor` を明示した設定は変わらない。
 
 **関連**: ADR-021 / ADR-022 (訂正)、ADR-056、ADR-062、Phase 6 spec §4 判断 1、`shared/config.rb`、`engines/ractor/engine.rb`、`docs/ractor-engine.md`。
+
+### ADR-074: 制御面の整理 (set_config は確認だけ、token_file 未設定なら認証なし)
+
+**背景**: 制御面は Web UI (carbuncle-web) から使う前提で作られていたが、carbuncle-web はデプロイしておらず予定も無い。実際に使うのは管理者の CLI だけである。その前提のまま残っていた部分が、3 つ壊れていた (Phase 6 spec R-34、R-35、R-41)。
+- `set_config` は `policy` / `logging` / `telemetry` の差分を「受理」して `applied` に返していたが、実際に起きるのは `policy` の再読込だけで、新しい値はどれも反映されなかった。検証もトップレベルの型だけで、存在しないブロックリストや不正な limits を通した。
+- `get_config` は `control` セクションを `{token: "******"}` で丸ごと置き換えていたので、その出力を送り返すと必ず `control` が差分になった。
+- `control.token_file` が未設定でもトークンをメモリ内に作り、認証を有効にしていた。誰もトークンを読めないので、制御面は使えなかった。
+
+**決定**:
+- `set_config` は検証と差分の確認だけにする。送られた設定を起動時と同じ `Config.validate!` と `Config.build` に通し (ブロックリストを読むので `Thread` で実行し、fiber はその完了を待つ)、例外は `-32003 validation_failed` にする。現在の設定と差分があれば、どのキーでも `-32002 restart_required` (`data.fields` に差分のあるトップレベルキー) を返す。差分が無ければ `{accepted: true, applied: []}`。`HOT_RELOADABLE` は消した。ブロックリストの中身の更新は `reload_policy` と定期再読込のまま。
+- 差分は両側の `control.token` を伏せて比べる (トークンは起動時に生成するもので、設定から読まない)。`get_config` は実際の設定の `control.token` だけを伏せる。
+- limits は `Config.build_limits` で検証する。既定は「1 以上の Integer」で、例外は `target_fetch_policy` (0 以上の Integer 5 個)、`max_response_bytes_*` (512〜65535)、`nsec3_max_iterations` (0 以上)、`dnssec_max_rsa_bits` (1024〜16384)。知らないキーも `ValidationError` にする (以前は `Limits.new` の `ArgumentError` で落ちていた)。
+- `control.token_file` が未設定ならトークンを作らず、認証しない。ソケットのパーミッション (0660、`carbuncle:carbuncle`、親 `/run/carbuncle` は 0750) だけで守る。`Config::DEFAULT_CONTROL_TOKEN_FILE` (未使用) は消した。`--write-token PATH` は今のまま。
+- `/run/carbuncle` は unit の `RuntimeDirectory=carbuncle` (`RuntimeDirectoryMode=0750`) だけで作る。tmpfiles は削除した (ADR-010 訂正)。
+
+**契約**: `set_config` の結果とエラーの形は変わらないので `contract_version` は 1 のまま (`applied` は常に空配列になる)。`control/openapi.yaml` は説明文だけ直した。
+
+**関連**: ADR-010 (訂正)、ADR-025、ADR-031、Phase 6 spec F-2 / F-3、`shared/control_plane.rb`、`shared/config.rb`、`engines/{fiber,ractor}/engine.rb`、`docs/control-plane.md`、`docs/operations.md`。
 
 ---
 

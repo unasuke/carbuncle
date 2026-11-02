@@ -165,7 +165,7 @@ module Carbuncle
                   contract_version: Carbuncle::Resolver::Shared::Contract::VERSION,
                   started_at_epoch_ms: (Time.now.to_f * 1000).to_i
                 },
-                config_snapshot: @config.raw.merge(control: {token: "******"})
+                config_snapshot: Carbuncle::Resolver::Shared::ControlPlane.mask_secrets(@config.raw)
               )
               @ractors[:control_plane] = control_plane
             end
@@ -488,8 +488,9 @@ module Carbuncle
           # Phase 2 spec §6.3 / ADR-025 — generate + persist the control token.
           # Phase 3 (ADR-031): the implementation moved to
           # Shared::ControlPlane.generate_and_write_token so both engines share
-          # it. A nil control_token_file generates without persisting.
-          # @return [String]
+          # it. A nil control_token_file means no token and no authentication
+          # (ADR-074).
+          # @return [String, nil]
           def generate_and_write_control_token
             path = @config.respond_to?(:control_token_file) ? @config.control_token_file : nil
             Carbuncle::Resolver::Shared::ControlPlane.generate_and_write_token(path)

@@ -3,7 +3,6 @@ module Carbuncle
     module Engines
       module Ractor
         module ControlPlaneRactor
-          HOT_RELOADABLE: Array[Symbol]
 
           def self?.spawn: (
             socket_path: String,
