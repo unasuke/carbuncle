@@ -33,6 +33,11 @@ class TestDnssecAttacks < Minitest::Test
       ["other.", T[:DS]] => msg("other.", [@root.sign_rrset("other.", T[:DS], [@other.ds])]),
       ["other.", T[:DNSKEY]] => msg("other.", [@other.dnskey_rrset])
     }
+    # www.example. is a host in the signed example. zone, not a cut.
+    host = D::NSEC.new(name: "www.example.", ttl: 300, next_domain: "zzz.example.",
+      types: [T[:A], T[:CNAME], T[:RRSIG], T[:NSEC]].freeze)
+    @fetches[["www.example.", T[:DS]]] = response(qname: "www.example.",
+      authority: [@example.sign_rrset("www.example.", T[:NSEC], [host])])
     @resolve = ->(name, type) { @fetches.fetch([name, type]) { flunk "unexpected fetch #{name} #{type}" } }
     @verify = ->(canonical, rrsig, keys) { DNS.validate_rrset(canonical, rrsig, keys, NOW) }
   end
@@ -44,6 +49,20 @@ class TestDnssecAttacks < Minitest::Test
     result = validate(response(answers: [forged]))
     refute_equal :secure, result.dnssec_state
     assert result.servfail?, "a forged signature must not pass as an unsigned answer either"
+  end
+
+  # --- R-01 (B-4): stripping the RRSIGs does not make an answer insecure ---
+
+  def test_stripped_answer_in_a_signed_zone_is_bogus
+    stripped = @example.sign_rrset("www.example.", T[:A], [a_rr("www.example.", "198.51.100.66")]).with(rrsigs: [].freeze)
+    result = validate(response(answers: [stripped]))
+    assert_equal :bogus, result.dnssec_state
+    assert result.servfail?
+  end
+
+  def test_stripped_denial_in_a_signed_zone_is_bogus
+    result = validate(response(rcode: W::RCODE[:nxdomain], qname: "www.example."))
+    assert_equal :bogus, result.dnssec_state
   end
 
   def test_foreign_rrsig_next_to_a_valid_one_is_ignored

@@ -39,6 +39,7 @@ module Carbuncle
           end
 
           def self?.start: (query: Hash[Symbol, untyped], kind: Symbol, trust_anchors: untyped, now: untyped, ?answer: untyped?, ?denial: untyped?, ?limits: untyped) -> State
+          def self?.start_unsigned: (query: Hash[Symbol, untyped], owner: String, trust_anchors: untyped, now: untyped, ?limits: untyped) -> State
           def self?.next_action: (State) -> Array[untyped]
           def self?.apply_fetch: (State, untyped) -> State
           def self?.apply_verify: (State, Array[untyped]) -> State

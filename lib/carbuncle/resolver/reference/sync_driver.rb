@@ -94,6 +94,9 @@ module Carbuncle
           if dnssec_enabled? && (synthesized = aggressive_consult(query))
             return synthesized
           end
+          # One deadline for the whole query, DNSSEC sub-resolutions included
+          # (Phase 6 spec R-44).
+          deadline = monotonic + (@limits.total_resolve_timeout_ms / 1000.0)
           response =
             if forwarding?
               run_forwarder(query)
@@ -101,10 +104,10 @@ module Carbuncle
               run_state_machine(Pure::Iterative.initial(
                 query: query, limits: @limits, root_hints: @root_hints,
                 qname_minimization: qname_minimization, dnssec: dnssec_enabled?
-              ))
+              ), deadline: deadline)
             end
           return response unless dnssec_enabled?
-          finalize_dnssec(query, response)
+          finalize_dnssec(query, response, deadline)
         end
 
         def forwarding?
@@ -136,14 +139,14 @@ module Carbuncle
         # AD on secure. Fetches (DS/DNSKEY) are satisfied by internal DO=1
         # recursive resolutions; crypto runs synchronously (Fiber/Sync share this
         # — the Ractor engine swaps in the Validator Pool for `verify`).
-        def finalize_dnssec(client_query, response)
+        def finalize_dnssec(client_query, response, deadline)
           rcode = response.header.rcode
           return response unless rcode == Pure::Wire::RCODE[:noerror] || rcode == Pure::Wire::RCODE[:nxdomain]
           now = wall_clock
           result = Shared::DnssecValidation.validate(
             response: response, client_query: client_query, trust_anchors: @trust_anchors,
             now: now, limits: @limits,
-            resolve_message: ->(name, qtype) { resolve_internal(name, qtype) },
+            resolve_message: ->(name, qtype) { resolve_internal(name, qtype, deadline) },
             verify: ->(canonical, rrsig, keys) { Pure::DNSSEC.validate_rrset(canonical, rrsig, keys, now, limits: @limits) }
           )
           # RFC 8198: remember securely-denied ranges for local synthesis.
@@ -160,16 +163,23 @@ module Carbuncle
 
         # Internal DO=1 recursive resolution for a Chain fetch (DS/DNSKEY). Runs
         # the same state machine but never re-enters the DNSSEC 2nd pass.
-        def resolve_internal(qname, qtype)
+        # Past `deadline` it answers :timeout (R-44).
+        def resolve_internal(qname, qtype, deadline)
+          return :timeout if monotonic >= deadline
           q = build_internal_query(qname, qtype)
           # In forwarding mode DS/DNSKEY sub-resolutions are forwarded too (cached
           # + consistent with the answer path); otherwise iterate. ADR-048.
-          return run_forwarder(q) if forwarding?
-          state = Pure::Iterative.initial(
-            query: q, limits: @limits, root_hints: @root_hints,
-            qname_minimization: false, dnssec: true
-          )
-          run_state_machine(state)
+          msg =
+            if forwarding?
+              run_forwarder(q)
+            else
+              state = Pure::Iterative.initial(
+                query: q, limits: @limits, root_hints: @root_hints,
+                qname_minimization: false, dnssec: true
+              )
+              run_state_machine(state, deadline: deadline)
+            end
+          (monotonic >= deadline) ? :timeout : msg
         end
 
         def build_internal_query(qname, qtype)
@@ -280,8 +290,8 @@ module Carbuncle
           Pure::Iterative.initial(query: query, limits: @limits, root_hints: @root_hints)
         end
 
-        def run_state_machine(state)
-          deadline = monotonic + (@limits.total_resolve_timeout_ms / 1000.0)
+        def run_state_machine(state, deadline: nil)
+          deadline ||= monotonic + (@limits.total_resolve_timeout_ms / 1000.0)
           loop do
             if monotonic > deadline
               return Pure::Iterative.fail_response(state, :servfail)

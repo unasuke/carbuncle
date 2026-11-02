@@ -283,7 +283,11 @@ class StubAuthoritative
     # — so when records contain a DS for the queried name, answer authoritatively
     # before the referral branch fires. Otherwise referrals win as usual.
     direct = zone.records.select { |rr| rr.name.downcase == qname_lc && rr_type_matches?(rr, q.qtype) }
-    if referral_key && (q.qtype != W::TYPE[:DS] || direct.empty?)
+    # A DS query for the cut itself is the parent's to answer even when no DS
+    # exists — that NODATA (with its NSEC) is how an unsigned delegation is
+    # proven (Phase 6 spec B-4). Only below the cut does the referral apply.
+    ds_at_cut = q.qtype == W::TYPE[:DS] && qname_lc == referral_key && owned_name?(zone, qname_lc)
+    if referral_key && !ds_at_cut && (q.qtype != W::TYPE[:DS] || direct.empty?)
       info = zone.referrals[referral_key]
       info[:ns].each do |ns_name|
         authority << W::RR::NS.new(name: referral_key, ttl: 3600, nsdname: ns_name)

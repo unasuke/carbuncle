@@ -35,8 +35,11 @@ module Carbuncle
           dnssec_state, reason = evaluate(response, client_query, trust_anchors, now, limits, resolve_message, verify)
 
           ad = DNS::Response.ad_value(dnssec_state, client_query)
-          servfail = DNS::Response.fail_closed?(dnssec_state)
-          ede = servfail ? [DNS::EDE.option_for(reason || :dnssec_bogus)].freeze : [].freeze
+          # R-44: out of time before validation finished. Not proven bogus, so
+          # no EDE and no bad cache, but nothing unvalidated goes out either.
+          timed_out = (dnssec_state == :indeterminate && reason == :timeout)
+          servfail = timed_out || DNS::Response.fail_closed?(dnssec_state)
+          ede = (servfail && !timed_out) ? [DNS::EDE.option_for(reason || :dnssec_bogus)].freeze : [].freeze
           Result.new(dnssec_state: dnssec_state, ad: ad, ede_options: ede, servfail: servfail)
         end
 
@@ -85,14 +88,25 @@ module Carbuncle
         # One Chain run within the remaining verify budget.
         # @return [Array(Symbol, Symbol?, Integer)] [state, reason, verifies used]
         def chain_outcome(query, kind, answer, denial, trust_anchors, now, limits, budget, resolve_message, verify)
-          if kind == :positive
-            return [:insecure, :no_rrsig, 0] if answer.rrsigs.empty?
-          elsif denial.empty? || denial.all? { |s| s.rrsigs.empty? }
-            return [:insecure, :no_rrsig, 0]
-          end
           return [:bogus, :sig_verify_exceeded, 0] if budget <= 0
-          start = DNS::Chain.start(query: query, kind: kind, answer: answer, denial: denial,
-            trust_anchors: trust_anchors, now: now, limits: limits.with(dnssec_max_sig_verify: budget))
+          limits = limits.with(dnssec_max_sig_verify: budget)
+          # RRSIGs by some other zone's key do not count (R-02); with none of
+          # our own left the answer is as good as unsigned.
+          unsigned =
+            if kind == :positive
+              DNS::Chain.own_signers(answer).rrsigs.empty?
+            else
+              denial.empty? || denial.all? { |s| DNS::Chain.own_signers(s).rrsigs.empty? }
+            end
+          start =
+            if unsigned
+              # B-4 (R-01): unsigned is only insecure if the parent proves it.
+              owner = (kind == :positive) ? answer.owner : query[:qname]
+              DNS::Chain.start_unsigned(query: query, owner: owner, trust_anchors: trust_anchors, now: now, limits: limits)
+            else
+              DNS::Chain.start(query: query, kind: kind, answer: answer, denial: denial,
+                trust_anchors: trust_anchors, now: now, limits: limits)
+            end
           drive_counted(start, resolve_message, verify)
         end
 
@@ -143,6 +157,7 @@ module Carbuncle
           start = build_chain(msg, anchor_probe_query, trust_anchors, now, limits)
           state, reason = start.is_a?(Symbol) ? [start, :rrsigs_missing] : drive(start, resolve_message, verify)
           details = {anchor_key_tags: anchor_tags, signing_key_tags: signing_tags}
+          return [:unknown, details.merge(error: "timeout")] if state == :indeterminate
           (state == :secure) ? [:ok, details] : [:unhealthy, details.merge(reason: reason)]
         end
 
@@ -256,6 +271,8 @@ module Carbuncle
             when :fetch_rrset
               _, name, type_sym = action
               msg = resolve_message.call(name, W::TYPE[type_sym])
+              # The driver ran out of the query's time budget (R-44).
+              return [:indeterminate, :timeout, state.verify_count] if msg == :timeout
               state = DNS::Chain.apply_fetch(state, message_to_fetch(msg, name, W::TYPE[type_sym]))
             when :verify
               _, _label, canonical, rrsig, dnskey_set = action

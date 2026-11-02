@@ -216,8 +216,8 @@ module SmartDriverHarness
 
     private
 
-    def run_state_machine(state)
-      deadline = monotonic + (@limits.total_resolve_timeout_ms / 1000.0)
+    def run_state_machine(state, deadline: nil)
+      deadline ||= monotonic + (@limits.total_resolve_timeout_ms / 1000.0)
       loop do
         if monotonic > deadline
           return Carbuncle::Resolver::Pure::Iterative.fail_response(state, :servfail)
@@ -351,8 +351,8 @@ module SmartDriverHarness
 
     private
 
-    def run_state_machine(state)
-      deadline = monotonic + (@limits.total_resolve_timeout_ms / 1000.0)
+    def run_state_machine(state, deadline: nil)
+      deadline ||= monotonic + (@limits.total_resolve_timeout_ms / 1000.0)
       loop do
         if monotonic > deadline
           return Carbuncle::Resolver::Pure::Iterative.fail_response(state, :servfail)

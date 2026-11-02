@@ -85,13 +85,42 @@ class TestSharedDnssecValidation < Minitest::Test
     assert_equal 6, DNS::EDE.parse(result.ede_options.first).first # DNSSEC Bogus
   end
 
-  def test_unsigned_answer_is_insecure
-    rrs = [W::RR::A.new(name: "www.example.", ttl: 300, addr: IPAddr.new("192.0.2.7"))]
-    unsigned = DNS::Chain::RRSet.new(owner: "www.example.", type: W::TYPE[:A], rrs: rrs.freeze, rrsigs: [].freeze)
-    result = validate_resp(msg([unsigned]))
+  # Phase 6 spec B-4 (R-01): an answer without RRSIGs is insecure only when the
+  # parent proves the zone unsigned (DS absent at a cut).
+  def test_unsigned_answer_in_an_unsigned_zone_is_insecure
+    cut = D::NSEC.new(name: "example.", ttl: 300, next_domain: "zzz.",
+      types: [W::TYPE[:NS], W::TYPE[:RRSIG], W::TYPE[:NSEC]].freeze)
+    @fetches[["example.", W::TYPE[:DS]]] = msg([], authority: [@root.sign_rrset("example.", W::TYPE[:NSEC], [cut])])
+    result = validate_resp(msg([unsigned_www]))
     assert_equal :insecure, result.dnssec_state
     assert_equal 0, result.ad
     refute result.servfail?
+  end
+
+  def test_stripped_rrsig_in_a_signed_zone_is_bogus
+    # www.example. is a host in the signed example. zone: the parent of its DS
+    # name proves no cut there, so the missing RRSIG cannot be explained.
+    host = D::NSEC.new(name: "www.example.", ttl: 300, next_domain: "zzz.example.",
+      types: [W::TYPE[:A], W::TYPE[:RRSIG], W::TYPE[:NSEC]].freeze)
+    @fetches[["www.example.", W::TYPE[:DS]]] = msg([], authority: [@example.sign_rrset("www.example.", W::TYPE[:NSEC], [host])])
+    result = validate_resp(msg([unsigned_www]))
+    assert_equal :bogus, result.dnssec_state
+    assert result.servfail?
+    assert_equal DNS::EDE::RRSIGS_MISSING, DNS::EDE.parse(result.ede_options.first).first
+  end
+
+  def test_running_out_of_time_is_servfail_without_ede
+    resolve = ->(_name, _type) { :timeout }
+    result = DV.validate(response: msg([a_answer]), client_query: client_query, trust_anchors: @anchors,
+      now: NOW, limits: Carbuncle::Resolver::Shared::LIMITS_V0, resolve_message: resolve, verify: @verify)
+    assert_equal :indeterminate, result.dnssec_state
+    assert result.servfail?
+    assert_empty result.ede_options
+  end
+
+  def unsigned_www
+    rrs = [W::RR::A.new(name: "www.example.", ttl: 300, addr: IPAddr.new("192.0.2.7"))]
+    DNS::Chain::RRSet.new(owner: "www.example.", type: W::TYPE[:A], rrs: rrs.freeze, rrsigs: [].freeze)
   end
 
   def test_cd_passthrough_indeterminate

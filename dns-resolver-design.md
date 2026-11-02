@@ -2279,7 +2279,11 @@ sudo journalctl -u carbuncle-resolver --since "-7d" -o cat \
 - それ以外 (ビットマップに DS や SOA がある、証明が成り立たない): bogus。
 - `verify_nsec_denial` は、覆う NSEC の next が qname の子孫なら ENT の NODATA (`:nodata`) と判定する。
 
-**関連**: ADR-033 / ADR-034、ADR-068 (CNAME のホップごとの検証)、Phase 4 spec (訂正)、Phase 6 spec B-2、`pure/dnssec/chain.rb`、`pure/dnssec/denial.rb`。
+**RRSIG の無い応答 (B-4、R-01)**: `build_chain` は、正答に RRSIG が無い、または否定応答に署名付きの NSEC/NSEC3 が無いと、DS を見ずに insecure を返していた。経路上の攻撃者は RRSIG を剥がすだけで改竄した答えを通せた (RFC 4035 §5 は、署名されるべきゾーンの RRSIG の欠落を bogus とする)。そこで、使える RRSIG (signer がオーナーの祖先のもの、Phase 6 spec B-1) が無い RRset と否定応答は、`Chain.start_unsigned` で root からオーナー名まで 1 ラベルずつ DS をたどる。上の読み分けで未署名の委任に当たれば insecure、署名付きの鍵がオーナー名まで続けば bogus (`:rrsigs_missing`、EDE 10)。insecure は「親が DS の不在を認証した」場合だけになる。DS / DNSKEY の取得は回答キャッシュに入るので、ウォームキャッシュでは追加の問い合わせが無い (テストで固定)。
+
+**時間予算 (R-44)**: DNSSEC の副解決は取得のたびに新しい `total_resolve_timeout_ms` を持っていたので、1 クエリの解決全体が 15 秒を大きく超えうり、DS の降下でさらに増える。3 エンジンとも、クライアントのクエリを受けた時点から 1 つの期限で本解決・CNAME の各ホップ・副解決をすべて打ち切る。期限を過ぎた取得は `:timeout` を返し、`drive` は `indeterminate` (`:timeout`) で終える。検証できなかっただけで bogus とは言えないので、応答は SERVFAIL・EDE なし・bad cache にも入れない。
+
+**関連**: ADR-033 / ADR-034、ADR-068 (CNAME のホップごとの検証)、Phase 4 spec (訂正)、Phase 6 spec B-2 / B-4、`pure/dnssec/chain.rb`、`pure/dnssec/denial.rb`、`shared/dnssec_validation.rb`。
 
 ### ADR-068: CNAME 鎖のホップごとの検証
 

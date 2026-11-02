@@ -85,6 +85,24 @@ module Carbuncle
             )
           end
 
+          # Phase 6 spec B-4 (R-01) / ADR-067: an RRset (or negative answer)
+          # arrived without usable signatures. That is only `insecure` if the
+          # parent authenticates that no DS exists at the zone cut above the
+          # name; otherwise the zone is signed and the signatures were stripped.
+          # Walk DS label by label from the trust anchor down to `owner`:
+          # an unsigned delegation ends in :insecure, reaching `owner` with
+          # secure keys still in hand ends in :bogus (:rrsigs_missing).
+          def start_unsigned(query:, owner:, trust_anchors:, now:, limits: Shared::LIMITS_V0)
+            owner = normalize(owner)
+            State.new(
+              query: query, kind: :unsigned, answer: nil, denial: [].freeze,
+              signer_zone: owner, trust_anchors: trust_anchors, now: now, limits: limits,
+              zones: zone_boundaries(owner, trust_anchors).freeze, zi: 0,
+              phase: :establish_dnskey, current_keys: [].freeze, secure: true,
+              scratch: {}.freeze, verify_count: 0, result: nil
+            )
+          end
+
           # === driver interface ==============================================
 
           def next_action(state)
@@ -291,6 +309,9 @@ module Carbuncle
           end
 
           def start_final_verification(state)
+            # Secure keys all the way down to an owner that came back unsigned:
+            # the signatures were stripped (EDE 10).
+            return bogus(state, :rrsigs_missing) if state.kind == :unsigned
             if state.kind == :positive
               state.with(phase: :verify_answer)
             else
@@ -322,7 +343,9 @@ module Carbuncle
           # have and move on to the next label. If it was the signer itself,
           # the RRSIG named something that is no zone.
           def step_over(state, zone)
-            return bogus(state, :signer_not_a_zone) if zone == state.signer_zone
+            # Walking toward an unsigned answer's owner, the owner itself is
+            # usually a host: nothing odd about it not being a cut.
+            return bogus(state, :signer_not_a_zone) if zone == state.signer_zone && state.kind != :unsigned
             advance_zone(state.with(scratch: state.scratch.except(:denial_rrset, :denial_all, :ds_denial_remaining, :insecure_from)))
           end
 

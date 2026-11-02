@@ -10,8 +10,8 @@ module Carbuncle
           def check_trust_anchor: () -> [ Symbol, Hash[Symbol, untyped] ]
 
           private
-          def dnssec_callables: (Integer now) -> [ untyped, untyped ]
-          def run_state_machine: (untyped query) -> [ untyped, Hash[Symbol, untyped] ]
+          def dnssec_callables: (Integer now, Float deadline) -> [ untyped, untyped ]
+          def run_state_machine: (untyped query, ?dnssec: bool, ?qname_minimization: bool, ?deadline: Float?) -> [ untyped, Hash[Symbol, untyped] ]
           def unwrap_addr: (untyped addr) -> Array[untyped]
           def udp_send_recv: (untyped addr, String packet, Integer timeout_ms) -> String?
           def tcp_send_recv: (untyped addr, String packet, Integer timeout_ms) -> String?

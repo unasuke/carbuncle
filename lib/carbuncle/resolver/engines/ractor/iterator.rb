@@ -108,6 +108,9 @@ module Carbuncle
             end
 
             dnssec_on = !trust_anchors.nil? && !trust_anchors.empty?
+            # One deadline for the whole query, DNSSEC sub-resolutions included
+            # (Phase 6 spec R-44).
+            deadline = monotonic + (limits.total_resolve_timeout_ms / 1000.0)
             if dnssec_on && agg_cache && (synth = aggressive_consult(query, wl_cache, agg_cache, limits))
               meta[:cache] = "aggressive"
               meta[:dnssec_state] = "secure"
@@ -118,11 +121,11 @@ module Carbuncle
             response, ext_meta = if forwarding
               run_forwarder(query, wl_cache, limits, cache_r, tel_r, forwarders, dnssec_on)
             else
-              run_state_machine(query, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, dnssec: dnssec_on)
+              run_state_machine(query, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, dnssec: dnssec_on, deadline: deadline)
             end
             meta.merge!(ext_meta) if ext_meta.is_a?(Hash)
             if dnssec_on
-              response, dnssec_state = finalize_dnssec(query, response, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, validators, trust_anchors, agg_cache, forwarders)
+              response, dnssec_state = finalize_dnssec(query, response, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, validators, trust_anchors, agg_cache, forwarders, deadline)
               meta[:dnssec_state] = dnssec_state.to_s if dnssec_state
             end
             meta[:rcode] = response.header.rcode if response.respond_to?(:header)
@@ -139,7 +142,8 @@ module Carbuncle
           # the Validator Pool for time isolation (design doc §9.3.6); DS/DNSKEY
           # fetches are internal DO=1 sub-resolutions on this Iterator.
           # @return [Array(Wire::Message, Symbol)] (response, dnssec_state)
-          def self.finalize_dnssec(query, response, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, validators, trust_anchors, agg_cache = nil, forwarders = [].freeze)
+          def self.finalize_dnssec(query, response, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, validators, trust_anchors, agg_cache = nil, forwarders = [].freeze, deadline = nil)
+            deadline ||= monotonic + (limits.total_resolve_timeout_ms / 1000.0)
             rcode = response.header.rcode
             return [response, nil] unless rcode == Pure::Wire::RCODE[:noerror] || rcode == Pure::Wire::RCODE[:nxdomain]
             now = Process.clock_gettime(Process::CLOCK_REALTIME).to_i
@@ -160,12 +164,14 @@ module Carbuncle
             # qmin=false here; mirror that.
             forwarding = !forwarders.empty?
             resolve_message = lambda do |name, qtype|
+              next :timeout if monotonic >= deadline # R-44
               sub = dnssec_subquery(name, qtype)
-              if forwarding
+              msg = if forwarding
                 run_forwarder(sub, wl_cache, limits, cache_r, tel_r, forwarders, true).first
               else
-                run_state_machine(sub, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, dnssec: true, qname_minimization: false).first
+                run_state_machine(sub, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, dnssec: true, qname_minimization: false, deadline: deadline).first
               end
+              (monotonic >= deadline) ? :timeout : msg
             end
             dv = Carbuncle::Resolver::Shared::DnssecValidation
             result = dv.validate(
@@ -204,7 +210,7 @@ module Carbuncle
               answers: [].freeze, authority: [].freeze, additional: [].freeze, edns: nil)
           end
 
-          def self.run_state_machine(query, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, dnssec: false, qname_minimization: true)
+          def self.run_state_machine(query, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, dnssec: false, qname_minimization: true, deadline: nil)
             state = Pure::Iterative.initial(
               query: query,
               limits: limits,
@@ -212,7 +218,7 @@ module Carbuncle
               qname_minimization: qname_minimization,
               dnssec: dnssec
             )
-            deadline = monotonic + (limits.total_resolve_timeout_ms / 1000.0)
+            deadline ||= monotonic + (limits.total_resolve_timeout_ms / 1000.0)
             acquired_addrs = []
             key = Pure::Cache::Key.new(name_lc: state.qname, qtype: state.qtype, qclass: state.qclass)
             succeeded = false

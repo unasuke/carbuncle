@@ -49,6 +49,9 @@ module Carbuncle
           # @param query [Pure::Wire::Message] decoded client query
           # @return [Array(String, Hash)]
           def handle(query)
+            # One deadline for the whole query: the resolution, every CNAME hop
+            # and every DNSSEC sub-resolution (Phase 6 spec R-44).
+            deadline = monotonic + (@engine.limits.total_resolve_timeout_ms / 1000.0)
             @engine.incr(:queries_received)
             meta = {decision: "allow", cache: "miss", dnssec_state: nil, upstream: nil, rcode: 0}
             q = query.questions.first
@@ -89,11 +92,11 @@ module Carbuncle
             response, ext_meta = if @engine.forwarding?
               run_forwarder(query)
             else
-              run_state_machine(query, dnssec: @engine.dnssec_enabled?)
+              run_state_machine(query, dnssec: @engine.dnssec_enabled?, deadline: deadline)
             end
             meta.merge!(ext_meta) if ext_meta.is_a?(Hash)
             if @engine.dnssec_enabled?
-              response, dnssec_state = finalize_dnssec(query, response)
+              response, dnssec_state = finalize_dnssec(query, response, deadline)
               meta[:dnssec_state] = dnssec_state.to_s if dnssec_state
             end
             meta[:rcode] = response.header.rcode if response.respond_to?(:header)
@@ -109,7 +112,7 @@ module Carbuncle
           # @return [Array(Symbol, Hash)] see DnssecValidation.check_anchor
           def check_trust_anchor
             now = Process.clock_gettime(Process::CLOCK_REALTIME).to_i
-            resolve_message, verify = dnssec_callables(now)
+            resolve_message, verify = dnssec_callables(now, monotonic + (@engine.limits.total_resolve_timeout_ms / 1000.0))
             Carbuncle::Resolver::Shared::DnssecValidation.check_anchor(
               resolve_message: resolve_message, verify: verify,
               trust_anchors: @engine.trust_anchors, now: now, limits: @engine.limits
@@ -122,13 +125,13 @@ module Carbuncle
           # closed on bogus, set AD on secure. Sub-resolutions (DS/DNSKEY) carry
           # DO=1 and never re-enter this pass; crypto runs synchronously in-fiber.
           # @return [Array(Wire::Message, Symbol)] (response, dnssec_state)
-          def finalize_dnssec(query, response)
+          def finalize_dnssec(query, response, deadline)
             rcode = response.header.rcode
             return [response, nil] unless rcode == W::RCODE[:noerror] || rcode == W::RCODE[:nxdomain]
             now = Process.clock_gettime(Process::CLOCK_REALTIME).to_i
             limits = @engine.limits
             dv = Carbuncle::Resolver::Shared::DnssecValidation
-            resolve_message, verify = dnssec_callables(now)
+            resolve_message, verify = dnssec_callables(now, deadline)
             result = dv.validate(
               response: response, client_query: query, trust_anchors: @engine.trust_anchors,
               now: now, limits: limits, resolve_message: resolve_message, verify: verify
@@ -145,11 +148,14 @@ module Carbuncle
           # SyncDriver already sets qmin=false for resolve_internal; do the same
           # for fiber to keep the chain working in production.
           # @return [Array(Proc, Proc)] [resolve_message, verify]
-          def dnssec_callables(now)
+          # Past `deadline` a fetch answers :timeout (R-44).
+          def dnssec_callables(now, deadline)
             limits = @engine.limits
             resolve_message = lambda { |name, qtype|
+              next :timeout if monotonic >= deadline
               sub = dnssec_subquery(name, qtype)
-              (@engine.forwarding? ? run_forwarder(sub) : run_state_machine(sub, dnssec: true, qname_minimization: false)).first
+              msg = (@engine.forwarding? ? run_forwarder(sub) : run_state_machine(sub, dnssec: true, qname_minimization: false, deadline: deadline)).first
+              (monotonic >= deadline) ? :timeout : msg
             }
             verify = ->(canonical, rrsig, keys) { Carbuncle::Resolver::Pure::DNSSEC.validate_rrset(canonical, rrsig, keys, now, limits: limits) }
             [resolve_message, verify]
@@ -181,12 +187,12 @@ module Carbuncle
               answers: [].freeze, authority: [].freeze, additional: [].freeze, edns: nil)
           end
 
-          def run_state_machine(query, dnssec: false, qname_minimization: true)
+          def run_state_machine(query, dnssec: false, qname_minimization: true, deadline: nil)
             limits = @engine.limits
             state = I.initial(
               query: query, limits: limits, root_hints: @engine.root_hints, qname_minimization: qname_minimization, dnssec: dnssec
             )
-            deadline = monotonic + (limits.total_resolve_timeout_ms / 1000.0)
+            deadline ||= monotonic + (limits.total_resolve_timeout_ms / 1000.0)
             cache = @engine.cache
             key = C::Key.new(name_lc: state.qname, qtype: state.qtype, qclass: state.qclass)
             succeeded = false

@@ -46,7 +46,7 @@ module Carbuncle
         def handle_tcp: () -> void
         def handle: (String) -> String?
         def stub_state: (Pure::Wire::Message) -> Pure::Iterative::State
-        def run_state_machine: (Pure::Iterative::State) -> Pure::Wire::Message
+        def run_state_machine: (Pure::Iterative::State, ?deadline: Float?) -> Pure::Wire::Message
         def udp_send_recv: (untyped, String, Integer) -> String?
         def tcp_send_recv: (untyped, String, Integer) -> String?
         def tcp_read_n: (untyped, Integer, Float) -> String?
