@@ -47,6 +47,9 @@ module Carbuncle
 
         ROOT = "."
 
+        # Response codes whose sections are used (Phase 6 spec D-1).
+        ACCEPTED_RCODES = [Wire::RCODE[:noerror], Wire::RCODE[:nxdomain]].freeze
+
         # Build initial State from a client query Message.
         # @param query [Wire::Message]
         # @param limits [Shared::Limits]
@@ -326,6 +329,20 @@ module Carbuncle
           end
 
           zone_cut = current_zone_cut(state)
+
+          # Phase 6 spec D-1 (R-18): only NOERROR and NXDOMAIN carry an answer.
+          # SERVFAIL, REFUSED, FORMERR, NOTIMP, ... say this server could not
+          # answer, so whatever is in the sections — an answer, a referral — is
+          # not used, and the next server is tried. AA is not required: a server
+          # that omits it but answers correctly is still usable.
+          # On a minimized query the error may only mean the server mishandles
+          # QMin (some answer minimized NS queries with an error yet answer the
+          # full name), so stop minimizing and ask the full qname first, as
+          # Unbound's relaxed mode does; an error there moves to the next server.
+          unless ACCEPTED_RCODES.include?(msg.header.rcode)
+            return fallback_to_full_qname(state) if intermediate_stage?(state)
+            return retry_or_fallback(state, reason: :bad_rcode)
+          end
 
           # QNAME-minimization intermediate stage: we asked "<suffix>. NS". A zone
           # cut's NS appear either as a referral (NS in AUTHORITY, aa=0) or — when

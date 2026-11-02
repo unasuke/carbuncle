@@ -13,6 +13,7 @@ module Carbuncle
                     | [:fail, Symbol]
 
         ROOT: String
+        ACCEPTED_RCODES: Array[Integer]
 
         class State < Data
           attr_reader client_query: Wire::Message

@@ -1728,6 +1728,8 @@ token 自体は `SecureRandom.hex(32)` (32 byte hex = 64 char) で Engine 起動
 
 **追補 (同日)**: sidequery が `ns1.example.net` を解決する際、QMIN 中間 `ns.cloudflare.com. NS` が NODATA (空非終端) を返し前進できずループする実機バグを受け、`apply_response` の中間段で「NS が無く NOERROR (NODATA) なら minimization を 1 ラベル前進し同サーバへ再問い合わせ」(RFC 9156 §2.3) も実装。NXDOMAIN は RFC 8020 準拠で前進させず finalize する。中間 NS アドレスのキャッシュ・per-depth の `target_fetch_policy` は引き続き follow-up。
 
+**2026-11-02 訂正**: 中間段の扱いは上の追補と食い違っていた。(1) 中間段の NXDOMAIN は finalize せず、最小化をやめて同じサーバに完全な qname で聞き直す (2026-06-06 の 8c6d2dc。awsdns が空非終端に NXDOMAIN を返すため、RFC 9156 §2.4.1)。(2) 「NOERROR なら前進」は実際には「NXDOMAIN 以外なら前進」で、SERVFAIL や REFUSED でも 1 ラベル前進し、NS が載っていれば紹介として降りていた。Phase 6 spec D-1 (R-18) で、NOERROR と NXDOMAIN 以外の rcode は中身を使わないようにした。中間段では最小化をやめて完全な qname で聞き直し (Unbound の緩和モードと同じ。最小化した問い合わせにだけエラーを返す権威がある)、最終段では次のサーバへ進む。
+
 **関連**: Phase 0 spec §329 / §385、`test/pure/iterative/test_sidequery.rb`、`運用ログ (非公開)` incident。同時期に CNAME クロスゾーン解決 (`follow_cname` を root 再解決 + CNAME 鎖累積) と QMIN の NS-in-answer descend も修正。
 
 **トレードオフ**: token をメモリ + 平文ファイルで持つので、ホストのファイルシステム読み取り権限を持つ攻撃者は token を取れる (root / carbuncle-web group メンバー)。systemd `RuntimeDirectory=carbuncle` + mode 0750 + `RuntimeDirectoryMode=0750` でこれを抑える (§9.4.2)。token rotation は resolver 再起動でのみ — Phase 5 で rotation API を検討する余地あり。
