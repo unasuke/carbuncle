@@ -173,7 +173,7 @@ module Carbuncle
 
           limits = build_limits(limits_block, overrides)
           policy_inputs = policy_load_inputs(policy_block, overrides)
-          initial_snapshot = Carbuncle::Resolver::Pure::Policy.load(**policy_inputs)
+          initial_snapshot = Carbuncle::Resolver::Pure::Policy.load(**policy_inputs, max_file_bytes: limits.policy_max_file_bytes)
           root_hints = build_root_hints(hash[:upstream] || {}, overrides)
 
           telemetry_block = hash[:telemetry] || {}

@@ -139,14 +139,23 @@ module Carbuncle
           # Fire-and-forget: re-read the local blocklist/allowlist files and
           # swap the snapshot ref. No-op (keeps current) when no sources were
           # configured. ADR-032.
+          # Read and parse on a Thread (Phase 6 spec F-4): a fiber waiting on
+          # Thread#value does not hold the reactor, so queries keep being
+          # answered while a large list parses (slower, since the GVL is
+          # shared, but not stopped). Only the swap happens on the reactor.
           def reload_policy
-            @policy_snapshot = Carbuncle::Resolver::Shared::PolicyRefresh.reload(
-              sources: @config.policy_sources,
-              allowlist: @config.policy_allowlist,
-              block_mode: @config.policy_block_mode || :nxdomain,
-              prior: @policy_snapshot,
-              logger: @logger
-            )
+            prior = @policy_snapshot
+            worker = Thread.new do
+              Carbuncle::Resolver::Shared::PolicyRefresh.reload(
+                sources: @config.policy_sources,
+                allowlist: @config.policy_allowlist,
+                block_mode: @config.policy_block_mode || :nxdomain,
+                prior: prior,
+                logger: @logger,
+                max_file_bytes: limits.policy_max_file_bytes
+              )
+            end
+            @policy_snapshot = worker.value
           end
 
           def flush_cache

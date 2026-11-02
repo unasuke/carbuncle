@@ -89,7 +89,8 @@ module Carbuncle
               refresh_interval: refresh_interval,
               reload_sources: policy_reload_sources,
               reload_allowlist: policy_reload_allowlist,
-              reload_block_mode: policy_reload_block_mode
+              reload_block_mode: policy_reload_block_mode,
+              max_file_bytes: limits.policy_max_file_bytes
             )
             @ractors[:policy_gate] = policy_gate
 

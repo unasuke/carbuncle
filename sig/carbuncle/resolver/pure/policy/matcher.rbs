@@ -26,7 +26,11 @@ module Carbuncle
           ) -> Snapshot
         end
 
-        def self.load: (sources: Array[{type: Symbol, path: String}], allowlist: {path: String}?, block_mode: block_mode, ?logger: Shared::JsonLogger?) -> Snapshot
+        class SourceTooLarge < StandardError
+        end
+
+        def self.load: (sources: Array[{type: Symbol, path: String}], allowlist: {path: String}?, block_mode: block_mode, ?logger: Shared::JsonLogger?, ?max_file_bytes: Integer?) -> Snapshot
+        def self.read_source: (String, Integer?) -> String
         def self.build: (?block_exact: Array[String], ?block_suffix: Array[String], ?allow_exact: Array[String], ?allow_suffix: Array[String], ?block_mode: block_mode) -> Snapshot
         def self.match: (Snapshot, String) -> decision
         def self.suffix_insert!: (Hash[String, untyped], String) -> void

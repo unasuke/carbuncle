@@ -252,6 +252,18 @@ control:
   (`type` は `hosts` / `adblock` / `plain`)、または plain リストへのパス文字列。
   不正な `type` や存在しない `path` は起動時に検証エラーで fail-fast する。`--blocklist`
   フラグを併用した場合は YAML 側を完全に置き換える (上書き)。
+- ブロックリスト / allowlist は 1 ファイル 64 MiB まで (`limits.policy_max_file_bytes`)。
+  超えると起動しない。再読込 (`refresh_interval` または `reload_policy`) では前の
+  ポリシーのまま `policy.reload_failed` を warn する。
+- **ブロックリストを更新するときは、同じディレクトリの一時ファイルに書いてから
+  `mv` (rename) で置き換える。** 直接上書きすると、再読込が書き込み途中のファイルを
+  読み、リストの後半が欠けたポリシーになることがある。rename は原子的なので、再読込は
+  古いファイルか新しいファイルの全体を読む:
+
+  ```sh
+  curl -fsSL https://example.org/hosts -o /etc/carbuncle/blocklist-hosts.txt.tmp \
+    && mv /etc/carbuncle/blocklist-hosts.txt.tmp /etc/carbuncle/blocklist-hosts.txt
+  ```
 - `--write-token PATH` は起動時生成トークンの書き出し先を上書きする
   (`control.token_file` の override、[`control-plane.md`](control-plane.md) §2)。
   `control.token_file` も `--write-token` も無ければ、制御面は認証しない (socket の

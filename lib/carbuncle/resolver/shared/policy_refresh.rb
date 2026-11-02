@@ -27,10 +27,12 @@ module Carbuncle
         # @param logger [#warn, #info, nil]
         # @return [Pure::Policy::Snapshot] the freshly loaded snapshot, or
         #   `prior` when sources are absent or a load error occurred
-        def reload(sources:, allowlist:, block_mode:, prior:, logger: nil)
+        # @param max_file_bytes [Integer, nil] limits.policy_max_file_bytes
+        def reload(sources:, allowlist:, block_mode:, prior:, logger: nil, max_file_bytes: nil)
           return prior if sources.nil?
           snapshot = Carbuncle::Resolver::Pure::Policy.load(
-            sources: sources, allowlist: allowlist, block_mode: block_mode, logger: logger
+            sources: sources, allowlist: allowlist, block_mode: block_mode, logger: logger,
+            max_file_bytes: max_file_bytes
           )
           logger&.info("policy.reloaded", sources: sources.size, version: snapshot.version)
           snapshot

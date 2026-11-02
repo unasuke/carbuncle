@@ -53,7 +53,9 @@ module Carbuncle
         :adot_max_sessions,
         :adot_max_concurrent_probes,
         :adot_probe_queue_max,
-        :adot_max_servers
+        :adot_max_servers,
+        # Phase 6 spec F-4: largest blocklist / allowlist file read.
+        :policy_max_file_bytes
       )
 
       LIMITS_V0 = Limits.new(
@@ -131,7 +133,11 @@ module Carbuncle
         adot_max_sessions: 256,                 # ADoT connections open at once
         adot_max_concurrent_probes: 16,         # probes running at once
         adot_probe_queue_max: 256,              # probes waiting; overflow is dropped
-        adot_max_servers: 10_000                # per-server state entries (LRU)
+        adot_max_servers: 10_000,               # per-server state entries (LRU)
+        # A blocklist / allowlist file over this many bytes fails to load: at
+        # startup the resolver does not start, on a reload the previous policy
+        # stays (Phase 6 spec F-4). Large public lists are a few MiB.
+        policy_max_file_bytes: 67_108_864       # 64 MiB
       ).freeze
     end
   end

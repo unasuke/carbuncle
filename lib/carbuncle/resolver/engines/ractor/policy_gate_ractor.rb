@@ -38,10 +38,11 @@ module Carbuncle
           #   pre-Phase-3 behavior (re-broadcast the current snapshot, no reload).
           # @param reload_allowlist [Hash, nil]
           # @param reload_block_mode [Symbol, nil]
-          def self.spawn(initial_snapshot:, refresh_interval: 86400, reload_sources: nil, reload_allowlist: nil, reload_block_mode: nil)
+          # @param max_file_bytes [Integer, nil] limits.policy_max_file_bytes (F-4)
+          def self.spawn(initial_snapshot:, refresh_interval: 86400, reload_sources: nil, reload_allowlist: nil, reload_block_mode: nil, max_file_bytes: nil)
             reload_sources = ::Ractor.make_shareable(reload_sources) if reload_sources
             reload_allowlist = ::Ractor.make_shareable(reload_allowlist) if reload_allowlist
-            ::Ractor.new(initial_snapshot, refresh_interval, reload_sources, reload_allowlist, reload_block_mode, name: "policy_gate") do |snap, interval, rsources, rallowlist, rblock_mode|
+            ::Ractor.new(initial_snapshot, refresh_interval, reload_sources, reload_allowlist, reload_block_mode, max_file_bytes, name: "policy_gate") do |snap, interval, rsources, rallowlist, rblock_mode, max_bytes|
               current = snap
               iterators = []
               ticker_thread = nil
@@ -82,7 +83,8 @@ module Carbuncle
                   # re-broadcasting the current snapshot.
                   if rsources
                     current = Carbuncle::Resolver::Shared::PolicyRefresh.reload(
-                      sources: rsources, allowlist: rallowlist, block_mode: rblock_mode, prior: current
+                      sources: rsources, allowlist: rallowlist, block_mode: rblock_mode, prior: current,
+                      max_file_bytes: max_bytes
                     )
                   end
                   iterators.each { |r| r << [:snapshot, current] }

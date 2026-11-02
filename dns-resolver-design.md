@@ -1785,6 +1785,8 @@ coalescing のメカニズムは Ractor (中央 Ractor) と Fiber (`Async::Condi
 
 **スコープ外 (Phase 4+ へ送る)**: URL からの取得 (`Pure::Policy::Fetcher` / `FetchCache` / ETag / If-None-Match) と Config の URL ソース対応。§8.3.1 の HTTP コンディショナル取得部分は Phase 4+ で満たす。
 
+**2026-11-02 訂正**: FiberEngine の「専用 Thread」は実装されておらず、`reload_policy` は呼ばれた fiber の上、つまりリアクタの上で読み込みとパースをしていた。数十 MB のリストならその間すべてのクエリが止まった。ファイルサイズの上限も無く、書き込み途中のファイルや巨大なファイルをそのまま読んだ (Phase 6 spec R-39)。`reload_policy` は読み込みとパースを `Thread` で行い、fiber はその `#value` を待つようにした (fiber scheduler はこの待ちでリアクタを止めない。GVL は共有するのでパース中は遅くなるが止まらない)。差し替えだけがリアクタで起きる。1 ファイルの上限を limits `policy_max_file_bytes` (既定 64 MiB) にし、超えたら `Pure::Policy::SourceTooLarge` で読み込み全体を失敗させる (起動時は起動しない、再読込では前の snapshot を残して `policy.reload_failed`)。書き込み途中のファイルを読ませない運用 (一時ファイルに書いて `rename`) は `docs/operations.md` に書いた。件数の急減を検出するガードは入れない (Phase 6 spec F-4)。RactorEngine は PolicyGate Ractor の中で読むので、上限だけを渡す。
+
 **関連**: §8.3.1、Phase 3 spec §6.11、`lib/carbuncle/resolver/shared/policy_refresh.rb`、`test/shared/test_policy_refresh.rb`
 
 ---

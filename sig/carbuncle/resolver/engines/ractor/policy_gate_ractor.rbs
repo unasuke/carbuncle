@@ -8,7 +8,8 @@ module Carbuncle
             ?refresh_interval: Integer,
             ?reload_sources: Array[Hash[Symbol, untyped]]?,
             ?reload_allowlist: Hash[Symbol, untyped]?,
-            ?reload_block_mode: Symbol?
+            ?reload_block_mode: Symbol?,
+            ?max_file_bytes: Integer?
           ) -> ::Ractor
         end
       end

@@ -44,6 +44,7 @@ module Carbuncle
         attr_reader adot_max_concurrent_probes: Integer
         attr_reader adot_probe_queue_max: Integer
         attr_reader adot_max_servers: Integer
+        attr_reader policy_max_file_bytes: Integer
 
         def self.new: (
           max_depth: Integer,
@@ -87,7 +88,8 @@ module Carbuncle
           adot_max_sessions: Integer,
           adot_max_concurrent_probes: Integer,
           adot_probe_queue_max: Integer,
-          adot_max_servers: Integer
+          adot_max_servers: Integer,
+          policy_max_file_bytes: Integer
         ) -> Limits
       end
 

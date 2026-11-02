@@ -7,7 +7,8 @@ module Carbuncle
           allowlist: Hash[Symbol, untyped]?,
           block_mode: Symbol,
           prior: Carbuncle::Resolver::Pure::Policy::Snapshot,
-          ?logger: untyped
+          ?logger: untyped,
+          ?max_file_bytes: Integer?
         ) -> Carbuncle::Resolver::Pure::Policy::Snapshot
       end
     end

@@ -17,6 +17,9 @@ module Carbuncle
 
         DEFAULT_BLOCK_MODE = :nxdomain
 
+        # A blocklist / allowlist file larger than policy_max_file_bytes.
+        class SourceTooLarge < StandardError; end
+
         BLOCK_DECISION = {
           nxdomain: :block_nxdomain,
           null: :block_null,
@@ -28,8 +31,10 @@ module Carbuncle
         # @param allowlist [{path: String}, nil]
         # @param block_mode [Symbol]
         # @param logger [Shared::JsonLogger, nil]
+        # @param max_file_bytes [Integer, nil] a larger file fails the whole
+        #   load with SourceTooLarge (limits.policy_max_file_bytes, F-4)
         # @return [Snapshot]
-        def self.load(sources:, allowlist:, block_mode:, logger: nil)
+        def self.load(sources:, allowlist:, block_mode:, logger: nil, max_file_bytes: nil)
           raise ArgumentError, "unknown block_mode: #{block_mode}" unless BLOCK_MODES.include?(block_mode)
 
           exact = {}
@@ -38,7 +43,7 @@ module Carbuncle
           allow_suffix = {}
 
           sources.each do |src|
-            text = File.binread(src[:path])
+            text = read_source(src[:path], max_file_bytes)
             case src[:type]
             when :hosts
               Loader.parse_hosts(text).each { |d| exact[d] = true }
@@ -54,7 +59,7 @@ module Carbuncle
           end
 
           if allowlist
-            text = File.binread(allowlist[:path])
+            text = read_source(allowlist[:path], max_file_bytes)
             Loader.parse_plain(text).each { |d| allow_exact[d] = true }
           end
 
@@ -66,6 +71,17 @@ module Carbuncle
             version: 1,
             block_mode: block_mode
           )
+        end
+
+        # Read at most max_file_bytes + 1 bytes, so an oversized file (or one
+        # still growing) is caught without reading all of it.
+        def self.read_source(path, max_file_bytes)
+          return File.binread(path) if max_file_bytes.nil?
+          text = File.open(path, "rb") { |f| f.read(max_file_bytes + 1) } || "".b
+          if text.bytesize > max_file_bytes
+            raise SourceTooLarge, "#{path} is over policy_max_file_bytes (#{max_file_bytes})"
+          end
+          text
         end
 
         # Build a Snapshot directly from in-memory rule arrays (test helper / non-file path).
