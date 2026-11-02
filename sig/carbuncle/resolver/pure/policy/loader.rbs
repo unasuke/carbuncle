@@ -5,9 +5,11 @@ module Carbuncle
         module Loader
           BOM: String
 
-          def self?.parse_hosts: (String) -> Array[String]
-          def self?.parse_adblock: (String, ?logger: Shared::JsonLogger?) -> {block: Array[String], allow: Array[String]}
-          def self?.parse_plain: (String) -> Array[String]
+          def self?.parse_hosts: (String, ?suffix: Array[String]?, ?stats: Hash[Symbol, Integer]?) -> Array[String]
+          def self?.parse_adblock: (String, ?logger: Shared::JsonLogger?, ?stats: Hash[Symbol, Integer]?) -> {block: Array[String], allow: Array[String]}
+          def self?.parse_plain: (String, ?suffix: Array[String]?, ?stats: Hash[Symbol, Integer]?) -> Array[String]
+          def self?.collect: (String, Array[String], Array[String]?, Hash[Symbol, Integer]?) -> untyped
+          def self?.count_dropped: (String, Hash[Symbol, Integer]?) -> void
           def self?.normalize_domain: (String?) -> String?
           def self?.each_line: (String) { (String) -> void } -> void
                               | (String) -> Enumerator[String, void]

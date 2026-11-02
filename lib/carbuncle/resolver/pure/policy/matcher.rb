@@ -44,23 +44,31 @@ module Carbuncle
 
           sources.each do |src|
             text = read_source(src[:path], max_file_bytes)
+            stats = {non_ascii: 0, invalid: 0}
+            wild = []
             case src[:type]
             when :hosts
-              Loader.parse_hosts(text).each { |d| exact[d] = true }
+              Loader.parse_hosts(text, suffix: wild, stats: stats).each { |d| exact[d] = true }
             when :plain
-              Loader.parse_plain(text).each { |d| exact[d] = true }
+              Loader.parse_plain(text, suffix: wild, stats: stats).each { |d| exact[d] = true }
             when :adblock
-              parsed = Loader.parse_adblock(text, logger: logger)
+              parsed = Loader.parse_adblock(text, logger: logger, stats: stats)
               parsed[:block].each { |d| suffix_insert!(suffix, d) }
               parsed[:allow].each { |d| suffix_insert!(allow_suffix, d) }
             else
               raise ArgumentError, "unknown source type: #{src[:type]}"
             end
+            wild.each { |d| suffix_insert!(suffix, d) }
+            warn_skipped(logger, src[:path], stats)
           end
 
           if allowlist
             text = read_source(allowlist[:path], max_file_bytes)
-            Loader.parse_plain(text).each { |d| allow_exact[d] = true }
+            stats = {non_ascii: 0, invalid: 0}
+            wild = []
+            Loader.parse_plain(text, suffix: wild, stats: stats).each { |d| allow_exact[d] = true }
+            wild.each { |d| suffix_insert!(allow_suffix, d) }
+            warn_skipped(logger, allowlist[:path], stats)
           end
 
           Snapshot.new(
@@ -71,6 +79,13 @@ module Carbuncle
             version: 1,
             block_mode: block_mode
           )
+        end
+
+        # Phase 6 spec F-5 (R-40): one warn per source and load, only when
+        # something was dropped.
+        def self.warn_skipped(logger, path, stats)
+          return if stats.values.sum.zero?
+          logger&.warn("policy.lines_skipped", path: path, non_ascii: stats[:non_ascii], invalid: stats[:invalid])
         end
 
         # Read at most max_file_bytes + 1 bytes, so an oversized file (or one

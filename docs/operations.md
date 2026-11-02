@@ -252,6 +252,10 @@ control:
   (`type` は `hosts` / `adblock` / `plain`)、または plain リストへのパス文字列。
   不正な `type` や存在しない `path` は起動時に検証エラーで fail-fast する。`--blocklist`
   フラグを併用した場合は YAML 側を完全に置き換える (上書き)。
+- hosts / plain / allowlist の `*.example.com` は `example.com` とその配下すべてに一致する
+  (adblock の `||example.com^` と同じ)。Unicode 表記の IDN や不正な行は読み飛ばされ、
+  読み込みごとに `policy.lines_skipped` (warn) が件数を出す。IDN は Punycode
+  (`xn--...`) で書く。
 - ブロックリスト / allowlist は 1 ファイル 64 MiB まで (`limits.policy_max_file_bytes`)。
   超えると起動しない。再読込 (`refresh_interval` または `reload_policy`) では前の
   ポリシーのまま `policy.reload_failed` を warn する。
