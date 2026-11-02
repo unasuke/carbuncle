@@ -38,6 +38,11 @@ module Carbuncle
             @lru.put(key, entry)
           end
 
+          # Drop an entry (a cached answer that validated bogus, Phase 6 B-5).
+          def delete(key)
+            @lru.delete(key)
+          end
+
           def closest_delegation(qname:, qclass:, now:)
             Carbuncle::Resolver::Pure::Cache.closest_delegation(@lru, qname: qname, qclass: qclass, now: now)
           end

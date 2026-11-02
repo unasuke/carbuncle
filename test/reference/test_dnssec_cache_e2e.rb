@@ -57,4 +57,29 @@ class TestDnssecCacheE2E < Minitest::Test
     assert_equal @fixture.signed_ip, a.addr.to_s
     assert_equal count_after_miss, @driver.upstream_count, "no extra upstream query — pure cache hit"
   end
+
+  # Phase 6 spec B-5 (R-11, R-13): the answer is cached after validation,
+  # carrying its verdict, with the TTL capped by the RRSIG.
+  def test_entry_is_stored_with_its_verdict_and_a_capped_ttl
+    @driver.resolve(query("signed.example."), qname_minimization: false)
+    key = Carbuncle::Resolver::Pure::Cache::Key.new(name_lc: "signed.example.", qtype: W::TYPE[:A], qclass: W::CLASS_IN)
+    entry = @driver.instance_variable_get(:@cache).get(key)
+    refute_nil entry
+    assert_equal :secure, entry.dnssec_state
+    rrsig = entry.rrsig.find { |rr| rr.is_a?(D::RRSIG) }
+    assert_operator entry.ttl, :<=, rrsig.original_ttl
+  end
+
+  def test_tampered_answer_is_not_cached
+    # Rewrite the A record behind its (now stale) RRSIG, as an attacker would.
+    # The stub's serving threads hold the zone, so edit its records in place.
+    example = @fixture.stub.instance_variable_get(:@zones).find { |z| z.name == "example." }
+    example.records.map! do |rr|
+      (rr.is_a?(W::RR::A) && rr.name == "signed.example.") ? rr.with(addr: IPAddr.new("198.51.100.66").freeze) : rr
+    end
+    r = @driver.resolve(query("signed.example."), qname_minimization: false)
+    assert_equal W::RCODE[:servfail], r.header.rcode
+    key = Carbuncle::Resolver::Pure::Cache::Key.new(name_lc: "signed.example.", qtype: W::TYPE[:A], qclass: W::CLASS_IN)
+    assert_nil @driver.instance_variable_get(:@cache).get(key), "bogus answers never enter the cache"
+  end
 end

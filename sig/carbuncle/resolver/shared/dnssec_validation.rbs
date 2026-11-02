@@ -7,7 +7,9 @@ module Carbuncle
           attr_reader ad: Integer
           attr_reader ede_options: Array[untyped]
           attr_reader servfail: bool
-          def self.new: (dnssec_state: Symbol, ad: Integer, ede_options: Array[untyped], servfail: bool) -> Result
+          attr_reader reason: Symbol?
+          def self.new: (dnssec_state: Symbol, ad: Integer, ede_options: Array[untyped], servfail: bool, ?reason: Symbol?) -> Result
+          def initialize: (dnssec_state: Symbol, ad: Integer, ede_options: Array[untyped], servfail: bool, ?reason: Symbol?) -> void
           def servfail?: () -> bool
         end
 
@@ -17,6 +19,7 @@ module Carbuncle
 
         def self?.validate: (response: untyped, client_query: untyped, trust_anchors: untyped, now: untyped, limits: untyped, resolve_message: untyped, verify: untyped) -> Result
         def self?.apply: (untyped, untyped, Result) -> untyped
+        def self?.cached_result: (Symbol, untyped) -> Result
         def self?.check_anchor: (resolve_message: untyped, verify: untyped, trust_anchors: untyped, now: Integer, limits: untyped) -> [ Symbol, Hash[Symbol, untyped] ]
         def self?.anchor_key_tags: (untyped) -> Array[Integer]
         def self?.anchor_probe_query: () -> untyped

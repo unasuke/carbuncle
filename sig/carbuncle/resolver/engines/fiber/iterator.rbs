@@ -11,7 +11,9 @@ module Carbuncle
 
           private
           def dnssec_callables: (Integer now, Float deadline) -> [ untyped, untyped ]
-          def run_state_machine: (untyped query, ?dnssec: bool, ?qname_minimization: bool, ?deadline: Float?) -> [ untyped, Hash[Symbol, untyped] ]
+          def store_validated: (untyped query, untyped response, untyped result, Hash[Symbol, untyped] ext_meta, Integer wall_now) -> void
+          def bad_cache_hit: (untyped query) -> untyped
+          def run_state_machine: (untyped query, ?dnssec: bool, ?qname_minimization: bool, ?deadline: Float?, ?defer_cache: bool) -> [ untyped, Hash[Symbol, untyped] ]
           def unwrap_addr: (untyped addr) -> Array[untyped]
           def udp_send_recv: (untyped addr, String packet, Integer timeout_ms) -> String?
           def tcp_send_recv: (untyped addr, String packet, Integer timeout_ms) -> String?

@@ -1858,6 +1858,8 @@ coalescing のメカニズムは Ractor (中央 Ractor) と Fiber (`Async::Condi
 
 **決定**: `dnssec.trust_anchor` 設定時は**メイン解決・検証 fetch とも全上流クエリで DO=1** を立てる (RRSIG/NSEC/DNSKEY を持ち帰らせる)。DO に関係なく**常に検証**し、`bogus` は誰に対しても **SERVFAIL** (非-DO クライアントも保護、fail closed)。**AD** は `secure` かつクライアントクエリの DO=1 または AD=1 のときのみ立てる。**CD=1** なら検証をスキップして素通し (`dnssec_state=indeterminate`・AD なし)。`secure` のみ cache し、`bogus`/`indeterminate` は cache しない。
 
+**2026-11-02 訂正**: 「`secure` のみ cache し、`bogus`/`indeterminate` は cache しない」は実装されていなかった。状態機械の `:done` で検証より前に `dnssec_state: :indeterminate` のまま回答キャッシュに書き、ヒットのたびに検証し直していた (ADR-043)。改竄データが insecure で通る穴 (ADR-067) と組み合わさると、TTL のあいだ改竄データが配られた。ADR-069 で、検証の後に判定結果付きで書くように改め、方針も「secure と認証済み insecure を cache し、bogus は 60 秒の bad cache (FiberEngine)」に変えた。
+
 **関連**: §4.5、§9.3.6、`lib/carbuncle/resolver/pure/dnssec/response.rb`、`lib/carbuncle/resolver/pure/iterative/state_machine.rb`
 
 ---
@@ -2297,6 +2299,20 @@ sudo journalctl -u carbuncle-resolver --since "-7d" -o cat \
 - 否定応答のキャッシュは CNAME 鎖とその RRSIG を保存し、ヒットで鎖ごと返す (Phase 6 spec R-17 (b) を前倒し)。そうしないと、ヒットした応答の否認を元の qname について確かめることになる。
 
 **関連**: ADR-043 (訂正)、ADR-067、Phase 6 spec B-3、`pure/iterative/state_machine.rb`、`shared/dnssec_validation.rb`、`shared/cache_write.rb`。
+
+### ADR-069: 検証の後でキャッシュする (判定結果・TTL の上限・bad cache)
+
+**背景**: ADR-040 は「secure のみ cache」としたが、実装は状態機械の `:done` (検証の前) で `:indeterminate` のまま回答キャッシュに書き、ADR-043 の「hit 毎に再検証」で正しさを保っていた。キャッシュの TTL はワイヤの TTL を `positive_max_ttl` で切るだけで、RRSIG の Original TTL や有効期限で頭打ちにしていなかった (RFC 4035 §5.3.3。署名者が 60 秒で署名したものを攻撃者が TTL 86400 で再生すると、その間残る)。設計レビュー (Phase 6 spec R-11 / R-13) で指摘された。
+
+**決定**:
+- **検証の後に書く**: DNSSEC 有効時、クライアントの質問のキャッシュミスを解決したリーダーは、その場で書かず coalescing の枠 (`:deferred_key`) を開けたまま返し、`finalize_dnssec` が検証の後に書く (3 エンジンとも。Fiber は `Cache#resolve` / `#fail`、Ractor は `[:put]` / `[:iterate_failed]`、SyncDriver は `@cache.put`)。待っている fiber は検証済みのエントリを受け取る。例外で抜けても枠は必ず閉じる。
+- **判定結果を持つ**: `secure` / `insecure` はその `dnssec_state` で書き、**ヒット時は検証し直さない** (`DnssecValidation.cached_result`)。ADR-043 の「hit 毎に再検証」を置き換える。`bogus` と時間切れ (ADR-067 の R-44) は書かない。
+- **TTL の上限**: 判定結果付きのエントリの TTL は、受信 TTL、上限 (`positive_max_ttl` / 否定は SOA と `negative_max_ttl`)、エントリが持つすべての RRSIG の Original TTL と有効期限までの残り秒数の最小値 (`CacheWrite.rrsig_capped_ttl`)。
+- **`:indeterminate` のエントリ**: DS / DNSKEY の副解決は検証前の結果をそのまま書く (Chain が自分で検証する)。CD=1 の答えも検証していないので `:indeterminate` で書く (spec は「書かない」としていたが、coalescing の待ち手を失敗させずに済み、後の CD=0 のヒットが必ず検証するので安全なのでこちらを採った)。クライアントの CD=0 のクエリがこれにヒットしたら、その場で検証し、`secure` / `insecure` ならその状態で書き戻す。
+- **bad cache (FiberEngine のみ)**: `bogus` の質問を 60 秒覚える (`Pure::DNSSEC::BadCache`、RFC 4035 §4.7、容量 10,000 の LRU)。ヒットしたら上流に行かず、覚えた EDE 付きの SERVFAIL を返す (`meta[:cache] = "bad"`)。CD=1 は見ない。`flush_cache` と trust anchor の再読込で空にする。応答はあっても無くても同じなので、Ractor と SyncDriver は持たない。
+- **ヒットした答えを書き直さない**: 以前は `:done` でヒットした答えも書き直していた (判定結果が消える) ので、リーダーのミスだけが書く。
+
+**関連**: ADR-040 (訂正)、ADR-043、ADR-067 / ADR-068、Phase 6 spec B-5、`shared/cache_write.rb`、`shared/dnssec_validation.rb`、各エンジンの iterator / `sync_driver.rb`、`pure/dnssec/bad_cache.rb`。
 
 ### ADR-073: 既定エンジンを fiber にする
 

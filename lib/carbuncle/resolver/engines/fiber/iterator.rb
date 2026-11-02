@@ -82,6 +82,17 @@ module Carbuncle
               return [W.encode(local), meta]
             end
 
+            # Phase 6 spec B-5 (RFC 4035 §4.7): a question that validated bogus
+            # in the last BadCache::TTL_SEC gets the same SERVFAIL + EDE without
+            # resolving again. CD=1 asked us not to validate, so it passes.
+            if (bad = bad_cache_hit(query))
+              @engine.incr(:queries_servfail)
+              meta[:cache] = "bad"
+              meta[:dnssec_state] = "bogus"
+              meta[:rcode] = W::RCODE[:servfail]
+              return [W.encode(I.response_skeleton(query, rcode: W::RCODE[:servfail], edns_options: bad.ede)), meta]
+            end
+
             if @engine.dnssec_enabled? && (synth = aggressive_consult(query))
               meta[:cache] = "aggressive"
               meta[:dnssec_state] = "secure"
@@ -89,22 +100,71 @@ module Carbuncle
               return [W.encode(synth), meta]
             end
 
+            # With DNSSEC on, the leader of a cache miss writes the answer only
+            # after validating it (Phase 6 spec B-5): the run returns the
+            # coalescing slot as :deferred_key and finalize_dnssec settles it.
+            defer = @engine.dnssec_enabled?
             response, ext_meta = if @engine.forwarding?
-              run_forwarder(query)
+              run_forwarder(query, defer_cache: defer)
             else
-              run_state_machine(query, dnssec: @engine.dnssec_enabled?, deadline: deadline)
+              run_state_machine(query, dnssec: @engine.dnssec_enabled?, deadline: deadline, defer_cache: defer)
             end
-            meta.merge!(ext_meta) if ext_meta.is_a?(Hash)
-            if @engine.dnssec_enabled?
-              response, dnssec_state = finalize_dnssec(query, response, deadline)
-              meta[:dnssec_state] = dnssec_state.to_s if dnssec_state
+            ext_meta = {} unless ext_meta.is_a?(Hash)
+            begin
+              if @engine.dnssec_enabled?
+                response, dnssec_state = finalize_dnssec(query, response, deadline, ext_meta)
+                meta[:dnssec_state] = dnssec_state.to_s if dnssec_state
+              end
+            ensure
+              # No-op once finalize_dnssec resolved it; otherwise wake waiters.
+              @engine.cache.fail(ext_meta[:deferred_key]) if ext_meta[:deferred_key]
             end
+            meta.merge!(ext_meta.except(:deferred_key, :hit_state))
             meta[:rcode] = response.header.rcode if response.respond_to?(:header)
             [W.encode(response), meta]
           rescue => e
             @engine.telemetry_event(:error, "iterator.unexpected_error", {error_class: e.class.name, message: e.message})
             response = I.fail_response_for_query(query, :servfail)
             [W.encode(response), {decision: "refused", cache: "miss", dnssec_state: nil, upstream: nil, rcode: response.header.rcode}]
+          end
+
+          # Phase 6 spec B-5 / ADR-069: write the answer cache after validation.
+          #   - leader of a miss: secure / insecure are stored with their state;
+          #     CD=1 (not validated) as :indeterminate, which a later CD=0 hit
+          #     validates; bogus and timeouts are not stored
+          #   - an :indeterminate hit that validated: write the verdict back
+          #   - bogus: drop any cached copy and remember it in the bad cache
+          def store_validated(query, response, result, ext_meta, wall_now)
+            q = query.questions.first
+            cache = @engine.cache
+            key = C::Key.new(name_lc: q.qname.downcase, qtype: q.qtype, qclass: q.qclass)
+            state = result.dnssec_state
+            verdict = (state == :secure || state == :insecure)
+            limits = @engine.limits
+            if (deferred = ext_meta[:deferred_key])
+              entry =
+                if query.header.cd == 1
+                  CW.answer_entry(question: q, response: response, limits: limits, now: monotonic)
+                elsif verdict
+                  CW.answer_entry(question: q, response: response, limits: limits, now: monotonic,
+                    dnssec_state: state, wall_now: wall_now)
+                end
+              entry ? cache.resolve(deferred, entry) : cache.fail(deferred)
+            elsif ext_meta[:hit_state] == :indeterminate && query.header.cd == 0 && verdict
+              entry = CW.answer_entry(question: q, response: response, limits: limits, now: monotonic,
+                dnssec_state: state, wall_now: wall_now)
+              cache.store(key, entry) if entry
+            end
+            return unless state == :bogus
+            cache.delete(key)
+            @engine.bad_cache&.insert(key, reason: result.reason, ede: result.ede_options, now: monotonic)
+          end
+
+          def bad_cache_hit(query)
+            return nil if query.header.cd == 1 || @engine.bad_cache.nil?
+            q = query.questions.first
+            return nil if q.nil?
+            @engine.bad_cache.lookup(C::Key.new(name_lc: q.qname.downcase, qtype: q.qtype, qclass: q.qclass), now: monotonic)
           end
 
           # Phase 6 spec A-1 / ADR-066: does the trust anchor still validate the
@@ -125,17 +185,27 @@ module Carbuncle
           # closed on bogus, set AD on secure. Sub-resolutions (DS/DNSKEY) carry
           # DO=1 and never re-enter this pass; crypto runs synchronously in-fiber.
           # @return [Array(Wire::Message, Symbol)] (response, dnssec_state)
-          def finalize_dnssec(query, response, deadline)
+          def finalize_dnssec(query, response, deadline, ext_meta = {})
             rcode = response.header.rcode
             return [response, nil] unless rcode == W::RCODE[:noerror] || rcode == W::RCODE[:nxdomain]
             now = Process.clock_gettime(Process::CLOCK_REALTIME).to_i
             limits = @engine.limits
             dv = Carbuncle::Resolver::Shared::DnssecValidation
-            resolve_message, verify = dnssec_callables(now, deadline)
-            result = dv.validate(
-              response: response, client_query: query, trust_anchors: @engine.trust_anchors,
-              now: now, limits: limits, resolve_message: resolve_message, verify: verify
-            )
+            hit_state = ext_meta[:hit_state]
+            cd = query.header.cd == 1
+            result =
+              if !cd && (hit_state == :secure || hit_state == :insecure)
+                # Stored already validated (B-5): trust the verdict, its TTL is
+                # capped by the RRSIGs.
+                dv.cached_result(hit_state, query)
+              else
+                resolve_message, verify = dnssec_callables(now, deadline)
+                dv.validate(
+                  response: response, client_query: query, trust_anchors: @engine.trust_anchors,
+                  now: now, limits: limits, resolve_message: resolve_message, verify: verify
+                )
+              end
+            store_validated(query, response, result, ext_meta, now)
             if result.dnssec_state == :secure && (rcode == W::RCODE[:nxdomain] || negative_noerror?(response))
               dv.aggressive_insert(@engine.aggressive_cache, response, monotonic, limits)
             end
@@ -187,7 +257,10 @@ module Carbuncle
               answers: [].freeze, authority: [].freeze, additional: [].freeze, edns: nil)
           end
 
-          def run_state_machine(query, dnssec: false, qname_minimization: true, deadline: nil)
+          # @param defer_cache [Boolean] leave the client key's coalescing slot
+          #   open and return it as meta[:deferred_key] instead of caching the
+          #   answer (the caller validates first, Phase 6 spec B-5)
+          def run_state_machine(query, dnssec: false, qname_minimization: true, deadline: nil, defer_cache: false)
             limits = @engine.limits
             state = I.initial(
               query: query, limits: limits, root_hints: @engine.root_hints, qname_minimization: qname_minimization, dnssec: dnssec
@@ -198,6 +271,7 @@ module Carbuncle
             succeeded = false
             cache_outcome = "miss"
             upstream_addr = nil
+            hit_state = nil
 
             begin
               loop do
@@ -223,12 +297,14 @@ module Carbuncle
                   when :hit
                     @engine.incr(:cache_hits)
                     cache_outcome = "hit"
+                    hit_state = result[1].dnssec_state
                     state = I.apply_cache_hit(state, result[1], now)
                   when :wait
                     drained = result[1].wait
                     if drained.first == :resolved
                       @engine.incr(:cache_hits)
                       cache_outcome = "coalesced"
+                      hit_state = drained[1].dnssec_state
                       state = I.apply_cache_hit(state, drained[1], now)
                     else
                       @engine.incr(:queries_servfail)
@@ -265,9 +341,14 @@ module Carbuncle
                   state = I.apply_response(state, bytes, addr)
                 when :done
                   succeeded = true
-                  entry = CW.answer_entry(question: query.questions.first, response: action[1], limits: limits, now: monotonic)
-                  cache.resolve(key, entry)
-                  return [action[1], {cache: cache_outcome, upstream: upstream_addr}]
+                  # Only the leader of a miss owns the key; a hit is already
+                  # cached (re-putting it would also forget its dnssec_state).
+                  if cache_outcome == "miss"
+                    return [action[1], {cache: cache_outcome, upstream: upstream_addr, deferred_key: key}] if defer_cache
+                    entry = CW.answer_entry(question: query.questions.first, response: action[1], limits: limits, now: monotonic)
+                    cache.resolve(key, entry)
+                  end
+                  return [action[1], {cache: cache_outcome, upstream: upstream_addr, hit_state: hit_state}]
                 when :fail
                   @engine.incr(:queries_servfail) if action[1] == :servfail
                   return [I.fail_response(state, action[1]), {cache: cache_outcome, upstream: upstream_addr}]
@@ -287,7 +368,7 @@ module Carbuncle
           # forwards on a miss via ForwarderPool over the pooled DoT transport,
           # relays + caches the answer. Returns [response, {cache:, upstream:}]
           # — the same contract as run_state_machine.
-          def run_forwarder(query)
+          def run_forwarder(query, defer_cache: false)
             q = query.questions.first
             key = C::Key.new(name_lc: q.qname.downcase, qtype: q.qtype, qclass: q.qclass)
             cache = @engine.cache
@@ -295,12 +376,12 @@ module Carbuncle
             case result.first
             when :hit
               @engine.incr(:cache_hits)
-              return [FWD.response_from_entry(query, result[1], monotonic), {cache: "hit", upstream: nil}]
+              return [FWD.response_from_entry(query, result[1], monotonic), {cache: "hit", upstream: nil, hit_state: result[1].dnssec_state}]
             when :wait
               drained = result[1].wait
               if drained.first == :resolved
                 @engine.incr(:cache_hits)
-                return [FWD.response_from_entry(query, drained[1], monotonic), {cache: "coalesced", upstream: nil}]
+                return [FWD.response_from_entry(query, drained[1], monotonic), {cache: "coalesced", upstream: nil, hit_state: drained[1].dnssec_state}]
               end
               @engine.incr(:queries_servfail)
               return [I.fail_response_for_query(query, :servfail), {cache: "miss", upstream: nil}]
@@ -324,9 +405,10 @@ module Carbuncle
               @engine.incr(:queries_forwarded)
               forward_query_event(query, fwd)
               relayed = FWD.relay_response(msg, query)
+              succeeded = true
+              return [relayed, {cache: "miss", upstream: upstream_addr, deferred_key: key}] if defer_cache
               entry = CW.answer_entry(question: q, response: relayed, limits: @engine.limits, now: monotonic)
               cache.resolve(key, entry)
-              succeeded = true
               [relayed, {cache: "miss", upstream: upstream_addr}]
             ensure
               cache.fail(key) unless succeeded

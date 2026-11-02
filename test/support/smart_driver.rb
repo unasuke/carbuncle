@@ -216,8 +216,9 @@ module SmartDriverHarness
 
     private
 
-    def run_state_machine(state, deadline: nil)
+    def run_state_machine(state, deadline: nil, defer_cache: false)
       deadline ||= monotonic + (@limits.total_resolve_timeout_ms / 1000.0)
+      client_hit = nil
       loop do
         if monotonic > deadline
           return Carbuncle::Resolver::Pure::Iterative.fail_response(state, :servfail)
@@ -226,6 +227,7 @@ module SmartDriverHarness
         case action.first
         when :cache_lookup
           entry = @cache.get(action[1], now: monotonic)
+          client_hit = entry unless action[2]
           state = Carbuncle::Resolver::Pure::Iterative.apply_cache_hit(state, entry, monotonic)
         when :delegation_lookup
           deleg = Carbuncle::Resolver::Pure::Cache.closest_delegation(
@@ -249,7 +251,7 @@ module SmartDriverHarness
           bytes = udp_send_recv_to_port(addr, port, packet, @limits.upstream_timeout_ms)
           state = Carbuncle::Resolver::Pure::Iterative.apply_response(state, bytes, addr)
         when :done
-          send :cache_put_from, state, action[1]
+          send :finish_resolution, state, action[1], client_hit, defer_cache
           return action[1]
         when :fail
           return Carbuncle::Resolver::Pure::Iterative.fail_response(state, action[1])
@@ -351,8 +353,9 @@ module SmartDriverHarness
 
     private
 
-    def run_state_machine(state, deadline: nil)
+    def run_state_machine(state, deadline: nil, defer_cache: false)
       deadline ||= monotonic + (@limits.total_resolve_timeout_ms / 1000.0)
+      client_hit = nil
       loop do
         if monotonic > deadline
           return Carbuncle::Resolver::Pure::Iterative.fail_response(state, :servfail)
@@ -361,6 +364,7 @@ module SmartDriverHarness
         case action.first
         when :cache_lookup
           entry = @cache.get(action[1], now: monotonic)
+          client_hit = entry unless action[2]
           state = Carbuncle::Resolver::Pure::Iterative.apply_cache_hit(state, entry, monotonic)
         when :delegation_lookup
           deleg = Carbuncle::Resolver::Pure::Cache.closest_delegation(
@@ -390,7 +394,7 @@ module SmartDriverHarness
           end
           state = Carbuncle::Resolver::Pure::Iterative.apply_response(state, bytes, addr)
         when :done
-          send :cache_put_from, state, action[1]
+          send :finish_resolution, state, action[1], client_hit, defer_cache
           return action[1]
         when :fail
           return Carbuncle::Resolver::Pure::Iterative.fail_response(state, action[1])

@@ -151,6 +151,7 @@ module Carbuncle
 
           def flush_cache
             @cache&.flush!
+            @bad_cache&.clear
           end
 
           # --- accessors used by listener / iterator / control plane ------
@@ -200,6 +201,12 @@ module Carbuncle
             upstream = @config.respond_to?(:upstream) ? @config.upstream : nil
             adot = upstream.respond_to?(:adot) ? upstream.adot : nil
             (adot&.enabled? && !upstream.forwarding?) ? adot : nil
+          end
+
+          # Phase 6 spec B-5: the RFC 4035 §4.7 BAD cache; nil when DNSSEC off.
+          def bad_cache
+            return nil unless dnssec_enabled?
+            @bad_cache ||= Carbuncle::Resolver::Pure::DNSSEC::BadCache.new
           end
 
           # RFC 8198 aggressive negative cache (Phase 4); nil when DNSSEC off.
@@ -402,6 +409,8 @@ module Carbuncle
             anchors = Carbuncle::Resolver::Pure::DNSSEC::TrustAnchor.load_file(path)
             raise ArgumentError, "no DNSKEY/DS records found" if anchors.empty?
             @trust_anchors = anchors
+            # Answers judged bogus under the old anchors must be re-judged.
+            @bad_cache&.clear
             log(:info, "dnssec.anchor_reloaded", path: path,
               anchor_key_tags: Carbuncle::Resolver::Shared::DnssecValidation.anchor_key_tags(anchors))
             true

@@ -31,6 +31,7 @@ module Carbuncle
           @anchor_checked_at: Integer?
           @anchor_reload_requested: bool
           @trust_anchors: untyped
+          @bad_cache: Carbuncle::Resolver::Pure::DNSSEC::BadCache?
 
           def initialize: (untyped config, ?adot_port_for: (^(untyped) -> Integer?)?, ?anchor_check_interval: Numeric) -> void
           def adot_config: () -> Carbuncle::Resolver::Shared::Config::Adot?
@@ -40,6 +41,7 @@ module Carbuncle
           def request_anchor_reload: () -> void
           def reload_policy: () -> void
           def flush_cache: () -> void
+          def bad_cache: () -> Carbuncle::Resolver::Pure::DNSSEC::BadCache?
           def stopped?: () -> bool
           def limits: () -> Carbuncle::Resolver::Shared::Limits
           def root_hints: () -> Array[untyped]

@@ -97,17 +97,20 @@ module Carbuncle
           # One deadline for the whole query, DNSSEC sub-resolutions included
           # (Phase 6 spec R-44).
           deadline = monotonic + (@limits.total_resolve_timeout_ms / 1000.0)
+          # With DNSSEC on, a miss is cached only after validation (Phase 6
+          # spec B-5): the run reports whether it hit and defers the write.
+          @run_outcome = {hit_state: nil, deferred: false}
           response =
             if forwarding?
-              run_forwarder(query)
+              run_forwarder(query, defer_cache: dnssec_enabled?)
             else
               run_state_machine(Pure::Iterative.initial(
                 query: query, limits: @limits, root_hints: @root_hints,
                 qname_minimization: qname_minimization, dnssec: dnssec_enabled?
-              ), deadline: deadline)
+              ), deadline: deadline, defer_cache: dnssec_enabled?)
             end
           return response unless dnssec_enabled?
-          finalize_dnssec(query, response, deadline)
+          finalize_dnssec(query, response, deadline, @run_outcome)
         end
 
         def forwarding?
@@ -139,21 +142,50 @@ module Carbuncle
         # AD on secure. Fetches (DS/DNSKEY) are satisfied by internal DO=1
         # recursive resolutions; crypto runs synchronously (Fiber/Sync share this
         # — the Ractor engine swaps in the Validator Pool for `verify`).
-        def finalize_dnssec(client_query, response, deadline)
+        def finalize_dnssec(client_query, response, deadline, outcome = {})
           rcode = response.header.rcode
           return response unless rcode == Pure::Wire::RCODE[:noerror] || rcode == Pure::Wire::RCODE[:nxdomain]
           now = wall_clock
-          result = Shared::DnssecValidation.validate(
-            response: response, client_query: client_query, trust_anchors: @trust_anchors,
-            now: now, limits: @limits,
-            resolve_message: ->(name, qtype) { resolve_internal(name, qtype, deadline) },
-            verify: ->(canonical, rrsig, keys) { Pure::DNSSEC.validate_rrset(canonical, rrsig, keys, now, limits: @limits) }
-          )
+          hit_state = outcome[:hit_state]
+          cd = client_query.header.cd == 1
+          result =
+            if !cd && (hit_state == :secure || hit_state == :insecure)
+              Shared::DnssecValidation.cached_result(hit_state, client_query) # stored already validated (B-5)
+            else
+              Shared::DnssecValidation.validate(
+                response: response, client_query: client_query, trust_anchors: @trust_anchors,
+                now: now, limits: @limits,
+                resolve_message: ->(name, qtype) { resolve_internal(name, qtype, deadline) },
+                verify: ->(canonical, rrsig, keys) { Pure::DNSSEC.validate_rrset(canonical, rrsig, keys, now, limits: @limits) }
+              )
+            end
+          store_validated(client_query, response, result, outcome, now)
           # RFC 8198: remember securely-denied ranges for local synthesis.
           if result.dnssec_state == :secure && (rcode == Pure::Wire::RCODE[:nxdomain] || negative_noerror?(response))
             Shared::DnssecValidation.aggressive_insert(@aggressive, response, monotonic, @limits)
           end
           Shared::DnssecValidation.apply(response, client_query, result)
+        end
+
+        # Phase 6 spec B-5 / ADR-069: cache the validated verdict (or, for CD=1,
+        # the unvalidated answer as :indeterminate), write back an
+        # :indeterminate hit that validated, never cache bogus or a timeout.
+        def store_validated(client_query, response, result, outcome, wall_now)
+          q = client_query.questions.first
+          key = Pure::Cache::Key.new(name_lc: q.qname.downcase, qtype: q.qtype, qclass: q.qclass)
+          state = result.dnssec_state
+          verdict = (state == :secure || state == :insecure)
+          cd = client_query.header.cd == 1
+          write = outcome[:deferred] ? (cd || verdict) : (outcome[:hit_state] == :indeterminate && !cd && verdict)
+          return unless write
+          entry =
+            if cd
+              Shared::CacheWrite.answer_entry(question: q, response: response, limits: @limits, now: monotonic)
+            else
+              Shared::CacheWrite.answer_entry(question: q, response: response, limits: @limits, now: monotonic,
+                dnssec_state: state, wall_now: wall_now)
+            end
+          @cache.put(key, entry) if entry
         end
 
         def negative_noerror?(response)
@@ -290,8 +322,11 @@ module Carbuncle
           Pure::Iterative.initial(query: query, limits: @limits, root_hints: @root_hints)
         end
 
-        def run_state_machine(state, deadline: nil)
+        # @param defer_cache [Boolean] on a miss, do not cache the answer; the
+        #   caller does after validating (Phase 6 spec B-5)
+        def run_state_machine(state, deadline: nil, defer_cache: false)
           deadline ||= monotonic + (@limits.total_resolve_timeout_ms / 1000.0)
+          client_hit = nil
           loop do
             if monotonic > deadline
               return Pure::Iterative.fail_response(state, :servfail)
@@ -300,6 +335,7 @@ module Carbuncle
             case action.first
             when :cache_lookup
               entry = @cache.get(action[1], now: monotonic)
+              client_hit = entry unless action[2] # the client's own question, not an internal lookup
               state = Pure::Iterative.apply_cache_hit(state, entry, monotonic)
             when :delegation_lookup
               deleg = Pure::Cache.closest_delegation(@cache, qname: action[1], qclass: Pure::Wire::CLASS_IN, now: monotonic)
@@ -322,7 +358,7 @@ module Carbuncle
               end
               state = Pure::Iterative.apply_response(state, bytes, addr)
             when :done
-              cache_put_from(state, action[1])
+              finish_resolution(state, action[1], client_hit, defer_cache)
               return action[1]
             when :fail
               return Pure::Iterative.fail_response(state, action[1])
@@ -337,10 +373,11 @@ module Carbuncle
         # ForwarderPool), relay the answer to the client, and cache it. Fresh TLS
         # connection per query (the reference driver does not pool). On total
         # upstream failure -> SERVFAIL (no plaintext fallback).
-        def run_forwarder(query)
+        def run_forwarder(query, defer_cache: false)
           q = query.questions.first
           key = Pure::Cache::Key.new(name_lc: q.qname.downcase, qtype: q.qtype, qclass: q.qclass)
           if (entry = @cache.get(key, now: monotonic))
+            (@run_outcome ||= {})[:hit_state] = entry.dnssec_state if defer_cache
             return Pure::Forwarding.response_from_entry(query, entry, monotonic)
           end
           result = Shared::ForwarderPool.resolve(
@@ -350,6 +387,10 @@ module Carbuncle
           return Pure::Iterative.fail_response_for_query(query, :servfail) if result.nil?
           msg, = result
           relayed = Pure::Forwarding.relay_response(msg, query)
+          if defer_cache
+            (@run_outcome ||= {})[:deferred] = true # cached after validation (B-5)
+            return relayed
+          end
           entry = Shared::CacheWrite.answer_entry(question: q, response: relayed, limits: @limits, now: monotonic)
           @cache.put(key, entry) if entry
           relayed
@@ -489,9 +530,25 @@ module Carbuncle
           @cache.put(key, entry) if entry
         end
 
+        # The answer is cached under the client's question, like the other
+        # engines; keying it by the CNAME chain's last name (state.qname) was a
+        # SyncDriver-only quirk (Phase 6 spec R-22).
+        # :done bookkeeping shared with the test harness drivers. A hit is
+        # already cached (re-putting it would also drop its dnssec_state); a
+        # deferred miss is cached by finalize_dnssec after validation.
+        def finish_resolution(state, response, client_hit, defer_cache)
+          if client_hit
+            (@run_outcome ||= {})[:hit_state] = client_hit.dnssec_state
+          elsif defer_cache
+            (@run_outcome ||= {})[:deferred] = true
+          else
+            cache_put_from(state, response)
+          end
+        end
+
         def cache_put_from(state, response_message)
           q = state.client_query.questions.first
-          key = Pure::Cache::Key.new(name_lc: state.qname, qtype: state.qtype, qclass: state.qclass)
+          key = Pure::Cache::Key.new(name_lc: q.qname.downcase, qtype: q.qtype, qclass: q.qclass)
           entry = Shared::CacheWrite.answer_entry(
             question: q, response: response_message, limits: @limits, now: monotonic
           )

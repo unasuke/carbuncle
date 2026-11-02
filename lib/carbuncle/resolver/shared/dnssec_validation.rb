@@ -20,11 +20,16 @@ module Carbuncle
         W = Pure::Wire
         DNS = Pure::DNSSEC
 
-        Result = Data.define(:dnssec_state, :ad, :ede_options, :servfail) do
+        # `reason` (the Chain's bogus reason, for the bad cache) is optional.
+        Result = Data.define(:dnssec_state, :ad, :ede_options, :servfail, :reason) do
+          def initialize(dnssec_state:, ad:, ede_options:, servfail:, reason: nil)
+            super
+          end
+
           def servfail? = servfail
         end
 
-        PASSTHROUGH = Result.new(dnssec_state: :indeterminate, ad: 0, ede_options: [].freeze, servfail: false)
+        PASSTHROUGH = Result.new(dnssec_state: :indeterminate, ad: 0, ede_options: [].freeze, servfail: false, reason: nil)
 
         module_function
 
@@ -40,7 +45,7 @@ module Carbuncle
           timed_out = (dnssec_state == :indeterminate && reason == :timeout)
           servfail = timed_out || DNS::Response.fail_closed?(dnssec_state)
           ede = (servfail && !timed_out) ? [DNS::EDE.option_for(reason || :dnssec_bogus)].freeze : [].freeze
-          Result.new(dnssec_state: dnssec_state, ad: ad, ede_options: ede, servfail: servfail)
+          Result.new(dnssec_state: dnssec_state, ad: ad, ede_options: ede, servfail: servfail, reason: reason)
         end
 
         # Worst first: the response is only as trustworthy as its weakest RRset.
@@ -176,6 +181,13 @@ module Carbuncle
           W::Message.new(header: header,
             questions: [W::Question.new(qname: ".", qtype: W::TYPE[:DNSKEY], qclass: W::CLASS_IN)].freeze,
             answers: [].freeze, authority: [].freeze, additional: [].freeze, edns: edns)
+        end
+
+        # Phase 6 spec B-5 / ADR-069: the Result for a cache hit whose entry was
+        # stored already validated (:secure / :insecure) — no second validation.
+        def cached_result(dnssec_state, client_query)
+          Result.new(dnssec_state: dnssec_state, ad: DNS::Response.ad_value(dnssec_state, client_query),
+            ede_options: [].freeze, servfail: false, reason: nil)
         end
 
         # Apply a validation Result to the resolved response: fail closed with

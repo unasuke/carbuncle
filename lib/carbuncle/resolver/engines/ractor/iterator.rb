@@ -118,16 +118,24 @@ module Carbuncle
               return [Pure::Wire.encode(synth), meta]
             end
             forwarding = !forwarders.empty?
+            # With DNSSEC on, the leader of a miss caches only after validating
+            # (Phase 6 spec B-5); finalize_dnssec settles :deferred_key.
             response, ext_meta = if forwarding
-              run_forwarder(query, wl_cache, limits, cache_r, tel_r, forwarders, dnssec_on)
+              run_forwarder(query, wl_cache, limits, cache_r, tel_r, forwarders, dnssec_on, defer_cache: dnssec_on)
             else
-              run_state_machine(query, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, dnssec: dnssec_on, deadline: deadline)
+              run_state_machine(query, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, dnssec: dnssec_on, deadline: deadline, defer_cache: dnssec_on)
             end
-            meta.merge!(ext_meta) if ext_meta.is_a?(Hash)
-            if dnssec_on
-              response, dnssec_state = finalize_dnssec(query, response, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, validators, trust_anchors, agg_cache, forwarders, deadline)
-              meta[:dnssec_state] = dnssec_state.to_s if dnssec_state
+            ext_meta = {} unless ext_meta.is_a?(Hash)
+            begin
+              if dnssec_on
+                response, dnssec_state = finalize_dnssec(query, response, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, validators, trust_anchors, agg_cache, forwarders, deadline, ext_meta: ext_meta)
+                meta[:dnssec_state] = dnssec_state.to_s if dnssec_state
+              end
+            ensure
+              # A no-op once finalize_dnssec put the entry (the slot is gone).
+              cache_r << [:iterate_failed, ext_meta[:deferred_key]] if ext_meta[:deferred_key] && cache_r
             end
+            meta.merge!(ext_meta.except(:deferred_key, :hit_state))
             meta[:rcode] = response.header.rcode if response.respond_to?(:header)
             [Pure::Wire.encode(response), meta]
           rescue => e
@@ -142,7 +150,7 @@ module Carbuncle
           # the Validator Pool for time isolation (design doc §9.3.6); DS/DNSKEY
           # fetches are internal DO=1 sub-resolutions on this Iterator.
           # @return [Array(Wire::Message, Symbol)] (response, dnssec_state)
-          def self.finalize_dnssec(query, response, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, validators, trust_anchors, agg_cache = nil, forwarders = [].freeze, deadline = nil)
+          def self.finalize_dnssec(query, response, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, validators, trust_anchors, agg_cache = nil, forwarders = [].freeze, deadline = nil, ext_meta: {})
             deadline ||= monotonic + (limits.total_resolve_timeout_ms / 1000.0)
             rcode = response.header.rcode
             return [response, nil] unless rcode == Pure::Wire::RCODE[:noerror] || rcode == Pure::Wire::RCODE[:nxdomain]
@@ -174,10 +182,18 @@ module Carbuncle
               (monotonic >= deadline) ? :timeout : msg
             end
             dv = Carbuncle::Resolver::Shared::DnssecValidation
-            result = dv.validate(
-              response: response, client_query: query, trust_anchors: trust_anchors,
-              now: now, limits: limits, resolve_message: resolve_message, verify: verify
-            )
+            hit_state = ext_meta[:hit_state]
+            cd = query.header.cd == 1
+            result =
+              if !cd && (hit_state == :secure || hit_state == :insecure)
+                dv.cached_result(hit_state, query) # stored already validated (B-5)
+              else
+                dv.validate(
+                  response: response, client_query: query, trust_anchors: trust_anchors,
+                  now: now, limits: limits, resolve_message: resolve_message, verify: verify
+                )
+              end
+            store_validated(query, response, result, ext_meta, wl_cache, cache_r, limits, now)
             if agg_cache && result.dnssec_state == :secure && (rcode == Pure::Wire::RCODE[:nxdomain] || negative_noerror?(response))
               dv.aggressive_insert(agg_cache, response, monotonic, limits)
             end
@@ -210,7 +226,38 @@ module Carbuncle
               answers: [].freeze, authority: [].freeze, additional: [].freeze, edns: nil)
           end
 
-          def self.run_state_machine(query, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, dnssec: false, qname_minimization: true, deadline: nil)
+          # Phase 6 spec B-5 / ADR-069 (see the FiberEngine's store_validated):
+          # cache the validated verdict, write back an :indeterminate hit that
+          # validated, never cache bogus or a timeout. No bad cache here.
+          def self.store_validated(query, response, result, ext_meta, wl_cache, cache_r, limits, wall_now)
+            q = query.questions.first
+            state = result.dnssec_state
+            verdict = (state == :secure || state == :insecure)
+            cw = Carbuncle::Resolver::Shared::CacheWrite
+            if (deferred = ext_meta[:deferred_key])
+              entry =
+                if query.header.cd == 1
+                  cw.answer_entry(question: q, response: response, limits: limits, now: monotonic)
+                elsif verdict
+                  cw.answer_entry(question: q, response: response, limits: limits, now: monotonic, dnssec_state: state, wall_now: wall_now)
+                end
+              if entry
+                wl_cache.put(deferred, entry)
+                cache_r << [:put, deferred, entry]
+              else
+                cache_r << [:iterate_failed, deferred]
+              end
+            elsif ext_meta[:hit_state] == :indeterminate && query.header.cd == 0 && verdict
+              key = Pure::Cache::Key.new(name_lc: q.qname.downcase, qtype: q.qtype, qclass: q.qclass)
+              entry = cw.answer_entry(question: q, response: response, limits: limits, now: monotonic, dnssec_state: state, wall_now: wall_now)
+              if entry
+                wl_cache.put(key, entry)
+                cache_r << [:put, key, entry]
+              end
+            end
+          end
+
+          def self.run_state_machine(query, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, dnssec: false, qname_minimization: true, deadline: nil, defer_cache: false)
             state = Pure::Iterative.initial(
               query: query,
               limits: limits,
@@ -224,6 +271,7 @@ module Carbuncle
             succeeded = false
             cache_outcome = "miss"
             upstream_addr = nil
+            hit_state = nil
 
             begin
               loop do
@@ -243,6 +291,7 @@ module Carbuncle
                     unless internal
                       tel_r << [:increment, :cache_hits] if tel_r
                       cache_outcome = "hit"
+                      hit_state = entry.dnssec_state
                     end
                     state = Pure::Iterative.apply_cache_hit(state, entry, now)
                     next
@@ -275,6 +324,7 @@ module Carbuncle
                   when :cache_hit
                     tel_r << [:increment, :cache_hits] if tel_r
                     cache_outcome = "hit"
+                    hit_state = msg[2].dnssec_state
                     wl_cache.put(cache_key, msg[2])
                     state = Pure::Iterative.apply_cache_hit(state, msg[2], now)
                   when :wait
@@ -282,6 +332,7 @@ module Carbuncle
                     if drained.first == :resolved
                       tel_r << [:increment, :cache_hits] if tel_r
                       cache_outcome = "coalesced"
+                      hit_state = drained[2].dnssec_state
                       wl_cache.put(cache_key, drained[2])
                       state = Pure::Iterative.apply_cache_hit(state, drained[2], now)
                     else
@@ -341,9 +392,14 @@ module Carbuncle
                   state = Pure::Iterative.apply_response(state, bytes, addr)
                 when :done
                   succeeded = true
-                  put_entry = build_cache_entry(query, action[1], limits, monotonic)
-                  cache_r << [:put, key, put_entry] if put_entry
-                  return [action[1], {cache: cache_outcome, upstream: upstream_addr}]
+                  # Only the leader of a miss owns the key; re-putting a hit
+                  # would also forget its dnssec_state (Phase 6 B-5).
+                  if cache_outcome == "miss"
+                    return [action[1], {cache: cache_outcome, upstream: upstream_addr, deferred_key: key}] if defer_cache
+                    put_entry = build_cache_entry(query, action[1], limits, monotonic)
+                    cache_r << [:put, key, put_entry] if put_entry
+                  end
+                  return [action[1], {cache: cache_outcome, upstream: upstream_addr, hit_state: hit_state}]
                 when :fail
                   tel_r << [:increment, :queries_servfail] if tel_r && action[1] == :servfail
                   return [Pure::Iterative.fail_response(state, action[1]), {cache: cache_outcome, upstream: upstream_addr}]
@@ -370,7 +426,7 @@ module Carbuncle
           # :iterate_failed protocol as run_state_machine), forwards on a miss over
           # the DoT transport (fresh connection per query in v1), relays + caches
           # the answer. Returns [response, {cache:, upstream:}].
-          def self.run_forwarder(query, wl_cache, limits, cache_r, tel_r, forwarders, dnssec)
+          def self.run_forwarder(query, wl_cache, limits, cache_r, tel_r, forwarders, dnssec, defer_cache: false)
             q = query.questions.first
             key = Pure::Cache::Key.new(name_lc: q.qname.downcase, qtype: q.qtype, qclass: q.qclass)
             now = monotonic
@@ -381,13 +437,13 @@ module Carbuncle
             when :cache_hit
               tel_r << [:increment, :cache_hits] if tel_r
               wl_cache.put(key, msg[2])
-              return [Pure::Forwarding.response_from_entry(query, msg[2], now), {cache: "hit", upstream: nil}]
+              return [Pure::Forwarding.response_from_entry(query, msg[2], now), {cache: "hit", upstream: nil, hit_state: msg[2].dnssec_state}]
             when :wait
               drained = receive_for(%i[resolved iterate_failed])
               if drained.first == :resolved
                 tel_r << [:increment, :cache_hits] if tel_r
                 wl_cache.put(key, drained[2])
-                return [Pure::Forwarding.response_from_entry(query, drained[2], monotonic), {cache: "coalesced", upstream: nil}]
+                return [Pure::Forwarding.response_from_entry(query, drained[2], monotonic), {cache: "coalesced", upstream: nil, hit_state: drained[2].dnssec_state}]
               end
               tel_r << [:increment, :queries_servfail] if tel_r
               return [Pure::Iterative.fail_response_for_query(query, :servfail), {cache: "miss", upstream: nil}]
@@ -411,6 +467,10 @@ module Carbuncle
               upstream_msg, fwd = fp
               tel_r << [:increment, :queries_forwarded] if tel_r
               relayed = Pure::Forwarding.relay_response(upstream_msg, query)
+              if defer_cache
+                drained = true # handed to finalize_dnssec via :deferred_key
+                return [relayed, {cache: "miss", upstream: fwd.address, deferred_key: key}]
+              end
               entry = Carbuncle::Resolver::Shared::CacheWrite.answer_entry(question: q, response: relayed, limits: limits, now: monotonic)
               if entry
                 wl_cache.put(key, entry)

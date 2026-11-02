@@ -10,6 +10,7 @@ module Carbuncle
           def initialize: (capacity: Integer) -> void
           def get: (untyped key, now: Float) -> untyped
           def store: (untyped key, untyped entry) -> untyped
+          def delete: (untyped key) -> untyped
           def closest_delegation: (qname: String, qclass: Integer, now: Float) -> untyped
           def size: () -> Integer
           def flush!: () -> void

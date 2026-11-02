@@ -52,6 +52,12 @@ module Carbuncle
             evicted
           end
 
+          # @param key [Key]
+          # @return [Entry, nil] the removed entry
+          def delete(key)
+            @store.delete(key)
+          end
+
           # Scan all entries and drop expired ones.
           # @param now [Float] monotonic seconds
           # @return [Integer] number of entries evicted

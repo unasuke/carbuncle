@@ -54,7 +54,28 @@ module Carbuncle
         # @param limits [Shared::Limits]
         # @param now [Float] monotonic seconds
         # @return [Pure::Cache::Entry, nil] nil when the response is not cacheable
-        def answer_entry(question:, response:, limits:, now:)
+        # @param dnssec_state [Symbol] the 2nd pass's verdict (Phase 6 spec B-5):
+        #   :secure / :insecure entries are served on a hit without validating
+        #   again, so their TTL is also capped by the RRSIGs (RFC 4035 §5.3.3);
+        #   :indeterminate entries are validated on a hit
+        # @param wall_now [Integer, nil] unix seconds, for RRSIG expiration
+        def answer_entry(question:, response:, limits:, now:, dnssec_state: :indeterminate, wall_now: nil)
+          entry = build_answer_entry(question, response, limits, now)
+          return nil if entry.nil?
+          return entry if dnssec_state == :indeterminate
+          entry.with(dnssec_state: dnssec_state, ttl: rrsig_capped_ttl(entry.ttl, entry.rrsig, wall_now))
+        end
+
+        # RFC 4035 §5.3.3: never keep a validated RRset longer than any covering
+        # signature allows — its Original TTL, or the time left before it expires.
+        def rrsig_capped_ttl(ttl, aux, wall_now)
+          sigs = (aux || []).select { |rr| rr.is_a?(Pure::Wire::DnssecRR::RRSIG) }
+          caps = sigs.map(&:original_ttl)
+          caps += sigs.map { |s| [s.expiration - wall_now, 0].max } if wall_now
+          ([ttl] + caps).min
+        end
+
+        def build_answer_entry(question, response, limits, now)
           return nil unless response.is_a?(Pure::Wire::Message)
           return nil if question.nil?
           rcode = response.header.rcode

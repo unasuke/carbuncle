@@ -40,6 +40,28 @@ class TestCacheWriteDnssec < Minitest::Test
 
   # === answer_entry ===
 
+  # Phase 6 spec B-5 (R-13): a validated entry is served without validating
+  # again, so its TTL may not outlive the RRSIG's Original TTL or expiration.
+  def test_validated_entry_ttl_is_capped_by_the_rrsig
+    a = W::RR::A.new(name: "x.example.", ttl: 86_400, addr: IPAddr.new("192.0.2.55").freeze)
+    rrsig = fake_rrsig(name: "x.example.", type_covered: W::TYPE[:A], signer: "example.", ttl: 60)
+    q = W::Question.new(qname: "x.example.", qtype: W::TYPE[:A], qclass: W::CLASS_IN)
+    resp = fake_response(answers: [a, rrsig])
+
+    entry = CW.answer_entry(question: q, response: resp, limits: S::LIMITS_V0, now: 1.0,
+      dnssec_state: :secure, wall_now: 1_000_000_000)
+    assert_equal :secure, entry.dnssec_state
+    assert_equal 60, entry.ttl, "Original TTL 60 wins over the replayed 86400"
+
+    near_expiry = CW.answer_entry(question: q, response: resp, limits: S::LIMITS_V0, now: 1.0,
+      dnssec_state: :secure, wall_now: rrsig.expiration - 10)
+    assert_equal 10, near_expiry.ttl, "ten seconds before the signature expires"
+
+    unvalidated = CW.answer_entry(question: q, response: resp, limits: S::LIMITS_V0, now: 1.0)
+    assert_equal :indeterminate, unvalidated.dnssec_state
+    assert_equal 60, unvalidated.ttl, "unvalidated: wire TTL capped at the RRset minimum (the RRSIG's 60)"
+  end
+
   def test_positive_entry_splits_rrsig_out_of_rdata
     a = W::RR::A.new(name: "x.example.", ttl: 60, addr: IPAddr.new("192.0.2.55").freeze)
     rrsig = fake_rrsig(name: "x.example.", type_covered: W::TYPE[:A], signer: "example.")

@@ -46,8 +46,8 @@ DS が認証付きで「存在しない」と示され、その名前がゾー�
 >
 > したがって `AD=1 DO=0` のクエリには「通常の RR + `ad` ビットあり・補助レコードなし」が
 > 返る。CD=1 は検証を切るだけで可視性は同じ DO 規則 (CD=1+DO=1 で RRSIG 通過、
-> CD=1+DO=0 で strip)。検証は cache hit でも再実行される (CPU のみ、ネットワーク
-> 不要) ので、初回ミスと同じ AD が必ず立つ (ADR-043)。
+> CD=1+DO=0 で strip)。キャッシュは判定結果を持つので、ヒットでも初回ミスと同じ AD が
+> 立つ (ADR-069)。
 
 検証結果 (`dnssec_state`):
 
@@ -59,8 +59,18 @@ DS が認証付きで「存在しない」と示され、その名前がゾー�
 | `indeterminate` | クライアントが CD=1 で検証スキップを要求 | 素通し・AD なし |
 | `indeterminate` | 1 クエリの期限 (`total_resolve_timeout_ms`) までに検証が終わらなかった | **SERVFAIL** (EDE なし) |
 
-`bogus` は誰に対しても SERVFAIL を返す (非 DO クライアントも保護)。`secure`
-だけがキャッシュに書かれ、`bogus`/`indeterminate` はキャッシュしない。
+`bogus` は誰に対しても SERVFAIL を返す (非 DO クライアントも保護)。
+
+### キャッシュ (ADR-069)
+
+- 答えは**検証の後に**、判定結果 (`secure` / `insecure`) 付きで回答キャッシュに書く。
+  ヒットしたらその判定をそのまま使い、検証し直さない。TTL は RRSIG の Original TTL と
+  有効期限までの残りで頭打ちにする。
+- `bogus` と時間切れは書かない。FiberEngine は `bogus` の質問を 60 秒覚えておき (bad
+  cache)、その間は上流に行かずに同じ SERVFAIL + EDE を返す。`flush_cache` と anchor の
+  再読込で消える。
+- DS / DNSKEY の取得結果と CD=1 の答えは検証前の `indeterminate` で書き、CD=0 のクエリが
+  ヒットしたときに検証して判定を書き戻す。
 
 ## 初期セットアップ
 
