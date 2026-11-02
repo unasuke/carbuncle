@@ -380,7 +380,7 @@ end
 - **plain 形式**: 1 行 1 ドメイン。`#` 以降はコメント
 - **AdBlock 形式 (サブセット)**: `||example.com^` をドメイン block ルール、`@@||example.com^` を allow ルール (除外) として認識する。それ以外の要素 (CSS セレクタ、element hiding、`$third-party` などのオプション、正規表現ルール) は無視してデバッグログに 1 行出す
 - **`*.example.com`** (Phase 6 spec F-5): hosts / plain / allowlist のどれでも、AdBlock の `||example.com^` と同じサフィックス規則として読む (`example.com` 自身も含む)。`*` がラベルの先頭以外にある行 (`foo*.example.com` など) は捨てる
-- **捨てた行の報告**: 非 ASCII の行 (Unicode 表記の IDN。クエリは Punycode で届くので一致しない) と不正な行は捨て、1 回の読み込みごとにソースごとの件数を `policy.lines_skipped` (warn、`{path:, non_ascii:, invalid:}`) で出す。0 件なら出さない。IDNA 変換はしない
+- **捨てた行の報告**: 非 ASCII の行 (Unicode 表記の IDN。クエリは Punycode で届くので一致しない) と不正な行は捨て、起動時と再読込のたびにソースごとの件数を `policy.lines_skipped` (warn、`{path:, non_ascii:, invalid:}`) で出す。起動時の読み込みはエンジンより先に `Config.build` の中で行うので、`exe/carbuncle-resolver` がエンジンと同じ水準のロガー (component `policy_loader`) を渡す。`set_config` の検証では渡さない。0 件なら出さない。IDNA 変換はしない
 
 ### 4.4 DNSSEC Validator
 

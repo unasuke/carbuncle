@@ -158,8 +158,12 @@ module Carbuncle
 
         # @param hash [Hash{Symbol=>Object}] result of #load_yaml
         # @param overrides [Hash] CLI flags that take precedence over YAML
+        # @param logger [JsonLogger, nil] receives what the startup blocklist
+        #   load reports (policy.lines_skipped, policy.adblock.unsupported_rule;
+        #   Phase 6 spec F-5). set_config builds a candidate without one, so
+        #   checking it does not repeat them.
         # @return [Config]
-        def self.build(hash, overrides: {})
+        def self.build(hash, overrides: {}, logger: nil)
           # Production runs the FiberEngine; the RactorEngine's Supervisor is
           # never started, so it is opt-in only (ADR-073).
           engine = overrides[:engine] || hash[:engine] || "fiber"
@@ -173,7 +177,8 @@ module Carbuncle
 
           limits = build_limits(limits_block, overrides)
           policy_inputs = policy_load_inputs(policy_block, overrides)
-          initial_snapshot = Carbuncle::Resolver::Pure::Policy.load(**policy_inputs, max_file_bytes: limits.policy_max_file_bytes)
+          initial_snapshot = Carbuncle::Resolver::Pure::Policy.load(**policy_inputs,
+            max_file_bytes: limits.policy_max_file_bytes, logger: logger)
           root_hints = build_root_hints(hash[:upstream] || {}, overrides)
 
           telemetry_block = hash[:telemetry] || {}
@@ -189,7 +194,7 @@ module Carbuncle
             worker_local_size: cache_block[:worker_local_size] || 1000,
             cache_max_entries: cache_block[:max_entries] || 100_000,
             refresh_interval: policy_block[:refresh_interval] || 86400,
-            log_level: (overrides[:log_level] || logging_block[:level] || "info").to_sym,
+            log_level: log_level_for(hash, overrides),
             control_socket: control_block[:ipc_socket] || DEFAULT_CONTROL_SOCKET,
             engine: engine,
             telemetry_db_path: overrides[:telemetry_db_path] || telemetry_block[:db_path],
@@ -205,6 +210,14 @@ module Carbuncle
             doh_path: doh_path,
             local_zones: build_local_zones(hash[:local_zones] || {})
           )
+        end
+
+        # The level the engines log at: --log-level, then logging.level, then
+        # info. exe/carbuncle-resolver needs it before #build, for the logger
+        # it hands in.
+        # @return [Symbol]
+        def self.log_level_for(hash, overrides = {})
+          (overrides[:log_level] || (hash[:logging] || {})[:level] || "info").to_sym
         end
 
         # RFC 6303 locally served zones (ADR-060). On by default; `rfc6303:

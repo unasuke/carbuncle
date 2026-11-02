@@ -50,8 +50,16 @@ else
   {}
 end
 overrides[:blocklists] = nil if overrides[:blocklists].empty?
+overrides = overrides.compact
 
-config = Carbuncle::Resolver::Shared::Config.build(raw, overrides: overrides.compact)
+# Config.build reads the blocklists, before the engine has a logger. Hand it
+# one at the engine's level so the startup load reports dropped lines the
+# way a reload does (Phase 6 spec F-5).
+policy_logger = Carbuncle::Resolver::Shared::JsonLogger.new(
+  level: Carbuncle::Resolver::Shared::Config.log_level_for(raw, overrides),
+  component: "policy_loader"
+)
+config = Carbuncle::Resolver::Shared::Config.build(raw, overrides: overrides, logger: policy_logger)
 
 engine = case config.engine
 when "ractor"

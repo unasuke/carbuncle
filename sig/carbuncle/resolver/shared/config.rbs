@@ -100,7 +100,8 @@ module Carbuncle
 
         def self.load_yaml: (String) -> Hash[Symbol, untyped]
         def self.validate!: (Hash[Symbol, untyped]) -> Hash[Symbol, untyped]
-        def self.build: (Hash[Symbol, untyped], ?overrides: Hash[Symbol, untyped]) -> Config
+        def self.build: (Hash[Symbol, untyped], ?overrides: Hash[Symbol, untyped], ?logger: JsonLogger?) -> Config
+        def self.log_level_for: (Hash[Symbol, untyped], ?Hash[Symbol, untyped]) -> Symbol
         def self.build_dnssec: (Hash[Symbol, untyped], Hash[Symbol, untyped]) -> Dnssec
         def self.build_local_zones: (Hash[Symbol, untyped]) -> Hash[String, true]
         def self.build_upstream: (Hash[Symbol, untyped], Hash[Symbol, untyped], ?engine: String?, ?telemetry_db_path: String?) -> Upstream

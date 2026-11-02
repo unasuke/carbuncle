@@ -89,4 +89,27 @@ class TestConfig < Minitest::Test
       C.build({policy: {blocklists: [{type: "plain", path: "#{FIXTURES}/does-not-exist.txt"}]}})
     end
   end
+
+  # Phase 6 spec F-5: the startup load reports dropped lines like a reload
+  # does, to the logger the caller hands in.
+  def test_startup_load_reports_dropped_lines_to_the_logger
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, "hosts.txt")
+      File.write(path, "0.0.0.0 ads.example.com\n0.0.0.0 bücher.example\n")
+      io = StringIO.new
+      logger = Carbuncle::Resolver::Shared::JsonLogger.new(io: io, level: :info, component: "policy_loader")
+      C.build({policy: {blocklists: [{type: "hosts", path: path}]}}, logger: logger)
+      events = io.string.lines.map { |l| JSON.parse(l) }
+      skipped = events.find { |e| e["event"] == "policy.lines_skipped" }
+      refute_nil skipped, io.string
+      assert_equal({"path" => path, "non_ascii" => 1, "invalid" => 0}, skipped["payload"])
+    end
+  end
+
+  def test_log_level_for_prefers_the_flag_then_yaml_then_info
+    assert_equal :info, C.log_level_for({})
+    assert_equal :warn, C.log_level_for({logging: {level: "warn"}})
+    assert_equal :error, C.log_level_for({logging: {level: "warn"}}, {log_level: "error"})
+    assert_equal :error, C.build({logging: {level: "warn"}}, overrides: {log_level: "error"}).log_level
+  end
 end
