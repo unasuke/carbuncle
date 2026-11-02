@@ -44,6 +44,7 @@ module Carbuncle
           attr_reader pending_cache_puts: Array[untyped]
           attr_reader started_from_delegation_cache: bool
           attr_reader dnssec: bool
+          attr_reader unconfirmed_negative: Hash[Symbol, untyped]?
 
           def self.new: (
             client_query: Wire::Message,
@@ -71,7 +72,8 @@ module Carbuncle
             sidequery: Hash[Symbol, untyped]?,
             pending_cache_puts: Array[untyped],
             started_from_delegation_cache: bool,
-            dnssec: bool
+            dnssec: bool,
+            unconfirmed_negative: Hash[Symbol, untyped]?
           ) -> State
 
           def with: (**untyped) -> State

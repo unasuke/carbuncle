@@ -6,6 +6,7 @@ module Carbuncle
         def self.answer_entry: (question: untyped, response: untyped, limits: untyped, now: Float, ?dnssec_state: Symbol, ?wall_now: Integer?) -> untyped
         def self.rrsig_capped_ttl: (Integer, Array[untyped]?, Integer?) -> Integer
         def self.build_answer_entry: (untyped, untyped, untyped, Float) -> untyped
+        def self.cname_chain_only?: (Array[untyped], Integer) -> bool
       end
     end
   end

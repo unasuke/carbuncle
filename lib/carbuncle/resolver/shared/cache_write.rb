@@ -80,6 +80,11 @@ module Carbuncle
           ([ttl] + caps).min
         end
 
+        def cname_chain_only?(answers, qtype)
+          return false if qtype == Pure::Wire::TYPE[:CNAME]
+          answers.all? { |rr| rr.is_a?(Pure::Wire::RR::CNAME) || rr.is_a?(Pure::Wire::DnssecRR::RRSIG) }
+        end
+
         def build_answer_entry(question, response, limits, now)
           return nil unless response.is_a?(Pure::Wire::Message)
           return nil if question.nil?
@@ -89,10 +94,13 @@ module Carbuncle
           return nil if response.header.tc == 1
           rcode = response.header.rcode
 
+          soa = response.authority.find { |rr| rr.is_a?(Pure::Wire::RR::SOA) }
           if rcode == Pure::Wire::RCODE[:nxdomain] || (rcode == Pure::Wire::RCODE[:noerror] && response.answers.empty?)
-            soa = response.authority.find { |rr| rr.is_a?(Pure::Wire::RR::SOA) }
-            ttls = [limits.negative_max_ttl]
-            ttls << soa.minimum << soa.ttl if soa
+            # RFC 2308 §5: a negative without an SOA has no TTL to go by and
+            # must not be cached (Phase 6 spec D-2). The state machine returns
+            # an unconfirmed negative this way.
+            return nil if soa.nil?
+            ttls = [limits.negative_max_ttl, soa.minimum, soa.ttl]
             # Capture NSEC/NSEC3 + RRSIG proof records so a cache hit can
             # reconstruct a response the 2nd-pass DNSSEC validator can verify.
             # Without these the chain falls to :insecure (ADR-043, cascade 5).
@@ -118,6 +126,9 @@ module Carbuncle
               negative_soa: soa
             )
           elsif rcode == Pure::Wire::RCODE[:noerror] && !response.answers.empty?
+            # A CNAME chain that ends in NODATA without an SOA is a negative
+            # too, only with answers in front (D-2): do not cache it either.
+            return nil if soa.nil? && cname_chain_only?(response.answers, question.qtype)
             # Split DNSSEC RRSIG out of the plain RRset so rdata keeps the
             # historical "typed answer RRs only" shape, while rrsig carries the
             # covering signatures for revalidation on cache hit (ADR-043).

@@ -42,7 +42,11 @@ module Carbuncle
           # Phase 4: when true, outgoing upstream queries carry DO=1 so the
           # authoritative servers return RRSIG/NSEC/DNSKEY for the Chain to verify
           # (design doc / ADR-040). Default false keeps the non-DNSSEC path intact.
-          :dnssec
+          :dnssec,
+          # Phase 6 spec D-2 (R-17 c): a negative answer this zone's servers gave
+          # without an SOA that confirms it, as {kind:, authority:}. Returned
+          # (uncached) only if no server of the zone does better; nil otherwise.
+          :unconfirmed_negative
         )
 
         ROOT = "."
@@ -91,7 +95,8 @@ module Carbuncle
             sidequery: nil,
             pending_cache_puts: [].freeze,
             started_from_delegation_cache: false,
-            dnssec: dnssec
+            dnssec: dnssec,
+            unconfirmed_negative: nil
           )
         end
 
@@ -667,15 +672,42 @@ module Carbuncle
         # Negative responses must keep the NSEC/NSEC3 + their RRSIG (and the
         # SOA's RRSIG) alongside the SOA so the validator can authenticate the
         # denial (ADR-043, cascade 3). DNSSEC-off path is byte identical to before.
-        def self.finalize_nx(state, msg, _zone_cut)
-          settle(state, :nxdomain, preserve_denial_authority(state, msg))
+        def self.finalize_nx(state, msg, zone_cut)
+          finalize_negative(state, msg, zone_cut, :nxdomain)
         end
         private_class_method :finalize_nx
 
-        def self.finalize_nodata(state, msg, _zone_cut)
-          settle(state, :nodata, preserve_denial_authority(state, msg))
+        def self.finalize_nodata(state, msg, zone_cut)
+          finalize_negative(state, msg, zone_cut, :nodata)
         end
         private_class_method :finalize_nodata
+
+        # Phase 6 spec D-2 (R-17 c): a negative is final only when the authority
+        # carries an SOA from the zone being asked (at or below the zone cut) that
+        # is at or above qname — what a server authoritative for qname returns
+        # (RFC 2308 §3). Anything else (no SOA, a sibling's or a parent's SOA from
+        # a stale or lame server) is remembered and the next server is asked. If
+        # no server confirms it, the client still gets the remembered negative
+        # (see settle), without the SOA, so it is not cached (RFC 2308 §5).
+        def self.finalize_negative(state, msg, zone_cut, kind)
+          authority = preserve_denial_authority(state, msg)
+          return settle(state, kind, authority) if confirming_soa?(msg, zone_cut, state.qname)
+          kept = authority.reject do |rr|
+            rr.is_a?(Wire::RR::SOA) || (rr.is_a?(Wire::DnssecRR::RRSIG) && rr.type_covered == Wire::TYPE[:SOA])
+          end
+          remembered = {kind: kind, authority: kept.freeze}.freeze
+          retry_or_fallback(state.with(unconfirmed_negative: remembered), reason: :unconfirmed_negative)
+        end
+        private_class_method :finalize_negative
+
+        def self.confirming_soa?(msg, zone_cut, qname)
+          msg.authority.any? do |rr|
+            rr.is_a?(Wire::RR::SOA) &&
+              Delegation.bailiwick?(zone: zone_cut, name: rr.name) &&
+              Delegation.bailiwick?(zone: rr.name, name: qname)
+          end
+        end
+        private_class_method :confirming_soa?
 
         # NSEC/NSEC3 in the authority section plus the RRSIGs over them.
         def self.denial_proof_records(msg)
@@ -755,6 +787,12 @@ module Carbuncle
                 phase: :need_clock
               )
             end
+            # Every server of the zone failed, but one of them denied the name
+            # without confirming it (D-2): that is still the best answer we have.
+            negative = state.unconfirmed_negative
+            if payload == :servfail && negative
+              return settle(state.with(unconfirmed_negative: nil), negative[:kind], negative[:authority])
+            end
             state.with(phase: :failed, final: payload)
           else
             raise "unknown settle kind: #{kind.inspect}"
@@ -810,6 +848,7 @@ module Carbuncle
             started_from_delegation_cache: false,
             tried_ns: [].freeze,
             expected_case: nil,
+            unconfirmed_negative: nil,
             # Check the target's answer cache, then start from the closest cached
             # delegation (apply_cache_hit miss → :need_delegation), rather than
             # re-walking the whole chain from the root every hop.
@@ -855,6 +894,9 @@ module Carbuncle
             minimization_progress: new_progress,
             expected_case: nil,
             pending_cache_puts: (state.pending_cache_puts + puts_).freeze,
+            # A server of this zone sent us further down, so it knew better
+            # than whichever one denied the name.
+            unconfirmed_negative: nil,
             phase: :need_clock
           )
         end
@@ -1055,7 +1097,8 @@ module Carbuncle
             sidequery: {ns_name: ns_name, family: family}.freeze,
             pending_cache_puts: [].freeze,
             started_from_delegation_cache: false,
-            dnssec: parent.dnssec
+            dnssec: parent.dnssec,
+            unconfirmed_negative: nil
           )
         end
         private_class_method :build_sidequery_state

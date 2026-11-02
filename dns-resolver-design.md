@@ -434,7 +434,7 @@ end
 
 LRU 自体は単一スレッド前提の素朴な実装。並行アクセス制御は Engine 側で行う。
 
-**Negative cache (NXDOMAIN / NODATA)**: positive と同一 LRU に同居させ、`Entry` 側で「negative であること」と参照 SOA を保持する (`Entry.negative_soa` フィールドを追加)。TTL は RFC 2308 に従い、応答 SOA の MINIMUM と SOA TTL の小さい方で頭打ち。最大値は §9.5 の Limits v0 (`negative_max_ttl`)。
+**Negative cache (NXDOMAIN / NODATA)**: positive と同一 LRU に同居させ、`Entry` 側で「negative であること」と参照 SOA を保持する (`Entry.negative_soa` フィールドを追加)。TTL は RFC 2308 に従い、応答 SOA の MINIMUM と SOA TTL の小さい方で頭打ち。最大値は §9.5 の Limits v0 (`negative_max_ttl`)。SOA の無い否定応答は TTL の根拠が無いのでキャッシュしない (RFC 2308 §5)。否定応答を確定するのは、問い合わせているゾーンカット以下で qname 以上の SOA が付いたときだけで、それ以外は次のサーバに聞き、どのサーバも確定させなければ SOA を外して返す (Phase 6 spec D-2)。
 
 **DNSSEC 検証済みエントリの cache 方針**: `Pure::DNSSEC.validate` が **`secure` を返したものだけ cache に書く**。`bogus` / `indeterminate` は **キャッシュしない** (毎回再評価)、`insecure` は DNSSEC 不在ゾーンとして positive と同様に cache に書くが `dnssec_state = :insecure` を立てる。これにより、cache hit を返すときは「secure か、明示的に insecure か」のいずれかであることが保証される。
 
