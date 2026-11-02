@@ -221,10 +221,18 @@ module Carbuncle
           # Past `deadline` a fetch answers :timeout (R-44).
           def dnssec_callables(now, deadline)
             limits = @engine.limits
+            # Fetches never take a coalescing slot: the client's own leader may
+            # hold the slot for this very key until validation ends (asking
+            # for a zone's DNSKEY fetches that DNSKEY), and waiting on it
+            # would deadlock (Phase 6 B-5 follow-up).
             resolve_message = lambda { |name, qtype|
               next :timeout if monotonic >= deadline
               sub = dnssec_subquery(name, qtype)
-              msg = (@engine.forwarding? ? run_forwarder(sub) : run_state_machine(sub, dnssec: true, qname_minimization: false, deadline: deadline)).first
+              msg = if @engine.forwarding?
+                run_forwarder(sub, coalesce: false).first
+              else
+                run_state_machine(sub, dnssec: true, qname_minimization: false, deadline: deadline, coalesce: false).first
+              end
               (monotonic >= deadline) ? :timeout : msg
             }
             verify = ->(canonical, rrsig, keys) { Carbuncle::Resolver::Pure::DNSSEC.validate_rrset(canonical, rrsig, keys, now, limits: limits) }
@@ -261,7 +269,10 @@ module Carbuncle
           # @param defer_cache [Boolean] leave the client key's coalescing slot
           #   open and return it as meta[:deferred_key] instead of caching the
           #   answer (the caller validates first, Phase 6 spec B-5)
-          def run_state_machine(query, dnssec: false, qname_minimization: true, deadline: nil, defer_cache: false)
+          # @param coalesce [Boolean] false for DNSSEC fetches: read the cache
+          #   without joining or opening a coalescing slot, and store the
+          #   answer directly
+          def run_state_machine(query, dnssec: false, qname_minimization: true, deadline: nil, defer_cache: false, coalesce: true)
             limits = @engine.limits
             state = I.initial(
               query: query, limits: limits, root_hints: @engine.root_hints, qname_minimization: qname_minimization, dnssec: dnssec
@@ -273,6 +284,7 @@ module Carbuncle
             cache_outcome = "miss"
             upstream_addr = nil
             hit_state = nil
+            leader = false # owns the coalescing slot for `key`
 
             begin
               loop do
@@ -297,6 +309,14 @@ module Carbuncle
                     state = I.apply_cache_hit(state, hit, now)
                     next
                   end
+                  unless coalesce
+                    hit = cache.get(cache_key, now: now)
+                    hit = nil if hit&.glue?
+                    cache_outcome = hit ? "hit" : "miss"
+                    hit_state = hit&.dnssec_state
+                    state = I.apply_cache_hit(state, hit, now)
+                    next
+                  end
                   result = cache.lookup(cache_key, now: now)
                   case result.first
                   when :hit
@@ -305,7 +325,7 @@ module Carbuncle
                     hit_state = result[1].dnssec_state
                     state = I.apply_cache_hit(state, result[1], now)
                   when :wait
-                    drained = result[1].wait
+                    drained = wait_for_leader(result[1], deadline)
                     if drained.first == :resolved
                       @engine.incr(:cache_hits)
                       cache_outcome = "coalesced"
@@ -318,6 +338,7 @@ module Carbuncle
                   when :iterate
                     @engine.incr(:cache_misses)
                     cache_outcome = "miss"
+                    leader = true
                     state = I.apply_cache_hit(state, nil, now)
                   end
                 when :delegation_lookup
@@ -349,9 +370,15 @@ module Carbuncle
                   # Only the leader of a miss owns the key; a hit is already
                   # cached (re-putting it would also forget its dnssec_state).
                   if cache_outcome == "miss"
-                    return [action[1], {cache: cache_outcome, upstream: upstream_addr, deferred_key: key}] if defer_cache
-                    entry = CW.answer_entry(question: query.questions.first, response: action[1], limits: limits, now: monotonic)
-                    cache.resolve(key, entry)
+                    entry_for = -> { CW.answer_entry(question: query.questions.first, response: action[1], limits: limits, now: monotonic) }
+                    if !leader
+                      entry = entry_for.call
+                      cache.store(key, entry) if entry
+                    elsif defer_cache
+                      return [action[1], {cache: cache_outcome, upstream: upstream_addr, deferred_key: key}]
+                    else
+                      cache.resolve(key, entry_for.call)
+                    end
                   end
                   return [action[1], {cache: cache_outcome, upstream: upstream_addr, hit_state: hit_state}]
                 when :fail
@@ -363,8 +390,9 @@ module Carbuncle
               end
             ensure
               # Drain any coalescing waiters if we bailed without resolving the
-              # client key (timeout / servfail / exception).
-              cache.fail(key) unless succeeded
+              # client key (timeout / servfail / exception). Only the slot's
+              # owner may: a non-coalescing fetch would fail someone else's.
+              cache.fail(key) if leader && !succeeded
             end
           end
 
@@ -373,17 +401,18 @@ module Carbuncle
           # forwards on a miss via ForwarderPool over the pooled DoT transport,
           # relays + caches the answer. Returns [response, {cache:, upstream:}]
           # — the same contract as run_state_machine.
-          def run_forwarder(query, defer_cache: false)
+          def run_forwarder(query, defer_cache: false, coalesce: true)
             q = query.questions.first
             key = C::Key.new(name_lc: q.qname.downcase, qtype: q.qtype, qclass: q.qclass)
             cache = @engine.cache
+            return forward_uncoalesced(query, key) unless coalesce
             result = cache.lookup(key, now: monotonic)
             case result.first
             when :hit
               @engine.incr(:cache_hits)
               return [FWD.response_from_entry(query, result[1], monotonic), {cache: "hit", upstream: nil, hit_state: result[1].dnssec_state}]
             when :wait
-              drained = result[1].wait
+              drained = wait_for_leader(result[1], monotonic + (@engine.limits.total_resolve_timeout_ms / 1000.0))
               if drained.first == :resolved
                 @engine.incr(:cache_hits)
                 return [FWD.response_from_entry(query, drained[1], monotonic), {cache: "coalesced", upstream: nil, hit_state: drained[1].dnssec_state}]
@@ -418,6 +447,36 @@ module Carbuncle
             ensure
               cache.fail(key) unless succeeded
             end
+          end
+
+          # A DNSSEC fetch in forwarding mode: read the cache, forward on a
+          # miss and store the answer, without coalescing (see dnssec_callables).
+          def forward_uncoalesced(query, key)
+            q = query.questions.first
+            cache = @engine.cache
+            hit = cache.get(key, now: monotonic)
+            return [FWD.response_from_entry(query, hit, monotonic), {cache: "hit", upstream: nil}] if hit && !hit.glue?
+            fp = FP.resolve(
+              forwarders: @engine.forwarders, client_query: query, dnssec: @engine.dnssec_enabled?,
+              send_recv: ->(fwd, packet) { tls_send_recv(fwd, packet) }
+            )
+            return [I.fail_response_for_query(query, :servfail), {cache: "miss", upstream: nil}] if fp.nil?
+            msg, fwd = fp
+            relayed = FWD.relay_response(msg, query)
+            entry = CW.answer_entry(question: q, response: relayed, limits: @engine.limits, now: monotonic)
+            cache.store(key, entry) if entry
+            [relayed, {cache: "miss", upstream: fwd.address}]
+          end
+
+          # Wait for a coalescing leader, but no longer than `deadline`: a
+          # leader that never settles must not pin its followers forever.
+          # @return [Array] [:resolved, entry] or [:failed]
+          def wait_for_leader(cond, deadline)
+            remaining = deadline - monotonic
+            return [:failed] if remaining <= 0
+            Async::Task.current.with_timeout(remaining) { cond.wait }
+          rescue Async::TimeoutError
+            [:failed]
           end
 
           def forward_query_event(query, forwarder)

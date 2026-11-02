@@ -409,7 +409,11 @@ module Carbuncle
             anchors = Carbuncle::Resolver::Pure::DNSSEC::TrustAnchor.load_file(path)
             raise ArgumentError, "no DNSKEY/DS records found" if anchors.empty?
             @trust_anchors = anchors
-            # Answers judged bogus under the old anchors must be re-judged.
+            # Every verdict reached under the old anchors must be re-judged:
+            # cached secure/insecure answers, the aggressive NSEC ranges and the
+            # bad cache all depend on them.
+            @cache&.flush!
+            @aggressive_cache = nil
             @bad_cache&.clear
             log(:info, "dnssec.anchor_reloaded", path: path,
               anchor_key_tags: Carbuncle::Resolver::Shared::DnssecValidation.anchor_key_tags(anchors))

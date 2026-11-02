@@ -2311,6 +2311,8 @@ sudo journalctl -u carbuncle-resolver --since "-7d" -o cat \
 - **`:indeterminate` のエントリ**: DS / DNSKEY の副解決は検証前の結果をそのまま書く (Chain が自分で検証する)。CD=1 の答えも検証していないので `:indeterminate` で書く (spec は「書かない」としていたが、coalescing の待ち手を失敗させずに済み、後の CD=0 のヒットが必ず検証するので安全なのでこちらを採った)。クライアントの CD=0 のクエリがこれにヒットしたら、その場で検証し、`secure` / `insecure` ならその状態で書き戻す。
 - **bad cache (FiberEngine のみ)**: `bogus` の質問を 60 秒覚える (`Pure::DNSSEC::BadCache`、RFC 4035 §4.7、容量 10,000 の LRU)。ヒットしたら上流に行かず、覚えた EDE 付きの SERVFAIL を返す (`meta[:cache] = "bad"`)。CD=1 は見ない。`flush_cache` と trust anchor の再読込で空にする。応答はあっても無くても同じなので、Ractor と SyncDriver は持たない。
 - **ヒットした答えを書き直さない**: 以前は `:done` でヒットした答えも書き直していた (判定結果が消える) ので、リーダーのミスだけが書く。
+- **DNSSEC の取得は coalescing の枠を取らない**: リーダーは検証が終わるまで枠を開けたままにするので、検証中の取得が同じキーを引くと (ゾーンの DNSKEY や DS をクライアントが直接引いたとき、Chain は同じ DNSKEY を取りに行く) 自分の枠を待って止まった。DS / DNSKEY の取得は読み取りだけでキャッシュを引き (Fiber は `coalesce: false` で `Cache#get`、Ractor は `:peek`)、結果は枠を持たずに書く。枠を失敗させるのは持ち主だけ。Fiber の待ち手は期限 (R-44) で待ちを打ち切る。B-5 のコミットへの自動セキュリティレビューで判明し、直した。
+- **trust anchor の再読込 (ADR-066) で、判定結果に依存するものをすべて捨てる**: 回答キャッシュ、aggressive NSEC キャッシュ、bad cache。古い anchor で secure / insecure とした答えを、そのまま使い続けないため (同じレビューの指摘)。
 
 **関連**: ADR-040 (訂正)、ADR-043、ADR-067 / ADR-068、Phase 6 spec B-5、`shared/cache_write.rb`、`shared/dnssec_validation.rb`、各エンジンの iterator / `sync_driver.rb`、`pure/dnssec/bad_cache.rb`。
 

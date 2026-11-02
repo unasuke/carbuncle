@@ -67,6 +67,23 @@ class TestFiberAnchorCheckE2E < Minitest::Test
     assert_equal "ok", @engine.stats[:dnssec_anchor_status]
   end
 
+  # Reloading the anchor re-judges what the old one decided.
+  def test_reload_flushes_answers_validated_under_the_old_anchor
+    start_engine(anchor: @fixture.root_zone.trust_anchor_presentation)
+    wait_for_status("ok")
+    key = Carbuncle::Resolver::Pure::Cache::Key.new(name_lc: ".", qtype: W::TYPE[:DNSKEY], qclass: W::CLASS_IN)
+    entry = -> { @engine.cache.get(key, now: Process.clock_gettime(Process::CLOCK_MONOTONIC)) }
+    # The client's own query stores the answer with its verdict...
+    wait_until(timeout: 5) do
+      ask(@port, ".", W::TYPE[:DNSKEY])
+      entry.call&.dnssec_state == :secure
+    end
+    @engine.request_anchor_reload
+    # ...which the reload throws away. The check that follows the reload may
+    # fetch the RRset again, but a fetch stores it unvalidated.
+    wait_until(timeout: 5) { entry.call.nil? || entry.call.dnssec_state != :secure }
+  end
+
   def test_stats_keys_absent_without_dnssec
     stub = build_example_stub
     stub.start
@@ -108,6 +125,7 @@ class TestFiberAnchorCheckE2E < Minitest::Test
     )
     @engine = F::Engine.new(config)
     @thread = Thread.new { @engine.start }
+    @port = port
     wait_until { port_open_udp?(port) }
   end
 

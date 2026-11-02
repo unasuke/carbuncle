@@ -174,10 +174,12 @@ module Carbuncle
             resolve_message = lambda do |name, qtype|
               next :timeout if monotonic >= deadline # R-44
               sub = dnssec_subquery(name, qtype)
+              # Never through a coalescing slot: this Iterator may hold the slot
+              # for the same key until validation ends (Phase 6 B-5 follow-up).
               msg = if forwarding
-                run_forwarder(sub, wl_cache, limits, cache_r, tel_r, forwarders, true).first
+                run_forwarder(sub, wl_cache, limits, cache_r, tel_r, forwarders, true, coalesce: false).first
               else
-                run_state_machine(sub, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, dnssec: true, qname_minimization: false, deadline: deadline).first
+                run_state_machine(sub, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, dnssec: true, qname_minimization: false, deadline: deadline, coalesce: false).first
               end
               (monotonic >= deadline) ? :timeout : msg
             end
@@ -257,7 +259,9 @@ module Carbuncle
             end
           end
 
-          def self.run_state_machine(query, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, dnssec: false, qname_minimization: true, deadline: nil, defer_cache: false)
+          # @param coalesce [Boolean] false for DNSSEC fetches: read via :peek
+          #   (no in-flight slot) and store with a non-broadcast :put
+          def self.run_state_machine(query, snapshot, wl_cache, limits, root_hints, cache_r, fl_r, tel_r, dnssec: false, qname_minimization: true, deadline: nil, defer_cache: false, coalesce: true)
             state = Pure::Iterative.initial(
               query: query,
               limits: limits,
@@ -272,6 +276,7 @@ module Carbuncle
             cache_outcome = "miss"
             upstream_addr = nil
             hit_state = nil
+            leader = false # owns the CacheRactor in-flight slot for `key`
 
             begin
               loop do
@@ -298,7 +303,7 @@ module Carbuncle
                     state = Pure::Iterative.apply_cache_hit(state, entry, now)
                     next
                   end
-                  if internal
+                  if internal || !coalesce
                     # Internal sub-resolution (NS-address) lookup: read the central
                     # LRU via :peek (no coalescing in-flight registration, which the
                     # positive-only NS cache would never drain on failure). Not
@@ -307,6 +312,7 @@ module Carbuncle
                     reply = receive_for(%i[peek_hit peek_miss])
                     if reply.first == :peek_hit && !(reply[2].glue? && !accept_glue)
                       wl_cache.put(cache_key, reply[2])
+                      cache_outcome = "hit" unless internal
                       state = Pure::Iterative.apply_cache_hit(state, reply[2], now)
                     else
                       state = Pure::Iterative.apply_cache_hit(state, nil, now)
@@ -353,6 +359,7 @@ module Carbuncle
                   when :iterate
                     tel_r << [:increment, :cache_misses] if tel_r
                     cache_outcome = "miss"
+                    leader = true
                     state = Pure::Iterative.apply_cache_hit(state, nil, now)
                   end
                 when :delegation_lookup
@@ -406,9 +413,11 @@ module Carbuncle
                   # Only the leader of a miss owns the key; re-putting a hit
                   # would also forget its dnssec_state (Phase 6 B-5).
                   if cache_outcome == "miss"
-                    return [action[1], {cache: cache_outcome, upstream: upstream_addr, deferred_key: key}] if defer_cache
+                    return [action[1], {cache: cache_outcome, upstream: upstream_addr, deferred_key: key}] if defer_cache && leader
                     put_entry = build_cache_entry(query, action[1], limits, monotonic)
-                    cache_r << [:put, key, put_entry] if put_entry
+                    # Not the slot's owner: store without waking anyone's waiters
+                    # through a worker-local flush broadcast.
+                    cache_r << (leader ? [:put, key, put_entry] : [:put, key, put_entry, false]) if put_entry
                   end
                   return [action[1], {cache: cache_outcome, upstream: upstream_addr, hit_state: hit_state}]
                 when :fail
@@ -428,7 +437,8 @@ module Carbuncle
                   end
                 }
               end
-              cache_r << [:iterate_failed, key] if !succeeded && !cache_r.nil?
+              # Only the slot's owner may fail it.
+              cache_r << [:iterate_failed, key] if leader && !succeeded && !cache_r.nil?
             end
           end
 
@@ -437,10 +447,28 @@ module Carbuncle
           # :iterate_failed protocol as run_state_machine), forwards on a miss over
           # the DoT transport (fresh connection per query in v1), relays + caches
           # the answer. Returns [response, {cache:, upstream:}].
-          def self.run_forwarder(query, wl_cache, limits, cache_r, tel_r, forwarders, dnssec, defer_cache: false)
+          def self.run_forwarder(query, wl_cache, limits, cache_r, tel_r, forwarders, dnssec, defer_cache: false, coalesce: true)
             q = query.questions.first
             key = Pure::Cache::Key.new(name_lc: q.qname.downcase, qtype: q.qtype, qclass: q.qclass)
             now = monotonic
+            unless coalesce
+              # A DNSSEC fetch: no in-flight slot (see finalize_dnssec).
+              cache_r << [:peek, key, ::Ractor.current]
+              reply = receive_for(%i[peek_hit peek_miss])
+              if reply.first == :peek_hit && !reply[2].glue?
+                return [Pure::Forwarding.response_from_entry(query, reply[2], now), {cache: "hit", upstream: nil}]
+              end
+              fp = Carbuncle::Resolver::Shared::ForwarderPool.resolve(
+                forwarders: forwarders, client_query: query, dnssec: dnssec,
+                send_recv: ->(fwd, packet) { tls_send_recv(fwd, packet, limits.upstream_timeout_ms, tel_r) }
+              )
+              return [Pure::Iterative.fail_response_for_query(query, :servfail), {cache: "miss", upstream: nil}] if fp.nil?
+              upstream_msg, fwd = fp
+              relayed = Pure::Forwarding.relay_response(upstream_msg, query)
+              entry = Carbuncle::Resolver::Shared::CacheWrite.answer_entry(question: q, response: relayed, limits: limits, now: monotonic)
+              cache_r << [:put, key, entry, false] if entry
+              return [relayed, {cache: "miss", upstream: fwd.address}]
+            end
 
             cache_r << [:get, key, ::Ractor.current]
             msg = receive_for(%i[cache_hit wait iterate])
