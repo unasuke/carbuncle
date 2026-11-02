@@ -30,9 +30,13 @@ module Carbuncle
           # @param timeout [Numeric] seconds to wait for a slot
           # @return the block's value, or BUSY when no slot freed in time
           def with_slot(ip, timeout)
-            sem = @sems.delete(ip) || Async::Semaphore.new(@limit)
-            @sems[ip] = sem
+            # Evict before putting this IP back: evicting it after could drop
+            # the very semaphore this call is about to take, and the next
+            # caller would build a second one — twice the cap for that IP.
+            sem = @sems.delete(ip)
             evict_idle
+            sem ||= Async::Semaphore.new(@limit)
+            @sems[ip] = sem
             return BUSY if timeout <= 0
             begin
               Async::Task.current.with_timeout(timeout) { sem.acquire }

@@ -77,4 +77,34 @@ class TestFiberFetchLimiter < Minitest::Test
     end.wait
     assert_operator limiter.size, :<=, 3
   end
+
+  # Automated security review of the C-3 commit: eviction must never drop the
+  # semaphore a caller is about to use, or the next caller for that IP gets a
+  # fresh one and the cap doubles.
+  def test_eviction_keeps_the_ip_in_use
+    limiter = FL.new(limit: 1, max_servers: 1)
+    peak = 0
+    running = 0
+    Async do |task|
+      a = task.async do
+        limiter.with_slot("192.0.2.1", 5.0) do
+          running += 1
+          peak = [peak, running].max
+          sleep 0.1
+          running -= 1
+        end
+      end
+      sleep 0.01
+      limiter.with_slot("192.0.2.9", 1.0) { nil } # forces an eviction pass
+      b = task.async do
+        limiter.with_slot("192.0.2.1", 5.0) do
+          running += 1
+          peak = [peak, running].max
+          running -= 1
+        end
+      end
+      [a, b].each(&:wait)
+    end.wait
+    assert_equal 1, peak
+  end
 end
