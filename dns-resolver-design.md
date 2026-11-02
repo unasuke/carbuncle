@@ -1806,6 +1806,8 @@ coalescing のメカニズムは Ractor (中央 Ractor) と Fiber (`Async::Condi
 
 **決定**: RFC 8624 の MUST/RECOMMENDED に限定し、algo **8/10/13/14/15/16**、DS digest **2/4** のみ検証する。それ以外は **insecure 扱い** (未署名とみなす) とし、algorithm downgrade を許すリスクは設計判断として受容する。**Ed448 (#16) は含める**が、実行時に OpenSSL の対応を `algorithm_supported?` で判定し、**未対応ビルドでは Ed448 を insecure フォールバック**にして docs に明記する。
 
+**2026-11-02 訂正**: 実装は決定と逆に、未対応のアルゴリズムを bogus にしていた (`validate_rrset` が `:unsupported_algorithm` で bogus を返し、Chain も DS を対応の有無で選り分けていなかった)。RSASHA1 (5/7) だけで署名されたゾーンは SERVFAIL になっていた。設計レビュー (Phase 6 spec R-14) で判明し、DS RRset に対応する (algorithm, digest type) の DS が 1 つも無ければ insecure、あればそれだけで連鎖を組むように直した。あわせて、法が `dnssec_max_rsa_bits` (既定 4096) を超える RSA 鍵も未対応として扱う (Phase 6 spec B-8)。
+
 **関連**: §4.4、`docs/dnssec.md`、`lib/carbuncle/resolver/pure/dnssec/validator.rb`
 
 ---

@@ -181,7 +181,14 @@ RFC 8624 の MUST / RECOMMENDED に限定する (ADR-035):
 | 上記以外 (例 5/7 = RSA/SHA-1) | — | **insecure 扱い** (未署名とみなす) |
 
 DS digest type は **2 (SHA-256) / 4 (SHA-384)** のみ。それ以外しか提供しない
-ゾーンは insecure。
+ゾーンは insecure。判定は DS の単位で行い、使える DS が 1 つでもあればそれで連鎖を組む
+(RFC 4035 §5.2 / RFC 6840 §5.2)。
+
+**RSA の鍵長**: 法が `dnssec_max_rsa_bits` (既定 4096) を超える RSA の DNSKEY は未対応の
+鍵として扱う。DS がそうした鍵しか指していなければ、そのゾーンは insecure。巨大な鍵で
+1 回の検証を重くする攻撃を防ぐため (FiberEngine は検証をリアクタ上で行う)。開発機
+(Ryzen 7 3700X) では、上限ぎりぎりの RSA-4096 (公開指数 64 bit) でも 1 回の検証は p99 0.66 ms
+(`test/perf/dnssec_verify_bench.rb`)。
 
 **Ed448 (#16) の注意**: 実行時に OpenSSL が Ed448 に対応しているかを
 `Pure::DNSSEC.algorithm_supported?(16)` で判定する。**未対応のビルドでは

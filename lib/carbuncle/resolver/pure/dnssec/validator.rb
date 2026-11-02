@@ -90,7 +90,8 @@ module Carbuncle
           signed = signed_data(rrsig, canonical_rrset_bytes)
 
           candidates = dnskey_set.select do |k|
-            k.algorithm == rrsig.algorithm &&
+            usable_key?(k, limits) &&
+              k.algorithm == rrsig.algorithm &&
               (k.flags & Wire::DnssecRR::FLAG_ZONE_KEY) != 0 &&
               (k.flags & Wire::DnssecRR::FLAG_REVOKE) == 0 &&
               Wire::DnssecRR.key_tag(k) == rrsig.key_tag
@@ -107,6 +108,34 @@ module Carbuncle
             next
           end
           [:bogus, :signature_invalid]
+        end
+
+        # Phase 6 spec B-7: a DS this build can use (algorithm and digest type).
+        def supported_ds?(ds)
+          algorithm_supported?(ds.algorithm) && DS_DIGESTS.key?(ds.digest_type)
+        end
+
+        # Phase 6 spec B-8: an RSA key longer than dnssec_max_rsa_bits counts as
+        # unsupported (each verification with it costs too much).
+        def usable_key?(dnskey, limits)
+          return true unless %i[rsa_sha256 rsa_sha512].include?(ALGORITHMS[dnskey.algorithm])
+          bits = rsa_modulus_bits(dnskey.public_key)
+          !bits.nil? && bits <= limits.dnssec_max_rsa_bits
+        end
+
+        # Modulus length of an RFC 3110 RSA public key, nil when malformed.
+        def rsa_modulus_bits(key)
+          return nil if key.bytesize < 3
+          if key.getbyte(0).zero?
+            exp_len = (key.getbyte(1) << 8) | key.getbyte(2)
+            off = 3
+          else
+            exp_len = key.getbyte(0)
+            off = 1
+          end
+          modulus = key.byteslice(off + exp_len, key.bytesize - off - exp_len)
+          return nil if modulus.nil? || modulus.empty?
+          OpenSSL::BN.new(modulus, 2).num_bits
         end
 
         # RFC 4035 §5.3.2: signed_data = RRSIG_RDATA (signature excluded, signer

@@ -187,8 +187,14 @@ module Carbuncle
             zone = state.zones[state.zi]
             return state.with(result: {state: :bogus, reason: :dnskey_missing}) unless fetch.found?
             dnskeys = fetch.rrset.rrs
-            ds_set = ds_set_for(state, zone)
+            ds_set = ds_set_for(state, zone).select { |ds| Pure::DNSSEC.supported_ds?(ds) }
             matched = dnskeys.select { |k| ds_set.any? { |ds| Pure::DNSSEC.ds_matches?(ds, k) } }
+            # B-8: the DS points only at keys too large to verify with — the same
+            # as an unsupported algorithm.
+            if !matched.empty? && matched.none? { |k| Pure::DNSSEC.usable_key?(k, state.limits) }
+              return state.with(result: {state: :insecure, reason: :unsupported_key_size})
+            end
+            matched = matched.select { |k| Pure::DNSSEC.usable_key?(k, state.limits) }
             if ds_set.empty? && zone == "." && !state.trust_anchors.for(".")[:dnskeys].empty?
               # DNSKEY-form root anchor: trust the configured keys directly, but
               # still require the fetched apex RRset to be signed by one of them.
@@ -228,6 +234,11 @@ module Carbuncle
             case state.phase
             when :verify_ds
               return bogus(state, reason || :ds_bogus) unless ok
+              # B-7 (RFC 4035 §5.2, RFC 6840 §5.2): a zone whose DS records all
+              # use an algorithm or digest we cannot check is treated as unsigned.
+              if state.scratch[:ds_rrset].rrs.none? { |ds| Pure::DNSSEC.supported_ds?(ds) }
+                return state.with(result: {state: :insecure, reason: :unsupported_algorithm})
+              end
               # DS RRset authenticated; now fetch + validate the child DNSKEY.
               state.with(phase: :establish_dnskey)
             when :verify_dnskey

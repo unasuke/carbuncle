@@ -17,6 +17,8 @@ module Carbuncle
         :dnssec_max_sig_verify,
         :dnssec_max_key_try,
         :nsec3_max_iterations,
+        # Phase 6 spec B-8: RSA DNSKEYs with a longer modulus are unsupported.
+        :dnssec_max_rsa_bits,
         :per_client_qps,
         :per_client_burst,
         :per_ns_inflight,
@@ -68,6 +70,10 @@ module Carbuncle
         dnssec_max_sig_verify: 32,
         dnssec_max_key_try: 4,
         nsec3_max_iterations: 150,
+        # A huge RSA key makes each verification expensive, and the FiberEngine
+        # verifies on the reactor. Longer keys count as unsupported: the zone
+        # goes insecure when no other key backs its DS (B-8 / ADR-067).
+        dnssec_max_rsa_bits: 4096,
         per_client_qps: 200,
         per_client_burst: 400,
         per_ns_inflight: 4,

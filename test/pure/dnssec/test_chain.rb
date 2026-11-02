@@ -182,6 +182,47 @@ class TestDnssecChain < Minitest::Test
     assert_equal :bogus, dnssec_state
   end
 
+  # Phase 6 spec B-7 (R-14): only unsupported DS (here RSASHA1, algorithm 5)
+  # means the zone is unsigned as far as we can tell — insecure, not bogus.
+  def test_ds_with_only_an_unsupported_algorithm_is_insecure
+    sha1_ds = D::DS.new(name: "example.", ttl: 3600, key_tag: 12345, algorithm: 5, digest_type: 2, digest: "\x00".b * 32)
+    fetches = base_fetches.merge(["example.", :DS] => Chain::Fetch.new(rrset: @root.sign_rrset("example.", W::TYPE[:DS], [sha1_ds]), denial: nil))
+    state = Chain.start(query: {qname: "www.example.", qtype: W::TYPE[:A], qclass: 1},
+      kind: :positive, answer: www_a_rrset, trust_anchors: @anchors, now: NOW)
+    assert_equal [:insecure, :unsupported_algorithm], drive(state, fetches)
+  end
+
+  def test_supported_ds_next_to_an_unsupported_one_still_validates
+    sha1_ds = D::DS.new(name: "example.", ttl: 3600, key_tag: 12345, algorithm: 5, digest_type: 2, digest: "\x00".b * 32)
+    both = @root.sign_rrset("example.", W::TYPE[:DS], [sha1_ds, @example.ds])
+    fetches = base_fetches.merge(["example.", :DS] => Chain::Fetch.new(rrset: both, denial: nil))
+    state = Chain.start(query: {qname: "www.example.", qtype: W::TYPE[:A], qclass: 1},
+      kind: :positive, answer: www_a_rrset, trust_anchors: @anchors, now: NOW)
+    assert_equal :secure, drive(state, fetches).first
+  end
+
+  # Phase 6 spec B-8 (R-09): a DS pointing only at an RSA key longer than
+  # dnssec_max_rsa_bits is treated like an unsupported algorithm.
+  def test_ds_backed_only_by_an_oversized_rsa_key_is_insecure
+    rsa = OpenSSL::PKey::RSA.generate(2048)
+    n = rsa.n.to_s(2)
+    e = rsa.e.to_s(2)
+    key = D::DNSKEY.new(name: "example.", ttl: 3600, flags: 257, protocol: 3, algorithm: 8,
+      public_key: [e.bytesize].pack("C") + e + n)
+    ds = D::DS.new(name: "example.", ttl: 3600, key_tag: D.key_tag(key), algorithm: 8, digest_type: 2,
+      digest: DNSSEC.ds_digest(key, 2))
+    rrset = Chain::RRSet.new(owner: "example.", type: W::TYPE[:DNSKEY], rrs: [key].freeze, rrsigs: [].freeze)
+    fetches = base_fetches.merge(
+      ["example.", :DS] => Chain::Fetch.new(rrset: @root.sign_rrset("example.", W::TYPE[:DS], [ds]), denial: nil),
+      ["example.", :DNSKEY] => Chain::Fetch.new(rrset: rrset, denial: nil)
+    )
+    limits = Carbuncle::Resolver::Shared::LIMITS_V0.with(dnssec_max_rsa_bits: 1024)
+    state = Chain.start(query: {qname: "www.example.", qtype: W::TYPE[:A], qclass: 1},
+      kind: :positive, answer: www_a_rrset, trust_anchors: @anchors, now: NOW, limits: limits)
+    assert_equal [:insecure, :unsupported_key_size], drive(state, fetches)
+    assert_equal 2048, DNSSEC.rsa_modulus_bits(key.public_key)
+  end
+
   def flip(bytes)
     out = bytes.dup
     out.setbyte(out.bytesize - 1, out.getbyte(out.bytesize - 1) ^ 0x01)

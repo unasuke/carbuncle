@@ -15,6 +15,7 @@ module Carbuncle
         attr_reader dnssec_max_sig_verify: Integer
         attr_reader dnssec_max_key_try: Integer
         attr_reader nsec3_max_iterations: Integer
+        attr_reader dnssec_max_rsa_bits: Integer
         attr_reader per_client_qps: Integer
         attr_reader per_client_burst: Integer
         attr_reader per_ns_inflight: Integer
@@ -58,6 +59,7 @@ module Carbuncle
           dnssec_max_sig_verify: Integer,
           dnssec_max_key_try: Integer,
           nsec3_max_iterations: Integer,
+          dnssec_max_rsa_bits: Integer,
           per_client_qps: Integer,
           per_client_burst: Integer,
           per_ns_inflight: Integer,
