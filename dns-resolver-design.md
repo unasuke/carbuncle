@@ -409,9 +409,9 @@ end
 
 **サポートする DS digest type (v0)**: 2 (SHA-256)、4 (SHA-384) のみ。それ以外の digest しか提供しないゾーンは insecure 扱い。
 
-**Trust anchor のソース**: 設定 `dnssec.trust_anchor` で指定したファイルから DNSKEY または DS 形式で読み込む。**IANA root trust anchor の同梱はしない**。初期インストール手順 (`unbound-anchor` 等で取得して配置する) はオペレーションドキュメントに記載する。RFC 5011 自動更新の挙動は Phase 4 で実装、更新失敗時の挙動は「直近成功時の anchor を継続使用 + 警告ログ」。
+**Trust anchor のソース**: 設定 `dnssec.trust_anchor` で指定したファイルから DNSKEY または DS 形式で読み込む。**IANA root trust anchor の同梱はしない**。初期インストール手順 (`dns-root-data` パッケージ、または `unbound-anchor` 等で取得して配置する) はオペレーションドキュメントに記載する。RFC 5011 自動更新は Phase 4 で純粋層の状態機械だけを実装し、エンジンには未接続 (ADR-036 の 2026-11-02 訂正)。anchor は起動時に 1 度読むだけなので、root KSK のロールオーバーには anchor ファイルの更新 + 再起動で追従する。
 
-> **Phase 4 で確定/実装済み** (ADR-033〜040、`docs/dnssec.md`): Validator は `Pure::DNSSEC.validate_rrset` (1 RRset × DNSKEY 集合)、orchestration は独立した `Pure::DNSSEC::Chain` 状態機械による解決後 top-down パス (ADR-033/034)。canonical RDATA は `Codec.canonical_rdata` (RFC 4034 §6.2 + RFC 6840 §5.1 訂正、ADR-037)。algo 8/10/13/14/15/16・DS digest 2/4、Ed448 は OpenSSL 未対応時 insecure フォールバック (ADR-035)。`dnssec.trust_anchor` 設定時のみ有効、RFC 5011 管理状態は `dnssec.managed_keys_path` に永続 (ADR-036)。否認は NSEC/NSEC3 フル + aggressive NSEC (ADR-038)、EDE は DNSSEC 理由コードのみ (ADR-039)、CD/AD/DO は RFC 標準 (ADR-040)。
+> **Phase 4 で確定/実装済み** (ADR-033〜040、`docs/dnssec.md`): Validator は `Pure::DNSSEC.validate_rrset` (1 RRset × DNSKEY 集合)、orchestration は独立した `Pure::DNSSEC::Chain` 状態機械による解決後 top-down パス (ADR-033/034)。canonical RDATA は `Codec.canonical_rdata` (RFC 4034 §6.2 + RFC 6840 §5.1 訂正、ADR-037)。algo 8/10/13/14/15/16・DS digest 2/4、Ed448 は OpenSSL 未対応時 insecure フォールバック (ADR-035)。`dnssec.trust_anchor` 設定時のみ有効、RFC 5011 管理状態は `dnssec.managed_keys_path` に永続 (ADR-036。ただしエンジン未接続、同 ADR の 2026-11-02 訂正)。否認は NSEC/NSEC3 フル + aggressive NSEC (ADR-038)、EDE は DNSSEC 理由コードのみ (ADR-039)、CD/AD/DO は RFC 標準 (ADR-040)。
 
 ### 4.5 Cache データ構造
 
@@ -1118,7 +1118,7 @@ Ractor 構成では、暴走した Iterator / Validator Ractor を Supervisor �
 |------|------|---------------------|
 | `/etc/carbuncle/resolver.yaml` | 設定ファイル | `root:carbuncle`, 0640 |
 | `/etc/carbuncle/allow.txt` | allowlist | `root:carbuncle`, 0644 |
-| `/etc/carbuncle/root.key` | DNSSEC trust anchor | `carbuncle:carbuncle`, 0640 (RFC 5011 自動更新で書く) |
+| `/etc/carbuncle/root.key` | DNSSEC trust anchor | `carbuncle:carbuncle`, 0640 (RFC 5011 は未接続で、現状は読むだけ。Debian `dns-root-data` を使うなら `/usr/share/dns/root.key` を直接指す) |
 | `/var/lib/carbuncle/stats.db` | telemetry SQLite (WAL ファイル含む) | `carbuncle:carbuncle`, 0640 |
 | `/var/lib/carbuncle/blocklists/` | blocklist HTTP キャッシュ | `carbuncle:carbuncle`, 0750 |
 | `/run/carbuncle/control.sock` | Control Plane IPC socket | `carbuncle:carbuncle-web`, 0660 (mode 0660 + 専用 group) |
@@ -1812,6 +1812,8 @@ coalescing のメカニズムは Ractor (中央 Ractor) と Fiber (`Async::Condi
 
 **決定**: trust anchor は `dnssec.trust_anchor` (presentation 形式 DNSKEY/DS のファイルパス) で与える。**設定時のみ DNSSEC 検証が有効化**され、別 `enabled` フラグは持たない。IANA root anchor は同梱しない。RFC 5011 自動更新の管理状態は read-write の `dnssec.managed_keys_path` (既定は anchor 隣の `carbuncle-managed-keys.json`) に JSON で永続化し、再起動で hold-down 進捗を保持する。hold-down は add/remove とも 30 日、更新失敗時は直近成功 anchor を継続使用 + 警告ログ。
 
+**2026-11-02 訂正**: RFC 5011 自動更新はエンジンに接続されていなかった。状態機械 `Pure::DNSSEC::ManagedKeys` (`bootstrap` / `update_zone` / `load` / `save`) は純粋層にあってテストも通るが、FiberEngine・RactorEngine・SyncDriver のどれも呼ばず、`managed_keys_path` は Config に入るだけで読み書きされない。trust anchor は起動時に `dnssec.trust_anchor` を 1 度読むだけで、root KSK のロールオーバーには追従しない。Phase 4 の Updates には「driver 接続 (root DNSKEY 定期取得→update→保存) は engine 配線 (項目 10) で実施」とあったが、項目 10 で配線したのは検証パスだけで、この接続は抜けたままチェックリストが完了扱いになっていた。2026-10-11 の root KSK ロールオーバー (KSK-2017 → KSK-2024、key tag 38696) のあとの設計レビューで判明した。KSK-2017 だけの anchor では署名付きゾーンがすべて SERVFAIL (EDE 9) になることを手元で再現したが、本番は Debian `dns-root-data` の `/usr/share/dns/root.key` (KSK-2024 を含む) を使っていて影響はなかった。当面は anchor ファイルの更新 + 再起動で追従する運用とする (`docs/dnssec.md`)。接続するときは次の 3 点に注意する: (1) `managed_keys_path` の既定は anchor の隣なので、anchor がパッケージ管理のディレクトリ (`/usr/share/dns/`) にあると書けない。(2) DS 形式の anchor は `bootstrap` で Valid にならず、最初に取得した DNSKEY が add-pending (30 日) に入るので、その間は検証できない。(3) `save` は `File.write` で直接上書きしており、途中でクラッシュすると壊れうる (ADR-064 でも指摘)。
+
 **関連**: §4.4、`lib/carbuncle/resolver/pure/dnssec/trust_anchor.rb`、`lib/carbuncle/resolver/pure/dnssec/managed_keys.rb`、`lib/carbuncle/resolver/shared/config.rb`
 
 ---
@@ -2380,7 +2382,7 @@ Phase spec で大方針を覆す決定を入れたくなったら、それは本
 - [x] §16 Phase 別 spec の書き方規則
 - [x] §6 FiberEngine 実装 (Phase 3): 素 socket + `Fiber.scheduler` (ADR-028/029)、`Async::Condition` coalescing (ADR-030)、Ractor/Fiber 共有コード抽出 (ADR-031)、blocklist ローカル再読込の両 Engine 配線 (ADR-032)。conformance 3-way (sync/fiber/ractor) green
 - [x] §13 ADR-028〜032 追加
-- [x] §4.4 / §9.3.6 Phase 4 DNSSEC 実装 (ADR-033〜040): `Pure::DNSSEC` (validator/chain/denial/trust_anchor/managed_keys/aggressive_cache/ede/response)、`Codec.canonical_rdata`、`Wire::DnssecRR`、3 経路配線 (`Shared::DnssecValidation` + SyncDriver/Fiber/Ractor、Validator Pool 実検証)、KeyTrap 3 カウンタ消費、RFC 5011 / aggressive NSEC / EDE。`docs/dnssec.md` 運用ガイド。pure vectors + KeyTrap fuzz green、3-way conformance は Knot DNSSEC fixture で skip-gated
+- [x] §4.4 / §9.3.6 Phase 4 DNSSEC 実装 (ADR-033〜040): `Pure::DNSSEC` (validator/chain/denial/trust_anchor/managed_keys/aggressive_cache/ede/response)、`Codec.canonical_rdata`、`Wire::DnssecRR`、3 経路配線 (`Shared::DnssecValidation` + SyncDriver/Fiber/Ractor、Validator Pool 実検証)、KeyTrap 3 カウンタ消費、RFC 5011 (純粋層のみ、エンジン未接続 — ADR-036 の 2026-11-02 訂正) / aggressive NSEC / EDE。`docs/dnssec.md` 運用ガイド。pure vectors + KeyTrap fuzz green、3-way conformance は Knot DNSSEC fixture で skip-gated
 - [x] §13 ADR-033〜040 追加
 
 ### 残課題 (Phase spec / 別検証で扱う)

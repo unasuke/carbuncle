@@ -59,20 +59,38 @@ DS が認証付きで「存在しない」と示されたら、そのゾーン�
 
 ### 1. trust anchor の取得
 
-IANA root trust anchor は **同梱しない** (§4.4)。`unbound-anchor` などで取得
-して配置する:
+IANA root trust anchor は **同梱しない** (§4.4)。OS のパッケージか
+`unbound-anchor` で用意する。
+
+Debian / Ubuntu では `dns-root-data` パッケージが DNSKEY 形式の
+`/usr/share/dns/root.key` を提供する。本番 (vanadium) はこれを使っている:
 
 ```sh
-# DNSKEY または DS 形式の presentation ファイルを生成
+apt install dns-root-data
+```
+
+パッケージを使わない場合は `unbound-anchor` で生成する:
+
+```sh
 unbound-anchor -a /var/lib/carbuncle/root.key
 ```
 
-`root.key` は DNS presentation 形式の DNSKEY もしくは DS レコードであればよい
-(`;` コメント・`( )` 継続に対応)。例 (root KSK-2017 の DS 形式):
+anchor ファイルは DNS presentation 形式の DNSKEY もしくは DS レコードであればよい
+(`;` コメント・`( )` 継続に対応)。DS 形式で手書きする場合は、IANA の
+[root-anchors.xml](https://data.iana.org/root-anchors/root-anchors.xml) に載っている
+現行の root KSK をすべて書く。2026-11 時点では次の 2 行になる:
 
 ```
-. IN DS 20326 8 2 E06D44B80B8F1D39A95C0B0D7C65D08458E880409BBC683457104237C7F8EC8D
+. IN DS 20326 8 2 E06D44B80B8F1D39A95C0B0D7C65D08458E880409BBC683457104237C7F8EC8D ; KSK-2017
+. IN DS 38696 8 2 683D2D0ACB8C9B712A1948B27F741219298D0A450D612C483AF444A4C0FB2B16 ; KSK-2024
 ```
+
+> **KSK-2024 (key tag 38696) が必須**: 2026-10-11 の root KSK ロールオーバー以降、
+> root の DNSKEY RRset に署名しているのは KSK-2024 だけになった。KSK-2017 (20326)
+> しか持たない anchor では root の鍵を確立できず、**署名付きゾーンがすべて SERVFAIL
+> (EDE 9)** になる。未署名ゾーンは引けるので気づきにくい。確認方法は
+> 「トラブルシュート」を参照。KSK-2017 の行は残しておいてよい (revoke 後は何にも
+> 一致しなくなるだけ)。
 
 ### 2. 設定
 
@@ -80,31 +98,33 @@ YAML 設定の `dnssec:` ブロック:
 
 ```yaml
 dnssec:
-  trust_anchor: /var/lib/carbuncle/root.key        # 必須: これで検証 ON
-  managed_keys_path: /var/lib/carbuncle/managed-keys.json  # 任意 (既定: anchor 隣)
+  trust_anchor: /usr/share/dns/root.key   # 必須: これで検証 ON (dns-root-data の場合)
 ```
 
-- `dnssec.trust_anchor`: ブートストラップ anchor のファイルパス (read-only)。
-  **設定した時点で DNSSEC 検証が有効化される**。
-- `dnssec.managed_keys_path`: RFC 5011 自動更新の管理状態を書き込む read-write
-  ファイル。未指定なら trust anchor と同じディレクトリの
-  `carbuncle-managed-keys.json`。
+- `dnssec.trust_anchor`: anchor のファイルパス (read-only)。
+  **設定した時点で DNSSEC 検証が有効化される**。**起動時に 1 度だけ読む**ので、
+  ファイルを更新したらリゾルバを再起動する。
+- `dnssec.managed_keys_path`: RFC 5011 の管理状態を置く予定の read-write ファイル。
+  設定としては受け付けるが、**現状はどのエンジンも読み書きしない** (次節)。未指定なら
+  trust anchor と同じディレクトリの `carbuncle-managed-keys.json`。
 
-ファイルパーミッション: trust anchor / managed-keys はリゾルバ専用 UID のみが
-読み書きできるようにする (§9.3.6)。
+ファイルパーミッション: trust anchor は改竄されると検証が意味を失うので、書き込みは
+root (パッケージ管理) かリゾルバ専用 UID に限る (§9.3.6)。
 
-## RFC 5011 自動更新
+## root KSK のロールオーバー (RFC 5011 は未接続)
 
-root KSK ロールオーバーに自動追従する (ADR-036)。`dnssec.trust_anchor` を
-ブートストラップに、管理状態を `managed_keys_path` に永続化する
-(再起動で hold-down 進捗を保持)。
+**carbuncle は root KSK のロールオーバーに自動では追従しない。** RFC 5011 の状態機械
+(`Pure::DNSSEC::ManagedKeys`: add-pending / hold-down 30 日 / Valid / Missing /
+Revoked) は純粋層にあるが、どのエンジンからも呼ばれておらず、`managed_keys_path` も
+読み書きされない (ADR-036 の 2026-11-02 訂正)。trust anchor は起動時に
+`dnssec.trust_anchor` を 1 度読むだけ。
 
-- 新しい KSK を初めて見ると **add-pending** になり、**hold-down 30 日**経過後に
-  trust anchor へ取り込む (Valid)。
-- 既存鍵が REVOKE ビット付き (かつ当該鍵で自己署名) で現れたら **Revoked** に
-  し、以後 trust anchor として永久に使わない。
-- 更新の取得・検証に失敗したときは **直近成功時の anchor を継続使用**し、
-  警告ログを出す。
+運用で追従する:
+
+- `dns-root-data` の場合: パッケージ更新で `/usr/share/dns/root.key` に新しい KSK が
+  入る。**更新後に carbuncle を再起動する** (`systemctl restart carbuncle-resolver`)。
+- `unbound-anchor` の場合: 定期的に再実行してファイルを更新し、変わったら再起動する。
+- ロールオーバーの予定は IANA が告知する (<https://www.iana.org/dnssec>)。
 
 ## サポートするアルゴリズム
 
@@ -182,9 +202,26 @@ dig @127.0.0.1 -p 5353 +dnssec dnssec-failed.org
 確認の指針:
 - EDE 7/8 が出たら **リゾルバの時刻**を NTP で同期する (RRSIG は wall-clock で
   検証する)。
+- 署名付きゾーンが**どれも** EDE 9 になるなら trust anchor が古い (下記)。
 - EDE 9/10 が断続的に出るなら権威側の鍵ロール / 再署名のタイミング問題を疑う。
 - 特定ゾーンだけ常に bogus なら、まず権威ゾーン自体の DNSSEC 健全性を
   外部ツール (例 DNSViz) で確認する。
+
+### 署名付きゾーンがすべて SERVFAIL (EDE 9) になる
+
+trust anchor に、いま root の DNSKEY RRset を署名している KSK が無い。root の鍵を
+確立できないので、署名付きゾーンはすべて bogus になる (未署名ゾーンは引ける)。
+
+```sh
+# root の DNSKEY RRset を署名している KSK の key tag (7 列目。2026-11 時点は 38696)
+dig +dnssec +short . DNSKEY | grep '^DNSKEY'
+
+# anchor にその鍵があるか (DS 形式なら key tag、DNSKEY 形式なら公開鍵の先頭で探す)
+grep -E '38696|AwEAAa96jeuk' /usr/share/dns/root.key
+```
+
+鍵が無ければ anchor を更新して (`dns-root-data` を更新する、または上の DS 行を足す)
+再起動する。anchor は起動時にしか読まない。
 
 ### AD ビットが立たない
 

@@ -235,6 +235,9 @@ conformance (3 経路 + Knot 署名ゾーン) / KeyTrap fuzz。
 と、後続に送った 2 点 (aggressive NSEC の engine miss-path 接続 / 実 Knot fixture での
 3-way conformance 実走) のみ。詳細は下記 Updates と design doc §17。
 
+**2026-11-02 訂正**: RFC 5011 自動更新器は engine に接続されていなかった。該当項目を
+未完了に戻した (Updates の 2026-11-02、design doc ADR-036 の訂正)。
+
 ### 実装チェックリスト
 
 - [x] `Pure::Wire::DnssecRR` に DNSKEY/RRSIG/NSEC/NSEC3/DS の構造体 + codec decode 配線。
@@ -247,8 +250,10 @@ conformance (3 経路 + Knot 署名ゾーン) / KeyTrap fuzz。
       `dnssec.trust_anchor`/`dnssec.managed_keys_path` 検証・読込。設定時のみ検証 ON。
 - [x] 上流クエリ DO=1 (DNSSEC 有効時)、CD/AD bit = RFC 標準、`response_skeleton` の AD
       を検証結果で設定。
-- [x] RFC 5011 自動更新器 (root DNSKEY 定期取得、KSK 状態を `managed_keys_path` に永続、
-      hold-down 30 日、失敗時継続+警告)。
+- [ ] RFC 5011 自動更新器 (root DNSKEY 定期取得、KSK 状態を `managed_keys_path` に永続、
+      hold-down 30 日、失敗時継続+警告)。**2026-11-02 に未完了へ戻した**: 純粋層の状態機械
+      (`ManagedKeys`) だけで、engine への接続 (定期取得→update→保存) が未実施だった
+      (ADR-036 訂正)。
 - [x] aggressive NSEC: negative cache (LRU) を拡張し検証済み NSEC/NSEC3 範囲を保持・合成。
 - [x] EDE (RFC 8914) 6+7/8/9/10 を `Edns.options` にエンコード。
 - [x] エンジン配線: 各ドライバが解決後に Chain パスを駆動。RactorEngine の Validator Pool
@@ -426,6 +431,14 @@ conformance (3 経路 + Knot 署名ゾーン) / KeyTrap fuzz。
   NXDOMAIN+AD (上流未問い合わせ)、範囲外→SERVFAIL (上流フォールバック) を検証 (green)。
   conformance に live ケース追加 (skip-gated)。残る後続は (b) 実 fixture conformance 実走、
   (c) 手動 live のみ。全テスト・rbs・steep green。
+- 2026-11-02: **チェックリスト 7 の engine 接続が抜けていたと判明**。2026-06-16 の項目 7 は
+  「driver 接続は engine 配線 (項目10) で実施」としていたが、項目 10 で配線したのは検証パス
+  だけで、`ManagedKeys` を呼ぶエンジンは無く、`managed_keys_path` も読み書きされていない。
+  anchor は起動時に 1 度読むだけ。2026-10-11 の root KSK ロールオーバー (KSK-2024、
+  key tag 38696) のあとの設計レビューで判明した。KSK-2017 だけの anchor で署名付きゾーンが
+  全件 SERVFAIL (EDE 9) になることを手元で再現した。本番は `dns-root-data` の
+  `/usr/share/dns/root.key` が KSK-2024 を含んでいて影響なし。RFC 5011 の項目を未完了に
+  戻し、`docs/dnssec.md` を実態 (anchor 更新 + 再起動で追従) に合わせて書き換えた。
 
 ### 確定した設計 (バッチ別サマリ)
 
