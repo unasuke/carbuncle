@@ -36,6 +36,19 @@ class TestDnssecAggressiveCache < Minitest::Test
     assert_equal :nodata, cache.synthesize("a.example.", T[:TXT], W::CLASS_IN, NOW)
   end
 
+  # Phase 6 spec R-07 / RFC 8198 Appendix B: the parent's NSEC at a zone cut
+  # (NS, no SOA) spans names inside the child zone in canonical order; it
+  # must not let the cache answer for them.
+  def test_delegation_nsec_does_not_deny_names_below_the_cut
+    cache = AC.new(capacity: 100)
+    apex = nsec("example.", "child.example.", [T[:SOA], T[:NS], T[:RRSIG], T[:NSEC], T[:DNSKEY]])
+    cut = nsec("child.example.", "d.example.", [T[:NS], T[:DS], T[:RRSIG], T[:NSEC]])
+    cache.insert(zone: "example.", nsec: [apex, cut], expires_at: NOW + 3600)
+    assert_nil cache.synthesize("www.child.example.", T[:A], W::CLASS_IN, NOW)
+    assert_nil cache.synthesize("child.example.", T[:A], W::CLASS_IN, NOW),
+      "a cut's NSEC says nothing about types other than DS"
+  end
+
   def test_miss_returns_nil_for_uncovered_name
     cache = cache_with_example_nxdomain
     # name outside the cached range -> cannot synthesize -> upstream

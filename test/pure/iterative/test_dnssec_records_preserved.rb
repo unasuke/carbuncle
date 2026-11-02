@@ -69,6 +69,24 @@ class TestIterativeDnssecRecordsPreserved < Minitest::Test
       "dropping it forces DnssecValidation.build_chain to insecure")
   end
 
+  # Phase 6 spec R-05: a wildcard-expanded answer needs the authority's NSEC
+  # proof, so it must survive finalize_answer.
+  def test_positive_answer_preserves_authority_nsec_proof
+    st = primed("x.example.")
+    I.next_action(st) # :query_ns
+    a = W::RR::A.new(name: "x.example.", ttl: 60, addr: IPAddr.new("192.0.2.55").freeze)
+    rrsig = fake_rrsig(name: "x.example.", type_covered: W::TYPE[:A], signer: "example.")
+    nsec = D::NSEC.new(name: "example.", ttl: 60, next_domain: "z.example.",
+      types: [W::TYPE[:SOA], W::TYPE[:NS], W::TYPE[:NSEC], W::TYPE[:RRSIG]].freeze)
+    nsec_sig = fake_rrsig(name: "example.", type_covered: W::TYPE[:NSEC], signer: "example.")
+
+    st = I.apply_response(st, W.encode(mkmsg(st, answers: [a, rrsig], authority: [nsec, nsec_sig])), st.inflight_addr)
+
+    assert_equal :done, I.next_action(st)[0]
+    assert(st.final.authority.any? { |rr| rr.is_a?(D::NSEC) }, "NSEC proof kept in the authority")
+    assert(st.final.authority.any? { |rr| rr.is_a?(D::RRSIG) && rr.type_covered == W::TYPE[:NSEC] })
+  end
+
   def test_nxdomain_preserves_nsec_and_rrsigs_in_authority
     st = primed("missing.example.")
     I.next_action(st)

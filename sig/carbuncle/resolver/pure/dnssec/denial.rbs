@@ -12,6 +12,9 @@ module Carbuncle
           def self?.canonical_labels: (String) -> Array[String]
           def self?.verify_nsec_denial: (Array[untyped], String, Integer, String) -> Symbol?
           def self?.nsec_closest_encloser: (untyped, String) -> String?
+          def self?.delegation_nsec?: (untyped) -> bool
+          def self?.proves_wildcard_expansion?: (Array[untyped], String, String, String?, ?limits: untyped) -> bool
+          def self?.next_closer_name: (String, String) -> String?
           def self?.verify_nsec3_denial: (Array[untyped], String, Integer, String, ?limits: untyped, ?aggressive: bool) -> Symbol?
           def self?.index_nsec3: (Array[untyped]) -> Hash[Symbol, untyped]?
           def self?.nsec3_match: (Hash[Symbol, untyped], String, untyped) -> untyped

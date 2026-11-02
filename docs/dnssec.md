@@ -175,6 +175,22 @@ NXDOMAIN の closest encloser 証明、wildcard 存在/不在証明、NSEC3 opt-
 よる未署名委任の insecure 判定。NSEC3 反復回数が上限 (`nsec3_max_iterations`)
 を超えると bogus で打ち切る。
 
+偽造や壊れた応答に対する扱い (Phase 6 spec B-1):
+
+- **RRSIG の signer** がオーナー名と同じか祖先でない RRSIG (他のゾーンの鍵で署名された
+  もの) は捨てる。正しい RRSIG が残ればそれで検証し、1 枚も残らなければ bogus。
+- **RRSIG が複数**あれば、鍵に合うものを `dnssec_max_sig_verify` の範囲で順に試す。
+  1 枚でも検証できれば secure (期限切れの 1 枚で打ち切らない)。
+- **ワイルドカードで展開された正答** (RRSIG の Labels がオーナー名より少ない) は、
+  authority の NSEC/NSEC3 で「より近い名前が存在しない」ことを確かめられたときだけ
+  secure。証明が無ければ bogus。
+- **NSEC3 opt-out** で NXDOMAIN を示す応答は、名前の不在の証明にならない
+  (RFC 5155 §9.2) ので insecure (AD なし、SERVFAIL にもしない)。
+- **委任点の NSEC** (NS あり・SOA なし) は親ゾーンの記録なので、その配下の名前の
+  否認にも、DS 以外の型の NODATA にも使わない (RFC 6840 §4.1)。aggressive NSEC も同じ。
+- **ワイルドカード名そのものの NSEC/NSEC3** はワイルドカードが存在する証拠なので、
+  NXDOMAIN の証明に使わない。
+
 ### aggressive NSEC (RFC 8198)
 
 検証済みの NSEC/NSEC3 範囲をキャッシュに保持し、その範囲に収まる後続クエリは

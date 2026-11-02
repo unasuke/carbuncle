@@ -37,7 +37,8 @@ module Carbuncle
             :query,           # {qname:, qtype:, qclass:}
             :kind,            # :positive | :negative
             :answer,          # RRSet (positive) — the RRset to finally verify
-            :denial,          # Array<RRSet> (negative) — NSEC/NSEC3 proof RRsets
+            :denial,          # Array<RRSet> — NSEC/NSEC3 proof RRsets (negative), or
+            # the authority's proofs for a wildcard-expanded positive answer
             :signer_zone,     # zone whose apex DNSKEY signs the answer/denial
             :trust_anchors,   # TrustAnchor::Anchors
             :now, :limits,
@@ -55,10 +56,24 @@ module Carbuncle
           module_function
 
           # @param trust_anchors [TrustAnchor::Anchors]
+          # @param denial [Array<RRSet>, nil] negative: the proof; positive: the
+          #   authority's NSEC/NSEC3 (only consulted for a wildcard expansion)
           def start(query:, kind:, trust_anchors:, now:, answer: nil, denial: nil, limits: Shared::LIMITS_V0)
+            denial ||= []
+            # R-02 (Phase 6 spec B-1): an RRSIG counts only if its signer is the
+            # owner or one of its ancestors. A signature by some other zone's key
+            # is dropped, not trusted and not fatal — a forger could otherwise
+            # turn any unsigned name into a SERVFAIL by adding one.
+            signed_before = (kind == :positive) ? !answer.rrsigs.empty? : denial.any? { |s| !s.rrsigs.empty? }
+            answer = own_signers(answer) if kind == :positive
+            denial = denial.map { |s| own_signers(s) }
             rrsigs = (kind == :positive) ? answer.rrsigs : denial.flat_map(&:rrsigs)
             signer = rrsigs.first&.signer_name
-            return done_state(query, kind, trust_anchors, now, limits, :insecure, :no_rrsig) if signer.nil?
+            if signer.nil?
+              reason = signed_before ? :signer_mismatch : :no_rrsig
+              dnssec_state = signed_before ? :bogus : :insecure
+              return done_state(query, kind, trust_anchors, now, limits, dnssec_state, reason)
+            end
             signer = normalize(signer)
 
             State.new(
@@ -106,7 +121,7 @@ module Carbuncle
           def verify_action(state, rrset, dnskey_set, _tag)
             # KeyTrap backstop: cap resolution-wide signature verifications.
             return [:done, :bogus, :sig_verify_exceeded] if state.verify_count >= state.limits.dnssec_max_sig_verify
-            rrsig = pick_rrsig(rrset, dnskey_set)
+            rrsig = rrsig_candidates(rrset, dnskey_set)[state.scratch[:sig_idx] || 0]
             return [:done, :bogus, :rrsigs_missing] if rrsig.nil?
             canonical = Pure::DNSSEC.rrset_canonical_bytes(rrset.rrs, rrsig)
             [:verify, state.phase, canonical, rrsig, dnskey_set]
@@ -183,6 +198,15 @@ module Carbuncle
             state = state.with(verify_count: state.verify_count + 1)
             ok = (result.first == :secure)
             reason = result[1]
+            # R-12: a failed signature is not the end while another RRSIG over
+            # the same RRset matches the keys — try it (within the KeyTrap
+            # budget, which verify_action enforces).
+            idx = state.scratch[:sig_idx] || 0
+            if !ok && idx + 1 < rrsig_candidates(*verify_target(state)).length
+              return state.with(scratch: state.scratch.merge(sig_idx: idx + 1))
+            end
+            used = rrsig_candidates(*verify_target(state))[idx]
+            state = state.with(scratch: state.scratch.except(:sig_idx))
             case state.phase
             when :verify_ds
               return bogus(state, reason || :ds_bogus) unless ok
@@ -195,13 +219,48 @@ module Carbuncle
               return bogus(state, reason || :ds_denial_bogus) unless ok
               verify_more_or(state, :ds_denial) { confirm_insecure_delegation(state) }
             when :verify_answer
-              ok ? secure(state) : bogus(state, reason || :answer_bogus)
+              return bogus(state, reason || :answer_bogus) unless ok
+              wildcard_expanded?(state.answer, used) ? start_wildcard_proof(state, used) : secure(state)
             when :verify_denial
               return bogus(state, reason || :denial_bogus) unless ok
               verify_more_or(state, :denial) { confirm_denial(state) }
             else
               bogus(state, :internal_error)
             end
+          end
+
+          # The [rrset, keys] the current verify phase checks (mirrors next_action).
+          def verify_target(state)
+            case state.phase
+            when :verify_ds then [state.scratch[:ds_rrset], state.current_keys]
+            when :verify_dnskey then [state.scratch[:dnskey_rrset], state.scratch[:ds_matched_keys]]
+            when :verify_ds_denial, :verify_denial then [state.scratch[:denial_rrset], state.current_keys]
+            when :verify_answer then [state.answer, state.current_keys]
+            else [nil, []]
+            end
+          end
+
+          # R-05: the RRSIG's Labels field is shorter than the owner name, so the
+          # answer came from a wildcard (RFC 4035 §5.3.4).
+          def wildcard_expanded?(rrset, rrsig)
+            return false if rrset.nil? || rrsig.nil?
+            labels = Denial.canonical_labels(rrset.owner)
+            # Asking for "*.example." itself: Labels omits the "*" (RFC 4034
+            # §3.1.3), but nothing was expanded.
+            return false if labels.first == "*" && rrsig.labels == labels.length - 1
+            rrsig.labels < labels.length
+          end
+
+          # A wildcard answer is secure only once the authority's NSEC/NSEC3 show
+          # that no closer name exists. Verify those RRsets' signatures first,
+          # then check the proof's structure in confirm_denial.
+          def start_wildcard_proof(state, rrsig)
+            return bogus(state, :wildcard_proof_missing) if state.denial.empty?
+            labels = Denial.canonical_labels(state.answer.owner).last(rrsig.labels)
+            encloser = labels.empty? ? "." : labels.join(".") + "."
+            state.with(phase: :verify_denial,
+              scratch: state.scratch.merge(denial_remaining: state.denial.freeze, denial_rrset: state.denial.first,
+                wildcard_encloser: encloser))
           end
 
           # Verify each RRset in a denial set before checking proof structure.
@@ -254,13 +313,23 @@ module Carbuncle
           end
 
           def confirm_denial(state)
+            return confirm_wildcard_proof(state) if state.scratch[:wildcard_encloser]
             zone = state.signer_zone
             proof = denial_result(state, state.denial, state.query[:qname], state.query[:qtype], parent: zone)
             case proof
             when :nxdomain, :nodata then secure(state)
             when :insecure_delegation then state.with(result: {state: :insecure, reason: :unsigned_delegation})
+            # R-06: an Opt-Out span cannot prove a name absent (RFC 5155 §9.2).
+            when :optout_insecure then state.with(result: {state: :insecure, reason: :opt_out})
             else bogus(state, :denial_unproven)
             end
+          end
+
+          def confirm_wildcard_proof(state)
+            rrs = state.denial.flat_map(&:rrs)
+            proven = Denial.proves_wildcard_expansion?(rrs, state.answer.owner, state.scratch[:wildcard_encloser],
+              state.signer_zone, limits: state.limits)
+            proven ? secure(state) : bogus(state, :wildcard_proof_missing)
           end
 
           # Pick NSEC vs NSEC3 and run the structural proof in Denial.
@@ -281,12 +350,22 @@ module Carbuncle
 
           # === helpers =======================================================
 
-          # The signature over `rrset` whose key tag/algorithm matches a key in
-          # `dnskey_set` (so the verifier can actually try it).
-          def pick_rrsig(rrset, dnskey_set)
-            rrset.rrsigs.find do |sig|
-              dnskey_set.any? { |k| k.algorithm == sig.algorithm && Wire::DnssecRR.key_tag(k) == sig.key_tag }
-            end || rrset.rrsigs.first
+          # The signatures over `rrset` whose key tag/algorithm match a key in
+          # `dnskey_set` (so the verifier can actually try them), in order. With
+          # none matching, the first RRSIG stands in so the verifier reports why.
+          def rrsig_candidates(rrset, dnskey_set)
+            return [] if rrset.nil?
+            matching = rrset.rrsigs.select do |sig|
+              (dnskey_set || []).any? { |k| k.algorithm == sig.algorithm && Wire::DnssecRR.key_tag(k) == sig.key_tag }
+            end
+            matching.empty? ? rrset.rrsigs.first(1) : matching
+          end
+
+          # Keep only the RRSIGs whose signer is the RRset's owner or an
+          # ancestor of it (R-02).
+          def own_signers(rrset)
+            kept = rrset.rrsigs.select { |sig| Denial.ancestor_or_equal?(normalize(sig.signer_name), rrset.owner) }
+            (kept.length == rrset.rrsigs.length) ? rrset : rrset.with(rrsigs: kept.freeze)
           end
 
           # Ordered zone boundaries from the trust anchor down to signer_zone.

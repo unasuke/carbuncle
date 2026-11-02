@@ -90,6 +90,13 @@ module Carbuncle
             # rdata via Wire.rr_type — they are the "typed" answer in that case.
             plain = response.answers.reject { |rr| rr.is_a?(Pure::Wire::DnssecRR::RRSIG) }
             rrsigs = response.answers.select { |rr| rr.is_a?(Pure::Wire::DnssecRR::RRSIG) }
+            # The authority's NSEC/NSEC3 (+ RRSIGs) prove a wildcard expansion
+            # (Phase 6 spec R-05); keep them so a hit validates the same way.
+            nsec_types = [Pure::Wire::TYPE[:NSEC], Pure::Wire::TYPE[:NSEC3]]
+            rrsigs += response.authority.select do |rr|
+              rr.is_a?(Pure::Wire::DnssecRR::NSEC) || rr.is_a?(Pure::Wire::DnssecRR::NSEC3) ||
+                (rr.is_a?(Pure::Wire::DnssecRR::RRSIG) && nsec_types.include?(rr.type_covered))
+            end
             ttl = [response.answers.map(&:ttl).min, limits.positive_max_ttl].min
             Pure::Cache::Entry.new(
               owner: question.qname,

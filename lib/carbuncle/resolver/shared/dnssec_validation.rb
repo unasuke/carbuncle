@@ -208,7 +208,10 @@ module Carbuncle
           else
             rrset = answer_rrset(response, qname, qtype)
             return :insecure if rrset.nil? || rrset.rrsigs.empty?
-            DNS::Chain.start(query: query, kind: :positive, answer: rrset, trust_anchors: trust_anchors, now: now, limits: limits)
+            # The authority's NSEC/NSEC3 travel along: a wildcard-expanded answer
+            # needs them to prove no closer name exists (R-05).
+            DNS::Chain.start(query: query, kind: :positive, answer: rrset, denial: denial_rrsets(response),
+              trust_anchors: trust_anchors, now: now, limits: limits)
           end
         end
 

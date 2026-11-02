@@ -57,7 +57,12 @@ module Carbuncle
           def self?.denial_result: (State, Array[untyped], String, Integer, parent: String) -> Symbol?
           def self?.secure: (State) -> State
           def self?.bogus: (State, Symbol) -> State
-          def self?.pick_rrsig: (untyped, Array[untyped]) -> untyped
+          def self?.rrsig_candidates: (untyped, Array[untyped]?) -> Array[untyped]
+          def self?.own_signers: (untyped) -> untyped
+          def self?.verify_target: (State) -> [ untyped, Array[untyped]? ]
+          def self?.wildcard_expanded?: (untyped, untyped) -> bool
+          def self?.start_wildcard_proof: (State, untyped) -> State
+          def self?.confirm_wildcard_proof: (State) -> State
           def self?.zone_boundaries: (String, untyped) -> Array[String]
           def self?.parent_zone: (String) -> String
           def self?.normalize: (String?) -> String

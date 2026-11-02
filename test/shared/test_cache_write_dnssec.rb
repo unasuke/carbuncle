@@ -125,6 +125,26 @@ class TestCacheWriteDnssec < Minitest::Test
       "RRSIG is reconstructed from entry.rrsig so the cached-hit validator path can verify")
   end
 
+  # Phase 6 spec R-05: the wildcard proof round-trips through the cache and
+  # comes back in the authority section, not the answer.
+  def test_cache_hit_reconstructs_wildcard_proof_in_authority
+    a = W::RR::A.new(name: "x.example.", ttl: 60, addr: IPAddr.new("192.0.2.55").freeze)
+    rrsig = fake_rrsig(name: "x.example.", type_covered: W::TYPE[:A], signer: "example.")
+    nsec = D::NSEC.new(name: "example.", ttl: 60, next_domain: "z.example.",
+      types: [W::TYPE[:SOA], W::TYPE[:NS], W::TYPE[:NSEC], W::TYPE[:RRSIG]].freeze)
+    nsec_sig = fake_rrsig(name: "example.", type_covered: W::TYPE[:NSEC], signer: "example.")
+    q = W::Question.new(qname: "x.example.", qtype: W::TYPE[:A], qclass: W::CLASS_IN)
+    entry = CW.answer_entry(question: q, response: fake_response(answers: [a, rrsig], authority: [nsec, nsec_sig]),
+      limits: S::LIMITS_V0, now: 1.0)
+
+    st = I.apply_cache_hit(primed_for_qname("x.example."), entry, 1.0)
+    final = st.final
+    assert(final.answers.any? { |rr| rr.is_a?(D::RRSIG) && rr.type_covered == W::TYPE[:A] })
+    refute(final.answers.any? { |rr| rr.is_a?(D::NSEC) }, "NSEC must not land in the answer")
+    assert(final.authority.any? { |rr| rr.is_a?(D::NSEC) })
+    assert(final.authority.any? { |rr| rr.is_a?(D::RRSIG) && rr.type_covered == W::TYPE[:NSEC] })
+  end
+
   def test_cache_hit_reconstructs_nxdomain_with_nsec_and_rrsigs
     soa = W::RR::SOA.new(name: "example.", ttl: 300, mname: "ns.example.", rname: "a.example.",
       serial: 1, refresh: 3600, retry: 600, expire: 1_209_600, minimum: 300)

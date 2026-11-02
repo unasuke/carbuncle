@@ -71,19 +71,65 @@ module Carbuncle
             if match
               return nil if match.types.include?(qtype)
               return nil if match.types.include?(Wire::TYPE[:CNAME])
+              # R-07: an NSEC at a delegation point (NS, no SOA) is the parent's
+              # record. It speaks for the DS RRset only; every other type lives
+              # in the child zone (RFC 6840 §4.1).
+              return nil if delegation_nsec?(match) && qtype != Wire::TYPE[:DS]
               return :nodata
             end
 
             # NXDOMAIN: an NSEC covers qname AND an NSEC covers *.closest-encloser.
-            cover = nsec_rrs.find { |n| covered_by?(n.name, n.next_domain, qname) }
+            # Neither may be a delegation-point NSEC whose owner is above the name
+            # it would deny: names below a cut belong to the child (R-07).
+            usable = nsec_rrs.reject { |n| delegation_nsec?(n) && ancestor_or_equal?(n.name, qname) }
+            cover = usable.find { |n| covered_by?(n.name, n.next_domain, qname) }
             return nil unless cover
             ce = nsec_closest_encloser(cover, qname)
             return nil unless ce
             wildcard = "*.#{ce}"
             return nil unless name_cmp(wildcard, qname) != 0 # sanity
-            wc_match = nsec_rrs.any? { |n| name_cmp(n.name, wildcard) == 0 }
-            wc_cover = nsec_rrs.any? { |n| covered_by?(n.name, n.next_domain, wildcard) }
-            (wc_match || wc_cover) ? :nxdomain : nil
+            # R-08: an NSEC *owned by* the wildcard proves it exists, so the name
+            # would have been synthesized — that is not an NXDOMAIN proof.
+            return nil if nsec_rrs.any? { |n| name_cmp(n.name, wildcard) == 0 }
+            wc_cover = usable.any? { |n| covered_by?(n.name, n.next_domain, wildcard) }
+            wc_cover ? :nxdomain : nil
+          end
+
+          # NS without SOA: the parent side of a zone cut.
+          def delegation_nsec?(nsec)
+            nsec.types.include?(Wire::TYPE[:NS]) && !nsec.types.include?(Wire::TYPE[:SOA])
+          end
+
+          # R-05 (RFC 4035 §5.3.4 / RFC 5155 §8.8): does the proof show that no
+          # name closer to `qname` than `encloser` exists, so the wildcard at
+          # `encloser` legitimately answered?
+          def proves_wildcard_expansion?(rrs, qname, encloser, zone, limits: Shared::LIMITS_V0)
+            qname = normalize(qname)
+            encloser = normalize(encloser)
+            nsec3 = rrs.select { |r| r.is_a?(Wire::DnssecRR::NSEC3) }
+            unless nsec3.empty?
+              return false unless nsec3.all? { |n| same_params?(n, nsec3.first) }
+              return false unless nsec3.first.hash_algorithm == 1
+              return false if nsec3.first.iterations > limits.nsec3_max_iterations
+              indexed = index_nsec3(nsec3)
+              return false if indexed.nil?
+              next_closer = next_closer_name(qname, encloser)
+              return false if next_closer.nil?
+              return !nsec3_cover(indexed, next_closer, nsec3.first).nil?
+            end
+            nsec = rrs.select { |r| r.is_a?(Wire::DnssecRR::NSEC) }
+            cover = nsec.find { |n| covered_by?(n.name, n.next_domain, qname) }
+            return false unless cover
+            return false if delegation_nsec?(cover) && ancestor_or_equal?(cover.name, qname)
+            name_cmp(nsec_closest_encloser(cover, qname).to_s, encloser) == 0
+          end
+
+          # The ancestor of qname one label longer than encloser.
+          def next_closer_name(qname, encloser)
+            ql = canonical_labels(qname)
+            el = canonical_labels(encloser)
+            return nil unless ql.length > el.length
+            ql.last(el.length + 1).join(".") + "."
           end
 
           # Closest encloser for NSEC NXDOMAIN: the longest ancestor of qname that
@@ -132,15 +178,20 @@ module Carbuncle
               return :insecure_delegation
             end
 
-            # RFC 8198 §5.2: an opt-out covering NSEC3 does not prove the name's
-            # non-existence, so it cannot be used for aggressive synthesis.
-            return nil if aggressive && (nc_cover.flags & OPT_OUT) != 0
+            if (nc_cover.flags & OPT_OUT) != 0
+              # RFC 8198 §5.2: an opt-out covering NSEC3 does not prove the name's
+              # non-existence, so it cannot be used for aggressive synthesis.
+              return nil if aggressive
+              # R-06 / RFC 5155 §9.2: an unsigned delegation may hide in the
+              # span, so this is no proof of absence — never AD, but not bogus.
+              return :optout_insecure
+            end
 
             # §8.4 Name Error: also need the wildcard at the closest encloser
-            # covered (or, opt-out, accept the next-closer cover alone for DS).
+            # covered. A *matching* NSEC3 proves the wildcard exists (R-08).
             wildcard = "*.#{ce}"
-            wc_cover = nsec3_cover(indexed, wildcard, params) || nsec3_match(indexed, wildcard, params)
-            wc_cover ? :nxdomain : nil
+            return nil if nsec3_match(indexed, wildcard, params)
+            nsec3_cover(indexed, wildcard, params) ? :nxdomain : nil
           end
 
           # Build [{owner_hash, record}] + a hash->record map; nil on bad base32.

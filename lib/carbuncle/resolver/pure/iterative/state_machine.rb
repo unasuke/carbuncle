@@ -514,11 +514,20 @@ module Carbuncle
             rcode = (entry.negative == :nxdomain) ? Wire::RCODE[:nxdomain] : Wire::RCODE[:noerror]
             build_response(state, rcode: rcode, answers: state.cname_answer_rrs, authority: authority, additional: [])
           else
-            answers = state.cname_answer_rrs + entry.rdata.map { |rr| age.call(rr) } + rrsigs
-            build_response(state, rcode: Wire::RCODE[:noerror], answers: answers, authority: [], additional: [])
+            # A positive entry may also carry the authority's NSEC/NSEC3 proof
+            # for a wildcard expansion (R-05); those go back to the authority.
+            proof, sigs = rrsigs.partition { |rr| denial_proof_record?(rr) }
+            answers = state.cname_answer_rrs + entry.rdata.map { |rr| age.call(rr) } + sigs
+            build_response(state, rcode: Wire::RCODE[:noerror], answers: answers, authority: proof, additional: [])
           end
         end
         private_class_method :build_response_from_cache
+
+        def self.denial_proof_record?(rr)
+          rr.is_a?(Wire::DnssecRR::NSEC) || rr.is_a?(Wire::DnssecRR::NSEC3) ||
+            (rr.is_a?(Wire::DnssecRR::RRSIG) && [Wire::TYPE[:NSEC], Wire::TYPE[:NSEC3]].include?(rr.type_covered))
+        end
+        private_class_method :denial_proof_record?
 
         def self.randomize_case(qname, entropy)
           out = String.new(encoding: Encoding::ASCII_8BIT)
@@ -619,7 +628,10 @@ module Carbuncle
                 rr.name.downcase == state.qname &&
                 (rr.type_covered == state.qtype || rr.type_covered == Wire::TYPE[:CNAME])
             end
-            settle(state, :answer, answers + rrsigs)
+            # A wildcard-expanded answer is only secure with the authority's
+            # NSEC/NSEC3 proving no closer name exists (Phase 6 spec R-05), so
+            # those ride along too.
+            settle(state, :answer, answers + rrsigs, authority: denial_proof_records(msg))
           else
             settle(state, :answer, answers)
           end
@@ -638,6 +650,16 @@ module Carbuncle
           settle(state, :nodata, preserve_denial_authority(state, msg))
         end
         private_class_method :finalize_nodata
+
+        # NSEC/NSEC3 in the authority section plus the RRSIGs over them.
+        def self.denial_proof_records(msg)
+          nsec_types = [Wire::TYPE[:NSEC], Wire::TYPE[:NSEC3]]
+          msg.authority.select do |rr|
+            rr.is_a?(Wire::DnssecRR::NSEC) || rr.is_a?(Wire::DnssecRR::NSEC3) ||
+              (rr.is_a?(Wire::DnssecRR::RRSIG) && nsec_types.include?(rr.type_covered))
+          end
+        end
+        private_class_method :denial_proof_records
 
         def self.preserve_denial_authority(state, msg)
           if state.dnssec
@@ -660,7 +682,7 @@ module Carbuncle
         # @param kind [:answer, :nxdomain, :nodata, :fail]
         # @param payload [Array<RR>|Symbol] answer RRs (:answer), authority SOA
         #   (:nxdomain/:nodata), or an rcode symbol (:fail)
-        def self.settle(state, kind, payload)
+        def self.settle(state, kind, payload, authority: [])
           if state.sidequery
             if kind == :answer
               rr_class = (state.qtype == Wire::TYPE[:AAAA]) ? Wire::RR::AAAA : Wire::RR::A
@@ -680,7 +702,7 @@ module Carbuncle
           when :answer
             # Prepend any CNAME RRs followed to get here so the client sees the
             # full chain (qname CNAME ... target, target <qtype> ...).
-            resp = build_response(state, rcode: Wire::RCODE[:noerror], answers: state.cname_answer_rrs + payload, authority: [], additional: [])
+            resp = build_response(state, rcode: Wire::RCODE[:noerror], answers: state.cname_answer_rrs + payload, authority: authority, additional: [])
             state.with(phase: :done, final: resp)
           when :nxdomain
             resp = build_response(state, rcode: Wire::RCODE[:nxdomain], answers: state.cname_answer_rrs, authority: payload, additional: [])
