@@ -65,14 +65,12 @@ class TestConfigDoh < Minitest::Test
     end
   end
 
-  def test_doh_with_default_engine_is_rejected
-    # The default engine is "ractor", so omitting the key must fail too rather
-    # than silently binding nothing.
+  def test_doh_with_default_engine_is_accepted
+    # The default engine is "fiber" (ADR-073), so omitting the key is fine.
     with_tls do |tls|
-      err = assert_raises(C::ValidationError) do
-        C.build({listen: {doh: ["127.0.0.1:8443"], tls: tls}})
-      end
-      assert_match(/listen\.doh requires engine: fiber/, err.message)
+      config = C.build({listen: {doh: ["127.0.0.1:8443"], tls: tls}})
+      assert_equal "fiber", config.engine
+      assert(config.listen_specs.any? { |s| s[:transport] == :doh })
     end
   end
 

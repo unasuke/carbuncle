@@ -22,7 +22,7 @@
 #     --config /etc/carbuncle/resolver.yaml \
 #     --root-hints /etc/carbuncle/named.root
 
-engine: ractor
+engine: fiber   # default since ADR-073; ractor is opt-in and unsupervised
 
 listen:
   # Bind on all interfaces for LAN clients. Restrict to a single address with
@@ -33,8 +33,8 @@ listen:
   # on 853. `tls` is a single block shared by every `dot` entry; cert/key are
   # loaded once at startup (restart to pick up renewed certs). See docs/dot.md.
   # dot: ["0.0.0.0:853"]
-  # DNS-over-HTTPS listener (Phase 5, RFC 8484). Requires `engine: fiber` above
-  # — with the default ractor engine the resolver refuses to start. Bind to a
+  # DNS-over-HTTPS listener (Phase 5, RFC 8484). Requires `engine: fiber` (the
+  # default) — with `engine: ractor` the resolver refuses to start. Bind to a
   # tailnet/LAN address: exposing this to the internet needs open-resolver
   # protections that are NOT implemented. See docs/doh.md.
   # doh: ["100.64.0.1:443"]

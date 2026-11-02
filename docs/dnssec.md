@@ -172,9 +172,10 @@ covering NSEC3 では合成しない (§5.2)。
 | `dnssec_max_key_try` | 4 | 1 RRset の検証で試す DNSKEY 数 |
 | `nsec3_max_iterations` | 150 | NSEC3 ハッシュ反復回数 |
 
-RactorEngine では検証が Validator Pool Ractor 上で動くため、暴走しても
-Listener / Iterator はブロックされず、Supervisor が暴走 Validator を kill
-できる。
+RactorEngine では検証が Validator Pool Ractor 上で動くため、重い検証があっても
+Listener はブロックされない。ただし Ractor は外から kill できず、Supervisor も
+起動されていない (ADR-021 の訂正) ので、止まった Validator を回収する仕組みは無い。
+FiberEngine は検証をリアクタ上で同期的に行う。
 
 ## トラブルシュート
 

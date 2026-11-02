@@ -3,6 +3,10 @@
 Phase 1.5 spec §6.10 / Q8 — RactorEngine の運用者向け解説と寄稿者向け
 ドキュメントを 1 ファイルに 2 部構成でまとめたもの。
 
+> **既定エンジンではない** (ADR-073)。本番は `engine: fiber` (既定) で動いている。
+> RactorEngine は `engine: ractor` を明示したときだけ使われ、Supervisor が起動されて
+> いないので、死んだ Ractor は再生成されない。
+
 ## 読者
 
 - **運用者** (家庭内 / 小規模 LAN で carbuncle を立てたい人): Part I (§1〜§4) を読む
@@ -55,12 +59,12 @@ sudo journalctl -u carbuncle-resolver -f
   ```sh
   echo '{"jsonrpc":"2.0","method":"stats","id":1}' | socat - UNIX-CONNECT:/run/carbuncle/control.sock
   ```
-- `supervisor.ractor_died` event がログに出ているかを `journalctl` で grep
-- `ractor_died` が短期間に複数回出ている → Phase 1 spec Q41 通り 1 分 3 回超で
-  Supervisor 自身が raise して process 落ちるので、systemd で再起動される
-- 落ちる前のスタックトレースは `ractor_died` event の payload に乗らないので、
-  自分で `journalctl -u carbuncle-resolver | grep error` で iterator.unexpected_error
-  などを拾う
+- **Supervisor は起動されていない** (ADR-021 / ADR-073)。Ractor が死んでも再生成
+  されず、`supervisor.ractor_died` も出ない。起動時の `driver.ractor_unsupervised`
+  (warn) はこのことを示す。本番は `engine: fiber` (既定) を使う
+- Ractor 内の例外は `journalctl -u carbuncle-resolver | grep error` で
+  iterator.unexpected_error などを拾う。止まった Ractor を戻すにはプロセスを
+  再起動する
 
 ### SERVFAIL が増えた
 
@@ -187,8 +191,9 @@ per-query span を集計する。
 
 Ractor 内で発生した例外は `Ractor#value` を呼んだ時点で `Ractor::RemoteError`
 として再 raise される。`Supervisor` (lib/.../engines/ractor/supervisor.rb)
-は `Ractor.select(*ractors)` で例外を拾っており、`supervisor.ractor_died`
-event で原因クラスとメッセージを残す。
+は `Ractor.select(*ractors)` で例外を拾い `supervisor.ractor_died` event を
+出す作りだが、**Engine から起動されていない** (`@supervisor = nil`、ADR-021 の
+訂正) ので、今はこの経路は動かない。
 
 ### テスト時の Ractor リーク防止
 

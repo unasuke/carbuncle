@@ -1598,6 +1598,8 @@ P1-S5 計測値 (Ruby 4.0.4、`02_response_a.bin` を 10000 回 round-trip):
 
 **トレードオフ**: 1 分 3 回 という閾値は Phase 1 では固定値。Phase 2 計測後に調整可能にするかは ADR 別途。
 
+**2026-11-02 訂正**: Supervisor は一度も起動されていなかった。`Engines::Ractor::Supervisor` は実装されているが、`Engine` は `@supervisor = nil` のままで `Supervisor#monitor` を呼ぶ箇所が無い。死んだ Ractor は再生成されず、`supervisor.ractor_died` も出ず、1 分 3 回でプロセスを落とす経路も動いていない。仮に起動しても、`handle_death` の `raise` はループの `rescue => e` に飲まれてプロセスは落ちない。設計レビュー (Phase 6 spec R-29) で判明した。本番は FiberEngine で動いているので、Supervisor を直す代わりに既定エンジンを `fiber` に変え (ADR-073)、`engine: ractor` で起動したときは `driver.ractor_unsupervised` を warn で出す。Supervisor の起動は、Ractor を本番で使う予定ができたときに別 spec で行う。
+
 **関連**: §7.9 / Phase 1 spec Q41
 
 ### ADR-022: Ractor `receive(timeout:)` / `select(..., timeout:)` 未サポートのフォールバック
@@ -1615,6 +1617,8 @@ P1-S5 計測値 (Ruby 4.0.4、`02_response_a.bin` を 10000 回 round-trip):
 **トレードオフ**:
 - Ractor 内 Thread が増えるとデバッグ複雑度が上がる (Ractor が「自分の中の Thread を持つ」設計は珍しい)
 - socket close 駆動の stop は close 順序を間違えると Ractor が hang する。Engine#stop のシャットダウンシーケンスを慎重に書く
+
+**2026-11-02 訂正**: 「stop シグナル non-blocking 確認: socket close 駆動。Engine#stop が listener socket を close する」は実装されていない。listener のソケットは Ractor の中で作られ、`Engine#shutdown_sequence` は各 Ractor に `:stop` を送るだけで、ソケットは閉じない。listener ワーカーは次の `Ractor.receive` でしか `:stop` を受けないので、応答を返さないまま死んだ Iterator を待っているワーカーは停止もしない。Supervisor も起動されていない (ADR-021 の訂正)。設計レビュー (Phase 6 spec R-29) で判明し、Ractor を既定エンジンから外した (ADR-073) うえで、修正は後続に送った。
 
 **関連**: §7.10、Phase 1 spec P1-S2 (`spikes/phase1/p1_s2.md`)
 
@@ -2041,7 +2045,7 @@ coalescing のメカニズムは Ractor (中央 Ractor) と Fiber (`Async::Condi
 **決定**: DoH を **FiberEngine 限定**とし、§5.1 への初の明示的な例外として記録する。
 
 - **3-way conformance の対象に含めない**。`test/engines/conformance/` は DoH を扱わない。
-- **`engine: ractor` (省略時の既定を含む) + `listen.doh` は起動時に `Config::ValidationError`** で落とす。メッセージは `listen.doh requires engine: fiber` を含む。黙ってリスナが立たないのが最悪の結果であり、engine を勝手に fiber に切り替えるのはもっと悪い。既定 engine (`"ractor"`) 自体は本 Phase では変えない。
+- **`engine: ractor` (省略時の既定を含む) + `listen.doh` は起動時に `Config::ValidationError`** で落とす。メッセージは `listen.doh requires engine: fiber` を含む。黙ってリスナが立たないのが最悪の結果であり、engine を勝手に fiber に切り替えるのはもっと悪い。既定 engine (`"ractor"`) 自体は本 Phase では変えない (ADR-073 で `"fiber"` に変更した)。
 
 **根拠**: HTTP/2 を自前実装しない (ADR-055) 以上、fiber 前提のライブラリに乗ることは avoidable ではない。等価性を守るために DoH を諦めるか、等価性に例外を作るかの二択で、後者を選んだ。例外を**設定エラーとして可視化する**ことで、「動くはずのものが動かない」形にはしない。
 
@@ -2246,6 +2250,16 @@ sudo journalctl -u carbuncle-resolver --since "-7d" -o cat \
 853 を tailnet の外に開くなら前提が変わるので、そのタイミングで再評価すること。
 
 **関連**: ADR-041 (先行事例)、ADR-047 / ADR-049 (層 1 のイベントと接続再利用)、`Shared::TelemetryDB::DOT_EVENTS`、各エンジンの telemetry、`docs/telemetry-schema.md` §4。
+
+### ADR-073: 既定エンジンを fiber にする
+
+**背景**: `Config.build` は `engine` を省略すると `"ractor"` を選んでいた。本番 (vanadium) は FiberEngine で動いており、Phase 5 の DoH / ADoT は Fiber 限定 (ADR-056 / ADR-062)。一方 RactorEngine は、安全網として設計した Supervisor が一度も起動されておらず (ADR-021 の訂正)、Ractor が死んでも再生成されない。設定を省略しただけで、本番で使っていない、監視も無いエンジンが選ばれる状態だった。設計レビュー (Phase 6 spec R-29) で指摘された。
+
+**決定**: 既定エンジンを `"fiber"` にする。RactorEngine は `engine: ractor` (または `--engine ractor`) を明示したときだけ使い、起動時に `driver.ractor_unsupervised` を warn で 1 回出す。Ractor の挙動自体は変えない。正しさに関わる修正 (pure / shared 層とその呼び出し側) は今後も Ractor に入れるが、運用の安全網 (Supervisor の起動、`receive_for` の空回り、上流 TCP の connect timeout、制御面 Ractor の inbox) は Ractor を本番で使う予定ができたときに別 spec で扱う。
+
+**影響**: `engine` を省略していた設定は Fiber で起動するようになる。`listen.doh` / `upstream.adot` を `engine` 省略で書いた設定は、これまで設定エラーだったが起動するようになる。`engine: ractor` を明示した設定は変わらない。
+
+**関連**: ADR-021 / ADR-022 (訂正)、ADR-056、ADR-062、Phase 6 spec §4 判断 1、`shared/config.rb`、`engines/ractor/engine.rb`、`docs/ractor-engine.md`。
 
 ---
 

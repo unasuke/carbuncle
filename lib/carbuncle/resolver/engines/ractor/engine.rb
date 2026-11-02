@@ -174,6 +174,9 @@ module Carbuncle
               iterator_count: iterators.size,
               listener_count: listeners_by_id.size
             }]
+            # ADR-073: the Supervisor is never started, so a Ractor that dies is
+            # not respawned. Say so once rather than let it look supervised.
+            telemetry << [:event, :warn, "driver.ractor_unsupervised", {}]
 
             install_signal_traps
             # Wait on a pipe, not a Queue. When this runs on the main thread

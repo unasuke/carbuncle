@@ -33,8 +33,9 @@ listen:
 ```
 
 - **`engine: fiber` が必須**。DoH は FiberEngine にしか実装していない (ADR-056)。
-  `engine` を省略すると既定の `ractor` になり、**起動時に設定エラーで落ちる**
-  (`listen.doh requires engine: fiber`)。黙ってリスナが立たないことはない。
+  `engine` を省略すると既定の `fiber` になる (ADR-073)。`engine: ractor` を明示すると
+  **起動時に設定エラーで落ちる** (`listen.doh requires engine: fiber`)。黙ってリスナが
+  立たないことはない。
 - `listen.doh` があれば `listen.tls` は必須。DoT と同じ証明書・同じ検証を使う。
 - `doh_path` は**完全一致・大文字小文字を区別**して照合する。`/dns-query/` は
   別のパスとして 404 になる。書式は先頭 `/`、2〜128 文字、印字可能 ASCII、
@@ -149,8 +150,8 @@ Firefox からも繋がる状態になっている。
 
 ## トラブルシュート
 
-- **起動しない / DoH だけ立たない**: `engine: fiber` になっているか。既定は `ractor` で、
-  その場合は設定エラーで**起動自体が失敗**する (`journalctl` に出る)。
+- **起動しない / DoH だけ立たない**: `engine: ractor` を指定していないか。その場合は
+  設定エラーで**起動自体が失敗**する (`journalctl` に出る)。既定は `fiber`。
 - **404 が返る**: `doh_path` の完全一致。末尾スラッシュ、大文字小文字に注意。
 - **クライアントが繋がらないが `curl --doh-url` は通る**: 証明書チェーンか ALPN を疑う。
   上の `openssl s_client` で確認する。

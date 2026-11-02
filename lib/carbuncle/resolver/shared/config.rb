@@ -161,7 +161,9 @@ module Carbuncle
         # @param overrides [Hash] CLI flags that take precedence over YAML
         # @return [Config]
         def self.build(hash, overrides: {})
-          engine = overrides[:engine] || hash[:engine] || "ractor"
+          # Production runs the FiberEngine; the RactorEngine's Supervisor is
+          # never started, so it is opt-in only (ADR-073).
+          engine = overrides[:engine] || hash[:engine] || "fiber"
           listen_specs = build_listen_specs(hash, overrides, engine)
           doh_path = build_doh_path(hash[:listen] || {})
           policy_block = hash[:policy] || {}

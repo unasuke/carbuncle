@@ -43,9 +43,10 @@ class TestConfigAdot < Minitest::Test
     end
   end
 
-  def test_omitted_engine_is_ractor_and_fails
-    err = assert_raises(C::ValidationError) { C.build({upstream: {adot: {enabled: true}}}) }
-    assert_match(/requires engine: fiber/, err.message)
+  def test_omitted_engine_is_fiber_and_accepted
+    # The default engine is "fiber" (ADR-073).
+    adot = C.build({upstream: {adot: {enabled: true}}}).upstream.adot
+    assert adot.enabled?
   end
 
   def test_rejected_in_forwarding_mode

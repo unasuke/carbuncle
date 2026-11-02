@@ -220,7 +220,7 @@ systemd-analyze verify deploy/systemd/carbuncle-resolver.service
 (dev 例) と `lib/carbuncle/resolver/shared/config.rb` を参照。
 
 ```yaml
-engine: ractor
+engine: fiber            # 既定。ractor は明示したときだけ (Supervisor 未起動、ADR-073)
 
 listen:
   udp: ["0.0.0.0:53"]    # default は 127.0.0.1:5353 (udp+tcp)
