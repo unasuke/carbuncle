@@ -94,14 +94,15 @@ module Carbuncle
                     # line must be present and match. We bound the read with
                     # IO.select so a client that connects and goes silent does
                     # not lock up the server.
+                    pending = +"" # bytes read past a line, for the next one
                     if tok
-                      auth_line = Carbuncle::Resolver::Engines::Ractor::ControlPlaneRactor.gets_with_timeout(conn, 2.0)
+                      auth_line = Carbuncle::Resolver::Engines::Ractor::ControlPlaneRactor.gets_with_timeout(conn, 2.0, pending)
                       if auth_line.nil? || !Carbuncle::Resolver::Engines::Ractor::ControlPlaneRactor.token_ok?(auth_line, tok)
                         conn.puts(JSON.generate({jsonrpc: "2.0", error: {code: -32001, message: "unauthorized"}, id: nil}))
                         next
                       end
                     end
-                    line = Carbuncle::Resolver::Engines::Ractor::ControlPlaneRactor.gets_with_timeout(conn, 2.0)
+                    line = Carbuncle::Resolver::Engines::Ractor::ControlPlaneRactor.gets_with_timeout(conn, 2.0, pending)
                     if line.nil?
                       next
                     end
@@ -141,8 +142,8 @@ module Carbuncle
           # Thin delegators to Shared::ControlPlane (ADR-031). Signatures match
           # the pre-Phase-3 API so test/control/* keeps calling these directly.
 
-          def self.gets_with_timeout(conn, timeout)
-            Carbuncle::Resolver::Shared::ControlPlane.gets_with_timeout(conn, timeout)
+          def self.gets_with_timeout(conn, timeout, pending = +"")
+            Carbuncle::Resolver::Shared::ControlPlane.gets_with_timeout(conn, timeout, pending)
           end
 
           def self.token_ok?(auth_line, token)

@@ -5,6 +5,7 @@ module Carbuncle
         class ControlPlane
           POLL_INTERVAL: Float
           GETS_TIMEOUT: Float
+          MAX_CONNECTIONS: Integer
 
           class Backend
             @engine: untyped
@@ -20,6 +21,7 @@ module Carbuncle
           @socket_path: String
           @token: String?
           @server: untyped
+          @conns: Integer
 
           def initialize: (engine: untyped, socket_path: String, ?token: String?) -> void
           def run: (untyped task) -> void

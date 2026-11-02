@@ -19,6 +19,9 @@ module Carbuncle
           SP = Carbuncle::Resolver::Shared::ControlPlane
           POLL_INTERVAL = 0.5
           GETS_TIMEOUT = 2.0
+          # Connections served at once (Phase 6 spec C-5); more are closed on
+          # accept. A constant: only an operator uses this socket.
+          MAX_CONNECTIONS = 16
 
           # Backend protocol adapter (Shared::ControlPlane expects these). The
           # FiberEngine implements the side effects directly (same thread).
@@ -53,6 +56,7 @@ module Carbuncle
             @socket_path = socket_path
             @token = token
             @server = nil
+            @conns = 0
           end
 
           def run(task)
@@ -74,7 +78,20 @@ module Carbuncle
               end
               conn = @server.accept_nonblock(exception: false)
               next if conn == :wait_readable || conn.nil?
-              task.async { handle_conn(conn, backend) }
+              if @conns >= MAX_CONNECTIONS
+                begin
+                  conn.close
+                rescue
+                  nil
+                end
+                next
+              end
+              @conns += 1
+              task.async do
+                handle_conn(conn, backend)
+              ensure
+                @conns -= 1
+              end
             rescue IOError, Errno::EBADF
               break
             end
@@ -98,14 +115,15 @@ module Carbuncle
           end
 
           def handle_conn(conn, backend)
+            pending = +"" # bytes read past a line, for the next one
             if @token
-              auth_line = SP.gets_with_timeout(conn, GETS_TIMEOUT)
+              auth_line = SP.gets_with_timeout(conn, GETS_TIMEOUT, pending)
               if auth_line.nil? || !SP.token_ok?(auth_line, @token)
                 conn.puts(JSON.generate({jsonrpc: "2.0", error: {code: -32001, message: "unauthorized"}, id: nil}))
                 return
               end
             end
-            line = SP.gets_with_timeout(conn, GETS_TIMEOUT)
+            line = SP.gets_with_timeout(conn, GETS_TIMEOUT, pending)
             return if line.nil?
             req = JSON.parse(line)
             reply = SP.handle_method(req, backend)

@@ -32,6 +32,10 @@ module Carbuncle
       module ControlPlane
         HOT_RELOADABLE = %i[policy logging telemetry].freeze
 
+        # Longest request line accepted (Phase 6 spec C-5). The control plane
+        # serves an operator on a UNIX socket, so this is a constant.
+        MAX_REQUEST_BYTES = 65_536
+
         module_function
 
         # Dispatch a parsed JSON-RPC request against a backend. Returns a Hash
@@ -113,14 +117,32 @@ module Carbuncle
           masked
         end
 
-        # Read one newline-terminated line from `conn`, giving up after
-        # `timeout` seconds with no data.
-        # @return [String?] line including trailing "\n", or nil on timeout/EOF/error
-        def gets_with_timeout(conn, timeout)
-          ready, = IO.select([conn], nil, nil, timeout)
-          return nil unless ready
-          conn.gets
-        rescue
+        # Read one newline-terminated line from `conn` within `timeout` seconds
+        # for the whole line (Phase 6 spec C-5: the old IO.select bounded only
+        # the first byte, and `gets` then waited forever) and at most
+        # MAX_REQUEST_BYTES long. Bytes read past the newline stay in
+        # `pending` for the next call: the auth line and the request usually
+        # arrive in one segment, so callers pass the same buffer to both reads.
+        # @return [String?] line including trailing "\n", or nil on
+        #   timeout / EOF / overlong line / error
+        def gets_with_timeout(conn, timeout, pending = +"")
+          pending.force_encoding(Encoding::BINARY)
+          deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout
+          loop do
+            if (i = pending.index("\n"))
+              return pending.slice!(0..i).force_encoding(Encoding::UTF_8)
+            end
+            return nil if pending.bytesize > MAX_REQUEST_BYTES
+            remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+            return nil if remaining <= 0
+            ready, = IO.select([conn], nil, nil, remaining)
+            return nil unless ready
+            chunk = conn.read_nonblock(4096, exception: false)
+            next if chunk == :wait_readable
+            return nil if chunk.nil?
+            pending << chunk
+          end
+        rescue IOError, SystemCallError
           nil
         end
 

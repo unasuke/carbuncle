@@ -16,7 +16,7 @@ module Carbuncle
           ) -> ::Ractor
 
           def self?.token_ok?: (String?, String) -> bool
-          def self?.gets_with_timeout: (untyped, Float) -> String?
+          def self?.gets_with_timeout: (untyped, Float, ?String) -> String?
 
           def self?.handle_method: (
             Hash[String, untyped],

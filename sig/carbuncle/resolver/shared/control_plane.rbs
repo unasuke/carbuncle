@@ -3,13 +3,14 @@ module Carbuncle
     module Shared
       module ControlPlane
         HOT_RELOADABLE: Array[Symbol]
+        MAX_REQUEST_BYTES: Integer
 
         def self?.handle_method: (Hash[String, untyped], untyped backend) -> Hash[Symbol, untyped]
         def self?.process_set_config: (Hash[String, untyped], Hash[Symbol | String, untyped], untyped backend, untyped id) -> Hash[Symbol, untyped]
         def self?.deep_symbolize: (untyped) -> untyped
         def self?.deep_diff_keys: (Hash[Symbol | String, untyped], Hash[Symbol | String, untyped]) -> Array[Symbol]
         def self?.mask_secrets: (untyped) -> untyped
-        def self?.gets_with_timeout: (untyped, Float) -> String?
+        def self?.gets_with_timeout: (untyped, Float, ?String) -> String?
         def self?.token_ok?: (String?, String) -> bool
         def self?.generate_and_write_token: (String?) -> String
 

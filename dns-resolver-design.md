@@ -1708,6 +1708,8 @@ token 自体は `SecureRandom.hex(32)` (32 byte hex = 64 char) で Engine 起動
 
 **根拠**: HTTP-style ヘッダーは見慣れた表現で運用者が `socat - UNIX-CONNECT:...` で手動デバッグするとき書きやすい (`printf 'auth: Bearer X\n{"jsonrpc":...}\n'`)。JSON-RPC 2.0 仕様には認証フィールドがないので、メソッド呼び出しの前に out-of-band 1 行を置く方式が無難。HTTP fully 互換にしない (`Content-Length` 等は持たない) ので「JSON-RPC over UDS + auth プリアンブル」という独自仕様だが、用途が IPC ローカルに限定されているので問題なし。
 
+
+**2026-11-02 訂正**: 「`IO.select` の 2 秒で無音のクライアントを切る」は最初の 1 バイトにしか効いていなかった。1 バイト届けば `select` は返り、その後の `conn.gets` は改行まで期限も長さの上限も無く待った。1 バイト送って止まる接続で、Ractor では制御面の accept ループが止まり、Fiber では接続ごとの fiber が際限なく増えて DNS と fd を奪い合った (Phase 6 spec R-36)。`gets_with_timeout` は 1 行全体に 2 秒の期限を掛け、`MAX_REQUEST_BYTES` (64 KiB) を超える行は読まずに切る。行の後ろまで読んだバイトは、呼び出し側のバッファに残して次の行に使う。Fiber の制御面は同時に `MAX_CONNECTIONS` (16) 本までで、超えた接続は accept 直後に閉じる。どちらも定数で、limits にはしない (使うのは管理者だけ)。
 ### ADR-027: sidequery (glueless / out-of-bailiwick NS 解決) = 純粋層のサブ解決スタック
 
 **背景**: Phase 0 spec §329 / §385 は「glue の無い (または bailiwick 外で破棄した) NS は `addr=nil` の候補として積み、`next_action` がその NS 名の解決を sidequery として要求する」と規定していたが、実装は `# Phase 0 simplification: skip such candidate` で addr=nil 候補を全スキップしており未実装だった。実 DNS では TLD のネームサーバ (例 `example.com` → `ns.cloudflare.com`、`.dev` は glue を返せない) が glueless out-of-bailiwick なケースが多く、家庭内 dogfooding で `app.example.com` 等が SERVFAIL することで発覚 (2026-06-06)。

@@ -79,6 +79,33 @@ class TestFiberControlPlane < Minitest::Test
 
   private
 
+  # Phase 6 spec C-5 (R-36): connections that go quiet hold no slot past the
+  # 2 s line deadline, and at most MAX_CONNECTIONS are served at once.
+  def test_quiet_connections_are_capped_and_cut_off
+    cap = F::ControlPlane::MAX_CONNECTIONS
+    idle = Array.new(cap) do
+      c = UNIXSocket.new(@socket_path)
+      c.write("a") # one byte, no newline
+      c
+    end
+    sleep 0.3
+    extra = UNIXSocket.new(@socket_path)
+    assert extra.wait_readable(2), "the connection over the cap is closed"
+    assert_nil extra.read_nonblock(1, exception: false)
+    # Once the quiet ones hit the line deadline the control plane answers again.
+    result = nil
+    wait_until(timeout: 6) do
+      result = raw_call("engine_info")
+      true
+    rescue Errno::EPIPE, Errno::ECONNRESET, JSON::ParserError, TypeError
+      false
+    end
+    assert_equal "fiber", result.dig("result", "engine")
+  ensure
+    (idle || []).each(&:close)
+    extra&.close
+  end
+
   def call(method, params: nil)
     reply = raw_call(method, params: params)
     raise "method #{method} errored: #{reply.inspect}" if reply["error"]
