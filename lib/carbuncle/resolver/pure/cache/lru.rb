@@ -40,6 +40,10 @@ module Carbuncle
           #   (in-place update), or when capacity was not exceeded.
           def put(key, entry)
             return 0 unless acceptable?(entry)
+            # Glue never displaces a live answer (ADR-070).
+            if entry.glue? && (current = @store[key]) && !current.glue? && !expired?(current, entry.inserted_at)
+              return 0
+            end
 
             @store.delete(key) if @store.key?(key)
             @store[key] = entry

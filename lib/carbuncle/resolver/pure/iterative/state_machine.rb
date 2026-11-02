@@ -143,7 +143,11 @@ module Carbuncle
             # later :wait (daemon-only; SyncDriver has no coalescing). Internal
             # lookups are also kept out of the client cache_hits/misses counters.
             internal = !(state.parent.nil? && state.cname_chain.empty?)
-            [:cache_lookup, Cache::Key.new(name_lc: state.qname, qtype: state.qtype, qclass: state.qclass), internal]
+            # 4th element: may this lookup use glue (ADR-070)? Only a sidequery
+            # resolving an NS address may; the client's question and CNAME
+            # targets need an answer, not a referral's additional section.
+            accept_glue = !state.parent.nil?
+            [:cache_lookup, Cache::Key.new(name_lc: state.qname, qtype: state.qtype, qclass: state.qclass), internal, accept_glue]
           when :need_delegation
             # RFC 4035 §2.4 / §5.2: a zone's DS RRset lives in the PARENT zone,
             # not the zone itself. Look up the closest delegation for the parent

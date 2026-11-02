@@ -28,6 +28,10 @@ module Carbuncle
         def ns_entry(key:, rrs:, limits:, now:)
           return nil if rrs.nil? || rrs.empty?
           ttl = [rrs.map(&:ttl).min, limits.positive_max_ttl].min
+          # :cache_put only carries delegation NS RRsets and NS addresses (glue
+          # or sidequery results, unvalidated): the addresses rank as glue so a
+          # client's own question never gets them (ADR-070).
+          address = [Pure::Wire::TYPE[:A], Pure::Wire::TYPE[:AAAA]].include?(key.qtype)
           Pure::Cache::Entry.new(
             owner: key.name_lc,
             type: key.qtype,
@@ -37,7 +41,8 @@ module Carbuncle
             dnssec_state: :indeterminate,
             rrsig: nil,
             negative: false,
-            negative_soa: nil
+            negative_soa: nil,
+            rank: address ? :glue : :answer
           )
         end
 

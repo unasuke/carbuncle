@@ -2314,6 +2314,18 @@ sudo journalctl -u carbuncle-resolver --since "-7d" -o cat \
 
 **関連**: ADR-040 (訂正)、ADR-043、ADR-067 / ADR-068、Phase 6 spec B-5、`shared/cache_write.rb`、`shared/dnssec_validation.rb`、各エンジンの iterator / `sync_driver.rb`、`pure/dnssec/bad_cache.rb`。
 
+### ADR-070: キャッシュの rank (グルーと回答を分ける)
+
+**背景**: 紹介応答の additional にあるグルーと、sidequery で得た NS のアドレスは、回答キャッシュと同じキー `(名前, A/AAAA, IN)` に、回答と同じ扱いで入っていた。グルーは親ゾーンが付けた未検証のデータで、RFC 2181 §5.4.1 では権威応答より信頼度が低い。それなのに、クライアントがその名前を引けばそのまま答えになり (RRSIG を持たないので DNSSEC 有効時も insecure で返る)、すでにある権威応答のエントリを上書きもできた。設計レビュー (Phase 6 spec R-16) で指摘された。
+
+**決定**:
+- `Pure::Cache::Entry` に `rank` (`:answer` / `:glue`) を足す。`:cache_put` が運ぶ A/AAAA (グルーと sidequery の結果) は `CacheWrite.ns_entry` が `:glue` にする。委任の NS RRset は今までどおり `:answer`。
+- `:cache_lookup` に 4 番目の要素 `accept_glue` を足す。真になるのは sidequery (NS のアドレス) の参照だけで、クライアントの質問と CNAME の行き先は偽。3 エンジンのドライバは偽のときグルーを無いものとして扱う (Fiber の `Cache#lookup` はグルーをヒットにせず、リーダーとして解決させる)。`closest_delegation` は今までどおりグルーも使う。
+- `LRU#put` は、期限内の `:answer` を `:glue` で上書きしない。`:answer` は `:glue` を上書きできる。
+- DNSSEC の有効・無効にかかわらず適用する。結果として、NS のホスト名をクライアントが引くと、初回は上流に問い合わせる。
+
+**関連**: ADR-069、Phase 6 spec B-6、`pure/cache/entry.rb`、`pure/cache/lru.rb`、`shared/cache_write.rb`、`pure/iterative/state_machine.rb`、各エンジンの iterator。
+
 ### ADR-073: 既定エンジンを fiber にする
 
 **背景**: `Config.build` は `engine` を省略すると `"ractor"` を選んでいた。本番 (vanadium) は FiberEngine で動いており、Phase 5 の DoH / ADoT は Fiber 限定 (ADR-056 / ADR-062)。一方 RactorEngine は、安全網として設計した Supervisor が一度も起動されておらず (ADR-021 の訂正)、Ractor が死んでも再生成されない。設定を省略しただけで、本番で使っていない、監視も無いエンジンが選ばれる状態だった。設計レビュー (Phase 6 spec R-29) で指摘された。

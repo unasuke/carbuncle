@@ -63,9 +63,11 @@ module Carbuncle
           #                      waits on `cond` for [:resolved, entry] / [:failed]
           #   [:iterate]       — this caller is the leader; it must resolve and
           #                      then call resolve(key, entry) / fail(key)
+          # Glue is never a hit for the client's question (ADR-070): the leader
+          # resolves and its answer replaces the glue.
           def lookup(key, now:)
             entry = @lru.get(key, now: now)
-            return [:hit, entry] if entry
+            return [:hit, entry] if entry && !entry.glue?
             cond = @in_flight[key]
             if cond
               [:wait, cond]

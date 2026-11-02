@@ -227,6 +227,7 @@ module SmartDriverHarness
         case action.first
         when :cache_lookup
           entry = @cache.get(action[1], now: monotonic)
+          entry = nil if entry&.glue? && !action[3]
           client_hit = entry unless action[2]
           state = Carbuncle::Resolver::Pure::Iterative.apply_cache_hit(state, entry, monotonic)
         when :delegation_lookup
@@ -364,6 +365,7 @@ module SmartDriverHarness
         case action.first
         when :cache_lookup
           entry = @cache.get(action[1], now: monotonic)
+          entry = nil if entry&.glue? && !action[3]
           client_hit = entry unless action[2]
           state = Carbuncle::Resolver::Pure::Iterative.apply_cache_hit(state, entry, monotonic)
         when :delegation_lookup

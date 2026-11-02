@@ -110,4 +110,40 @@ class TestCacheLRU < Minitest::Test
     lru.put(k, make_entry(dnssec_state: :secure))
     refute_nil lru.get(k)
   end
+
+  # Phase 6 spec B-6 (R-16): glue ranks below an answer (RFC 2181 §5.4.1).
+  def test_glue_does_not_replace_a_live_answer
+    lru = Carbuncle::Resolver::Pure::Cache::LRU.new(capacity: 10)
+    key = Carbuncle::Resolver::Pure::Cache::Key.new(name_lc: "ns.example.", qtype: 1, qclass: 1)
+    answer = rank_entry(:answer, "192.0.2.1", 0.0)
+    lru.put(key, answer)
+    assert_equal 0, lru.put(key, rank_entry(:glue, "198.51.100.66", 1.0))
+    assert_equal answer, lru.get(key, now: 1.0)
+  end
+
+  def test_answer_replaces_glue
+    lru = Carbuncle::Resolver::Pure::Cache::LRU.new(capacity: 10)
+    key = Carbuncle::Resolver::Pure::Cache::Key.new(name_lc: "ns.example.", qtype: 1, qclass: 1)
+    lru.put(key, rank_entry(:glue, "198.51.100.66", 0.0))
+    answer = rank_entry(:answer, "192.0.2.1", 1.0)
+    lru.put(key, answer)
+    assert_equal answer, lru.get(key, now: 1.0)
+  end
+
+  def test_glue_replaces_an_expired_answer
+    lru = Carbuncle::Resolver::Pure::Cache::LRU.new(capacity: 10)
+    key = Carbuncle::Resolver::Pure::Cache::Key.new(name_lc: "ns.example.", qtype: 1, qclass: 1)
+    lru.put(key, rank_entry(:answer, "192.0.2.1", 0.0))
+    glue = rank_entry(:glue, "198.51.100.66", 120.0)
+    lru.put(key, glue)
+    assert_equal glue, lru.get(key, now: 120.0)
+  end
+
+  def rank_entry(rank, addr, at)
+    Carbuncle::Resolver::Pure::Cache::Entry.new(
+      owner: "ns.example.", type: 1,
+      rdata: [Carbuncle::Resolver::Pure::Wire::RR::A.new(name: "ns.example.", ttl: 60, addr: IPAddr.new(addr))],
+      ttl: 60, inserted_at: at, dnssec_state: :indeterminate, rrsig: nil, negative: false, negative_soa: nil, rank: rank
+    )
+  end
 end

@@ -237,7 +237,8 @@ module Carbuncle
             q = query.questions.first
             return nil if q.nil?
             key = C::Key.new(name_lc: q.qname.downcase, qtype: q.qtype, qclass: q.qclass)
-            return nil if @engine.cache.get(key, now: monotonic)
+            hit = @engine.cache.get(key, now: monotonic)
+            return nil if hit && !hit.glue?
             kind = @engine.aggressive_cache.synthesize(q.qname.downcase, q.qtype, q.qclass, monotonic, limits: @engine.limits)
             return nil unless kind
             soa = @engine.aggressive_cache.negative_soa(q.qname.downcase, monotonic)
@@ -285,11 +286,15 @@ module Carbuncle
                 when :cache_lookup
                   cache_key = action[1]
                   internal = action[2]
+                  accept_glue = action[3]
                   now = monotonic
                   if internal
                     # Internal sub-resolution / CNAME-target lookup: read-only,
-                    # no coalescing, not counted in client cache stats.
-                    state = I.apply_cache_hit(state, cache.get(cache_key, now: now), now)
+                    # no coalescing, not counted in client cache stats. Only a
+                    # sidequery may use glue (ADR-070).
+                    hit = cache.get(cache_key, now: now)
+                    hit = nil if hit&.glue? && !accept_glue
+                    state = I.apply_cache_hit(state, hit, now)
                     next
                   end
                   result = cache.lookup(cache_key, now: now)

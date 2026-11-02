@@ -19,11 +19,15 @@ module Carbuncle
         #            Despite the field name, this slot is NOT limited to RRSIG;
         #            renaming is deferred to keep the migration small.
         # `dnssec_state` — `:secure`/`:insecure`/`:bogus`/`:indeterminate`.
-        #            Cache writes today always store `:indeterminate`; cache hits
-        #            re-validate using the reconstructed message (cheap, CPU-only)
-        #            and the engine sets the AD bit from that result. ADR-043
-        #            calls out future caching of `:secure`/`:insecure` as an
-        #            optimization.
+        #            Answers are written after the 2nd pass with its verdict
+        #            (ADR-069); a hit on `:secure`/`:insecure` is trusted as is,
+        #            a hit on `:indeterminate` (DS/DNSKEY fetches, CD=1, DNSSEC
+        #            off) is validated and the verdict written back.
+        # `rank` (Phase 6 spec B-6, ADR-070): :answer for the answer to a
+        # question; :glue for an NS address learned from a referral's
+        # additional section or a sidequery. Glue is unvalidated and ranks below
+        # authoritative data (RFC 2181 §5.4.1): only NS-address lookups use it,
+        # and it never replaces a live :answer.
         Entry = Data.define(
           :owner,
           :type,
@@ -33,8 +37,15 @@ module Carbuncle
           :dnssec_state,
           :rrsig,
           :negative,
-          :negative_soa
-        )
+          :negative_soa,
+          :rank
+        ) do
+          def initialize(owner:, type:, rdata:, ttl:, inserted_at:, dnssec_state:, rrsig:, negative:, negative_soa:, rank: :answer)
+            super
+          end
+
+          def glue? = rank == :glue
+        end
       end
     end
   end

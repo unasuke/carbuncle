@@ -285,8 +285,10 @@ module Carbuncle
                 when :cache_lookup
                   cache_key = action[1]
                   internal = action[2]
+                  accept_glue = action[3]
                   now = monotonic
                   entry = wl_cache.get(cache_key, now: now)
+                  entry = nil if entry&.glue? && !accept_glue # ADR-070
                   if entry
                     unless internal
                       tel_r << [:increment, :cache_hits] if tel_r
@@ -303,7 +305,7 @@ module Carbuncle
                     # counted in client cache stats.
                     cache_r << [:peek, cache_key, ::Ractor.current]
                     reply = receive_for(%i[peek_hit peek_miss])
-                    if reply.first == :peek_hit
+                    if reply.first == :peek_hit && !(reply[2].glue? && !accept_glue)
                       wl_cache.put(cache_key, reply[2])
                       state = Pure::Iterative.apply_cache_hit(state, reply[2], now)
                     else
@@ -322,6 +324,15 @@ module Carbuncle
                   emit_ractor_msg(tel_r, "cache", "iterator", "reply")
                   case msg.first
                   when :cache_hit
+                    if msg[2].glue?
+                      # Only glue under the client's name (ADR-070): resolve it.
+                      # The CacheRactor registered no in-flight slot for a hit,
+                      # so this run's :put simply stores the answer.
+                      tel_r << [:increment, :cache_misses] if tel_r
+                      cache_outcome = "miss"
+                      state = Pure::Iterative.apply_cache_hit(state, nil, now)
+                      next
+                    end
                     tel_r << [:increment, :cache_hits] if tel_r
                     cache_outcome = "hit"
                     hit_state = msg[2].dnssec_state

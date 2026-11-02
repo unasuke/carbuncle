@@ -22,11 +22,19 @@ module Carbuncle
           # is still accepted by non-interpreting callers (e.g. the LRU itself).
           attr_reader negative: (bool | :nxdomain | :nodata)
           attr_reader negative_soa: untyped
+          # :answer, or :glue for an unvalidated NS address (ADR-070)
+          attr_reader rank: Symbol
           def self.new: (
             owner: String, type: Integer, rdata: Array[untyped], ttl: Integer,
             inserted_at: Float, dnssec_state: Symbol, rrsig: untyped,
-            negative: (bool | :nxdomain | :nodata), negative_soa: untyped
+            negative: (bool | :nxdomain | :nodata), negative_soa: untyped, ?rank: Symbol
           ) -> Entry
+          def initialize: (
+            owner: String, type: Integer, rdata: Array[untyped], ttl: Integer,
+            inserted_at: Float, dnssec_state: Symbol, rrsig: untyped,
+            negative: (bool | :nxdomain | :nodata), negative_soa: untyped, ?rank: Symbol
+          ) -> void
+          def glue?: () -> bool
         end
       end
     end

@@ -335,6 +335,7 @@ module Carbuncle
             case action.first
             when :cache_lookup
               entry = @cache.get(action[1], now: monotonic)
+              entry = nil if entry&.glue? && !action[3] # only sidequeries use glue (ADR-070)
               client_hit = entry unless action[2] # the client's own question, not an internal lookup
               state = Pure::Iterative.apply_cache_hit(state, entry, monotonic)
             when :delegation_lookup
