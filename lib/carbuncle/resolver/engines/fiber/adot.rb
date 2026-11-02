@@ -128,6 +128,9 @@ module Carbuncle
               @sessions_exhausted += 1
               return cleartext(transport, &do53)
             end
+            # C-4: the server's connections stayed busy past upstream_timeout_ms.
+            # Congestion, not a DoT failure: send this one over Do53.
+            return cleartext(transport, &do53) if result.kind == :pool_timeout
             if result.ok?
               store(ip, A.response_received(record_after_handshake(record, result, now), now: now))
               return result.bytes
@@ -194,9 +197,9 @@ module Carbuncle
               validate: ->(bytes) { A.response_matches?(packet, bytes) })
             return if @stopping
             count_wire(result)
-            if result.kind == :no_capacity
-              # Wait for a session to free up: the end of a foreground query or
-              # of another probe dispatches it again.
+            if result.kind == :no_capacity || result.kind == :pool_timeout
+              # Wait for a session (or a pool slot, C-4) to free up: the end of
+              # a foreground query or of another probe dispatches it again.
               @queue << [ip, port, packet]
               requeued = true
               return

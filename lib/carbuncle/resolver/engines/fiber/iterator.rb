@@ -44,6 +44,8 @@ module Carbuncle
               max_conns_per_key: limits.dot_max_conns_per_upstream,
               idle_timeout_ms: limits.dot_idle_timeout_ms
             )
+            # Per-authority in-flight cap (Phase 6 spec C-3).
+            @fetch_limiter = FetchLimiter.new(limit: limits.per_ns_inflight)
           end
 
           # @param query [Pure::Wire::Message] decoded client query
@@ -357,13 +359,21 @@ module Carbuncle
                   packet = action[2]
                   transport = action[3] || :udp
                   upstream_addr = unwrap_addr(addr).first.to_s
-                  bytes = if (adot = @engine.adot)
-                    # RFC 9539 (ADoT spec §6.1): DoT when the server is known to
-                    # take it, Do53 otherwise; nil only when Do53 failed too.
-                    adot.send_recv(addr, packet, transport) { |t| do53_send_recv(addr, packet, t) }
-                  else
-                    do53_send_recv(addr, packet, transport)
+                  # C-3: at most per_ns_inflight queries to this IP at once.
+                  # A slot that stays taken for upstream_timeout_ms (or the rest
+                  # of the query's time) means the server is swamped: count it
+                  # as a failure and let the state machine try the next one.
+                  wait = [limits.upstream_timeout_ms / 1000.0, deadline - monotonic].min
+                  bytes = @fetch_limiter.with_slot(upstream_addr, wait) do
+                    if (adot = @engine.adot)
+                      # RFC 9539 (ADoT spec §6.1): DoT when the server is known to
+                      # take it, Do53 otherwise; nil only when Do53 failed too.
+                      adot.send_recv(addr, packet, transport) { |t| do53_send_recv(addr, packet, t) }
+                    else
+                      do53_send_recv(addr, packet, transport)
+                    end
                   end
+                  bytes = nil if bytes == FetchLimiter::BUSY
                   state = I.apply_response(state, bytes, addr)
                 when :done
                   succeeded = true

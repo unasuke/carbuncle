@@ -1950,6 +1950,8 @@ coalescing のメカニズムは Ractor (中央 Ractor) と Fiber (`Async::Condi
 
 **許容した制限**: Ractor 接続プールと SSLContext キャッシュは fast-follow (v1 は毎クエリ新規)。TLS pipelining は未対応。
 
+**2026-11-02 訂正**: プールの空き待ち (`Async::Semaphore#acquire`) に期限が無かった。上流 2 接続が応答待ちで埋まると、待ち行列が解決全体の期限の外で伸び、ADoT も Do53 に落ちずに待ち続けた (Phase 6 spec R-25)。`DotPool#query` の `acquire_timeout:` (既定は `query_timeout_ms`) で打ち切り、`:pool_timeout` を返す。フォワーディングは次のフォワーダへ、ADoT は Do53 に落とす (probe は待ち行列に戻す)。接続数 2 は変えない (ADR-072)。
+
 **関連**: `Shared::Tls`、各エンジンの `tls_send_recv`、`Shared::Limits` の `dot_handshake_timeout_ms`/`dot_idle_timeout_ms`/`dot_max_conns_per_upstream` 他。**Ractor 注意点**: `OpenSSL::Digest::SHA256.digest` は非共有 Proc で子 Ractor で raise するため `Shared::Tls.verify_spki` は `OpenSSL::Digest.new("SHA256")` を使う (`X509::Certificate#public_key`/`to_der`・SSL handshake・`verify_certificate_identity` は Ractor 安全)。
 
 **2026-09-25 訂正 (Fiber)**: 実装には 2 つの誤りがあった。(1) 応答の読み取り (`ssl_read_n`) が **EOF と timeout をどちらも `nil`** で返していたため、プールに残したアイドル接続を上流が閉じていると、次のクエリはその接続で EOF を読み、「クエリ失敗」として次の forwarder へ移っていた。本来は張り直せば済む。(2) `dot_handshake_timeout_ms` は Limits に定義されていたが**どこからも読まれておらず**、ハンドシェイクは実際には `upstream_timeout_ms` (1500) で打ち切られていた。ADoT spec (RFC 9539) の準備で `Engines::Fiber::DotPool` にプールを切り出す際に両方を直した: 読み取り結果を `:eof` / `:timeout` で区別し、**プールから取った接続の EOF は新しい接続で 1 回だけやり直す** (新しい接続での EOF は失敗)。connect + ハンドシェイクは `dot_handshake_timeout_ms`、クエリの読み書きは `upstream_timeout_ms` で縛る。`DotPool#query` は `Result` を返し、イベントとカウンタは呼び出し側が出す (発火するイベント名と payload は従来どおり)。Ractor / SyncDriver は毎クエリ新規接続なので (1) の影響は無く、(2) は未修正のまま (`upstream_timeout_ms` で縛る)。
@@ -2329,6 +2331,17 @@ sudo journalctl -u carbuncle-resolver --since "-7d" -o cat \
 - DNSSEC の有効・無効にかかわらず適用する。結果として、NS のホスト名をクライアントが引くと、初回は上流に問い合わせる。
 
 **関連**: ADR-069、Phase 6 spec B-6、`pure/cache/entry.rb`、`pure/cache/lru.rb`、`shared/cache_write.rb`、`pure/iterative/state_machine.rb`、各エンジンの iterator。
+
+### ADR-072: FiberEngine の権威 IP ごとの同時問い合わせ上限と、上流待ちの期限
+
+**背景**: 設計 §9.3.4 の fetch limit (`per_ns_inflight`、既定 4) は RactorEngine の `FetchLimiter` にしか無かった。本番の FiberEngine には横断の頭打ちが無く、ランダムなサブドメインを大量に引かれると (名前が毎回違うので coalescing も効かない)、応答の遅い権威 1 台に fiber と上流ソケットが積み上がり、fd 予算 (`LimitNOFILE=8192`) を超えると `accept` が EMFILE を投げた。リスナはその例外を拾わずに待受を閉じ、そのポートはプロセスが生きている間戻らなかった (Phase 6 spec R-28、どちらもテストで再現した)。DoT のプールの空き待ちにも期限が無かった (ADR-045 の訂正)。
+
+**決定**:
+- `Engines::Fiber::FetchLimiter` を新設する。権威 IP (ポートなし、Ractor と同じ単位) ごとに `Async::Semaphore(per_ns_inflight)`。`:query_ns` をこれで囲み、空き待ちは `upstream_timeout_ms` と解決全体の残り時間 (ADR-067 の R-44) の短いほうで打ち切る。打ち切ったらそのサーバの失敗として状態機械に返し、状態機械は次のサーバへ進む。打ち切ったら問い合わせない。表は `MAX_SERVERS` (10,000) を超えたら、誰も持っていない・待っていないものから LRU で捨てる。
+- `DotPool#query` の空き待ちは `acquire_timeout:` で打ち切る (ADR-045 の訂正)。
+- `Listener#run` は `Errno::EMFILE` / `ENFILE` で待受を閉じず、`ACCEPT_BACKOFF` (100 ms) 待って続ける。`listener.accept_failed` (warn) は 1 秒に 1 回まで。
+
+**関連**: ADR-045 (訂正)、ADR-053、ADR-067、Phase 6 spec C-3 / C-4、`engines/fiber/fetch_limiter.rb`、`engines/fiber/dot_pool.rb`、`engines/fiber/listener.rb`、`engines/ractor/fetch_limiter.rb`。
 
 ### ADR-073: 既定エンジンを fiber にする
 

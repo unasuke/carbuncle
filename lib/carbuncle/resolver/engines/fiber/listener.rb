@@ -27,6 +27,9 @@ module Carbuncle
           W = Carbuncle::Resolver::Pure::Wire
 
           POLL_INTERVAL = 0.5
+          # Pause after accept/recv fails for lack of fds, and how often to log it.
+          ACCEPT_BACKOFF = 0.1
+          ACCEPT_FAILED_LOG_INTERVAL = 1.0
 
           def initialize(engine:, id:, transport:, socket:, tls_context: nil, bucket_capacity: 10_000)
             @engine = engine
@@ -70,6 +73,11 @@ module Carbuncle
               end
             rescue IOError, Errno::EBADF
               break
+            rescue Errno::EMFILE, Errno::ENFILE => e
+              # Out of fds (Phase 6 spec C-3): keep the listener. Closing it, as
+              # an unhandled error used to, took the port down for good.
+              accept_failed(e)
+              sleep ACCEPT_BACKOFF
             end
           ensure
             begin
@@ -219,6 +227,13 @@ module Carbuncle
               return false if remaining <= 0
               return true if io.wait_writable([remaining, POLL_INTERVAL].min)
             end
+          end
+
+          def accept_failed(error)
+            now = monotonic
+            return if @accept_failed_logged_at && now - @accept_failed_logged_at < ACCEPT_FAILED_LOG_INTERVAL
+            @accept_failed_logged_at = now
+            @engine.log(:warn, "listener.accept_failed", listener_id: @id, error: "#{error.class}: #{error.message}")
           end
 
           def tcp_frame_timeout(client_addr)

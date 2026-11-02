@@ -72,6 +72,26 @@ class TestFiberTcpListenerDeadlineE2E < Minitest::Test
     assert @thread.join(5), "Engine#start did not return with a half-sent frame open"
   end
 
+  # Phase 6 spec C-3 (R-28): running out of fds made accept raise EMFILE, which
+  # the listener did not rescue, so it closed its socket and the port stayed
+  # dead for the life of the process. It now backs off and keeps listening.
+  def test_listener_survives_running_out_of_fds
+    start_engine
+    server = @engine.instance_variable_get(:@sockets).first[1]
+    calls = 0
+    server.singleton_class.prepend(Module.new do
+      define_method(:accept_nonblock) do |**kw|
+        calls += 1
+        raise Errno::EMFILE if calls == 1
+        super(**kw)
+      end
+    end)
+    resp = ask_on(connect, "blocked.example.com.")
+    refute_nil resp, "the listener gave up after EMFILE"
+    assert_equal W::RCODE[:nxdomain], resp.header.rcode
+    assert_operator calls, :>=, 2
+  end
+
   private
 
   def start_engine(limits: S::LIMITS_V0.with(tcp_listener_read_timeout_ms: READ_TIMEOUT_MS))

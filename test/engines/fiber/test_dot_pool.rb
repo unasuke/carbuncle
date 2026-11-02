@@ -217,6 +217,25 @@ class TestFiberDotPool < Minitest::Test
 
   private
 
+  # Phase 6 spec C-4 (R-25): waiting for one of a server's connections is
+  # bounded; past it the query fails as :pool_timeout without being sent.
+  def test_waiting_for_a_busy_pool_times_out
+    silent = TCPServer.new("127.0.0.1", 0) # accepts, never speaks TLS
+    pool = F::DotPool.new(max_conns_per_key: 1, idle_timeout_ms: 15_000)
+    second = nil
+    Async do |task|
+      holder = task.async { pool.query(fwd(silent.addr[1]), packet, handshake_timeout_ms: 1000, query_timeout_ms: 1000) }
+      sleep 0.05 # the holder is now stuck in the handshake, holding the only slot
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      second = pool.query(fwd(silent.addr[1]), packet, handshake_timeout_ms: 1000, query_timeout_ms: 1000, acquire_timeout: 0.1)
+      assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, :<, 0.5
+      holder.wait
+    end
+    assert_equal :pool_timeout, second.kind
+  ensure
+    silent&.close
+  end
+
   def new_pool
     F::DotPool.new(max_conns_per_key: 2, idle_timeout_ms: 15_000)
   end

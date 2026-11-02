@@ -78,22 +78,37 @@ module Carbuncle
           # the response bytes before the connection goes back to the pool: a
           # connection that just returned a response the caller rejects is not
           # worth keeping (it would be picked up again for the next query).
-          def query(forwarder, packet, handshake_timeout_ms:, query_timeout_ms:, may_open: nil, validate: nil)
+          # Phase 6 spec C-4: waiting for one of the key's connections is bounded
+          # by `acquire_timeout` seconds (default: the query timeout); past it
+          # the result is :pool_timeout and nothing was sent.
+          def query(forwarder, packet, handshake_timeout_ms:, query_timeout_ms:, may_open: nil, validate: nil, acquire_timeout: nil)
             key = key_for(forwarder.address, forwarder.port)
             sem = (@sems[key] ||= Async::Semaphore.new(@max_conns_per_key))
-            sem.acquire do
-              prior_writes = 0
-              if (ssl = take_idle(key))
-                result = exchange(ssl, packet, query_timeout_ms, handshake: nil, prior_writes: 0)
-                next finish(key, ssl, result, validate) unless result.kind == :eof
-                close_ssl(ssl) # closed by the peer while idle: retry once on a fresh one
-                prior_writes = result.writes
-              end
-              next Result.failure(:no_capacity, writes: prior_writes) if may_open && !may_open.call
-              ssl, handshake, failure = open_connection(forwarder, handshake_timeout_ms)
-              next failure.with(writes: prior_writes) if failure
-              finish(key, ssl, exchange(ssl, packet, query_timeout_ms, handshake: handshake, prior_writes: prior_writes), validate)
+            acquire_timeout ||= query_timeout_ms / 1000.0
+            begin
+              Async::Task.current.with_timeout(acquire_timeout) { sem.acquire }
+            rescue Async::TimeoutError
+              return Result.failure(:pool_timeout)
             end
+            begin
+              exchange_on_pool(key, forwarder, packet, handshake_timeout_ms, query_timeout_ms, may_open, validate)
+            ensure
+              sem.release
+            end
+          end
+
+          def exchange_on_pool(key, forwarder, packet, handshake_timeout_ms, query_timeout_ms, may_open, validate)
+            prior_writes = 0
+            if (ssl = take_idle(key))
+              result = exchange(ssl, packet, query_timeout_ms, handshake: nil, prior_writes: 0)
+              return finish(key, ssl, result, validate) unless result.kind == :eof
+              close_ssl(ssl) # closed by the peer while idle: retry once on a fresh one
+              prior_writes = result.writes
+            end
+            return Result.failure(:no_capacity, writes: prior_writes) if may_open && !may_open.call
+            ssl, handshake, failure = open_connection(forwarder, handshake_timeout_ms)
+            return failure.with(writes: prior_writes) if failure
+            finish(key, ssl, exchange(ssl, packet, query_timeout_ms, handshake: handshake, prior_writes: prior_writes), validate)
           end
 
           # Close every idle connection to (address, port), e.g. after that

@@ -1,0 +1,23 @@
+module Carbuncle
+  module Resolver
+    module Engines
+      module Fiber
+        class FetchLimiter
+          BUSY: Symbol
+          MAX_SERVERS: Integer
+
+          @limit: Integer
+          @max_servers: Integer
+          @sems: Hash[String, untyped]
+
+          def initialize: (limit: Integer, ?max_servers: Integer) -> void
+          def size: () -> Integer
+          def with_slot: (String ip, Numeric timeout) { () -> untyped } -> untyped
+
+          private
+          def evict_idle: () -> void
+        end
+      end
+    end
+  end
+end
