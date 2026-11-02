@@ -39,16 +39,37 @@ class DnssecSigner
       Carbuncle::Resolver::Pure::DNSSEC::Chain::RRSet.new(owner: @name, type: W::TYPE[:DNSKEY], rrs: rrs.freeze, rrsigs: [rrsig].freeze)
     end
 
-    # Sign an arbitrary RRset with the ZSK.
-    def sign_rrset(owner, type, rrs, now: @now)
-      rrsig = DnssecSigner.sign(rrs, type, @name, @zsk_priv, @zsk_dnskey, now: now)
+    # Sign an arbitrary RRset with the ZSK. `labels:` overrides the RRSIG
+    # Labels field (wildcard expansion: pass the closest encloser's label
+    # count and the RRSIG covers "*.<encloser>"); `now:` moves the validity
+    # window (pass a time far in the past for an expired signature).
+    def sign_rrset(owner, type, rrs, now: @now, labels: nil)
+      rrsig = DnssecSigner.sign(rrs, type, @name, @zsk_priv, @zsk_dnskey, now: now, labels: labels)
       Carbuncle::Resolver::Pure::DNSSEC::Chain::RRSet.new(owner: owner, type: type, rrs: rrs.freeze, rrsigs: [rrsig].freeze)
     end
 
     # Sign raw RRs and return just the RRSIG. Used by test harnesses that put
     # raw RRs (rather than Chain::RRSet) into StubAuthoritative zones.
-    def zsk_sign(type_covered, rrs, now: @now)
-      DnssecSigner.sign(rrs, type_covered, @name, @zsk_priv, @zsk_dnskey, now: now)
+    def zsk_sign(type_covered, rrs, now: @now, labels: nil)
+      DnssecSigner.sign(rrs, type_covered, @name, @zsk_priv, @zsk_dnskey, now: now, labels: labels)
+    end
+
+    # NSEC3 chain (hash algorithm 1) over the zone's existing owner names,
+    # each NSEC3 signed by the ZSK. `types_for` maps owner name => type list;
+    # `flags:` sets the Opt-Out bit on every record.
+    # @return [Array<Chain::RRSet>]
+    def nsec3_chain(names, types_for, flags: 0, iterations: 0, salt: "".b)
+      probe = D::NSEC3.new(name: @name, ttl: 0, hash_algorithm: 1, flags: flags,
+        iterations: iterations, salt: salt, next_hashed_owner: "".b, types: [].freeze)
+      entries = names.map { |n| [DNSSEC::Denial.nsec3_hash(n, probe), n] }.sort_by(&:first)
+      entries.each_with_index.map do |(hash, name), i|
+        nxt = entries[(i + 1) % entries.length].first
+        label = DnssecSigner.base32hex_encode(hash)
+        owner = (@name == ".") ? "#{label}." : "#{label}.#{@name}"
+        rr = D::NSEC3.new(name: owner, ttl: 300, hash_algorithm: 1, flags: flags,
+          iterations: iterations, salt: salt, next_hashed_owner: nxt, types: (types_for[name] || []).freeze)
+        sign_rrset(owner, W::TYPE[:NSEC3], [rr])
+      end
     end
 
     def ksk_sign(type_covered, rrs, now: @now)
@@ -78,10 +99,10 @@ class DnssecSigner
     D::DNSKEY.new(name: name, ttl: 3600, flags: flags, protocol: 3, algorithm: ALGO, public_key: point.byteslice(1, point.bytesize - 1))
   end
 
-  def self.sign(rrs, type_covered, signer, priv, signing_dnskey, now: NOW)
+  def self.sign(rrs, type_covered, signer, priv, signing_dnskey, now: NOW, labels: nil)
     rrsig = D::RRSIG.new(
       name: rrs.first.name, ttl: 300, type_covered: type_covered, algorithm: ALGO,
-      labels: label_count(rrs.first.name), original_ttl: 300,
+      labels: labels || label_count(rrs.first.name), original_ttl: 300,
       expiration: now + 86_400, inception: now - 86_400,
       key_tag: D.key_tag(signing_dnskey), signer_name: signer, signature: "".b
     )
@@ -89,6 +110,23 @@ class DnssecSigner
     signed = DNSSEC.signed_data(rrsig, canonical)
     der = priv.sign("SHA256", signed)
     rrsig.with(signature: der_to_raw(der, 32))
+  end
+
+  def self.base32hex_encode(bytes)
+    alphabet = "0123456789abcdefghijklmnopqrstuv"
+    bits = 0
+    value = 0
+    out = +""
+    bytes.each_byte do |b|
+      value = (value << 8) | b
+      bits += 8
+      while bits >= 5
+        bits -= 5
+        out << alphabet[(value >> bits) & 0x1F]
+      end
+    end
+    out << alphabet[(value << (5 - bits)) & 0x1F] if bits > 0
+    out
   end
 
   def self.label_count(name)
