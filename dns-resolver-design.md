@@ -1082,7 +1082,8 @@ Ractor 構成では、暴走した Iterator / Validator Ractor を Supervisor �
 
 #### 9.3.8 権限・サンドボックス・更新ポリシー
 
-- **最小権限**: 53 番 bind のため `CAP_NET_BIND_SERVICE` のみ付与し、それ以外は非 root の専用 UID (`carbuncle`) で実行。bind 完了後に capability を drop する。resolver と `carbuncle-web` backend は別 UID (`carbuncle-web`)。
+- **最小権限**: 53 番 bind のため `CAP_NET_BIND_SERVICE` のみ付与し、それ以外は非 root の専用 UID (`carbuncle`) で実行する。unit の `CapabilityBoundingSet=CAP_NET_BIND_SERVICE` と `NoNewPrivileges=yes` で、それ以外の capability は持てない。制御面は管理者が CLI から使うもので、Web UI 用の別 UID は置かない (ADR-074)。
+- **bind 後も capability は落とさない (受容したリスク、Phase 6 spec R-43 / F-7)**: 当初は「bind 完了後に capability を drop する」としていたが、実装されていない。侵害されたプロセスは特権ポートに bind し直せる。落とすには、capability がスレッド単位であること (writer Thread や Ractor を起動する前にすべての bind を終える必要がある) と、DoH が `run` の中で async-http に bind させていることを解かなければならず、bind し直せるという残りの能力に対して重い。他の capability は上記のとおり無いので、受容する。
 - **systemd によるサンドボックス**: `NoNewPrivileges=yes`、`ProtectSystem=strict`、`ProtectHome=yes`、`PrivateTmp=yes`、`SystemCallFilter` で syscall を絞る、書き込み可能パスを telemetry DB とソケットのディレクトリのみに限定。Phase 2 で unit ファイルと合わせて整備。
 - **unit の同梱**: systemd unit テンプレートは `deploy/systemd/carbuncle-resolver.service` として resolver リポジトリに同梱する。gem インストール時のセットアップは手動 (cp + `systemctl daemon-reload`)。後日 `carbuncle-resolver install-unit` サブコマンドの追加は ADR を経て検討。
 - **更新ポリシー (BIND の教訓)**: BIND 運用の教訓の半分は「速やかにパッチを当てる体制が要る」こと。依存 (Ruby 本体、`resolv`、`openssl`、`sqlite3`、Phase 5 以降の QUIC 関連) のセキュリティアドバイザリを追跡し、更新手順を文書化する。設計済みの hot-swap 機構 (新旧バージョンを別 port で並走、9.4) は、無停止でのセキュリティ更新適用にそのまま使える。
