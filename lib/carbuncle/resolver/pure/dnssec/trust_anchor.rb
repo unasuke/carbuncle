@@ -34,8 +34,15 @@ module Carbuncle
 
           module_function
 
+          # A root trust anchor is a few hundred bytes; anything this large is
+          # not one, and set_config (ADR-074) may point here at any file.
+          MAX_FILE_BYTES = 1_048_576
+
           def load_file(path)
-            parse(File.read(path))
+            raise ParseError, "not a regular file" unless File.file?(path)
+            text = File.open(path, "rb") { |f| f.read(MAX_FILE_BYTES + 1) } || ""
+            raise ParseError, "file is larger than #{MAX_FILE_BYTES} bytes" if text.bytesize > MAX_FILE_BYTES
+            parse(text.force_encoding(Encoding::UTF_8))
           end
 
           # @param text [String] presentation-format anchor records
@@ -50,7 +57,9 @@ module Carbuncle
               when "DS"
                 by_zone[owner][:ds] << parse_ds(owner, rdata)
               else
-                raise ParseError, "unsupported trust anchor type: #{type}"
+                # The token is not quoted: it comes from the file, and the
+                # message reaches set_config callers (ADR-074).
+                raise ParseError, "unsupported record type (only DNSKEY and DS)"
               end
             end
             frozen = by_zone.transform_values do |v|

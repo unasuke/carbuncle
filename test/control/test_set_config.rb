@@ -5,6 +5,7 @@ require "socket"
 require "json"
 require "tmpdir"
 require "fileutils"
+require "timeout"
 require_relative "../engines/ractor/support/ractor_runner"
 
 # set_config only checks (Phase 6 spec F-2 / ADR-074):
@@ -117,6 +118,35 @@ class TestControlPlaneSetConfig < Minitest::Test
     reply = call("set_config", {config: deep_stringify(bad_cfg)})
     assert_equal(-32003, reply["error"]["code"])
     assert_equal "validation_failed", reply["error"]["message"]
+  end
+
+  # Security review of the F-2 commit: set_config builds the config, which
+  # opens the files the payload names as the resolver's user. What comes back
+  # must not quote their contents, and a FIFO or device must not hang it.
+  def test_a_file_s_contents_are_not_echoed
+    secret = File.join(@tmp, "secret.txt")
+    File.write(secret, "example. IN hunter2-not-for-you x\n")
+    new_cfg = INITIAL_CONFIG.merge(dnssec: {trust_anchor: secret})
+    reply = call("set_config", {config: deep_stringify(new_cfg)})
+    assert_equal(-32003, reply["error"]["code"])
+    refute_includes JSON.generate(reply), "hunter2", "the file's contents leaked into the reply"
+  end
+
+  def test_a_fifo_as_a_blocklist_does_not_hang
+    fifo = File.join(@tmp, "list.fifo")
+    File.mkfifo(fifo)
+    new_cfg = INITIAL_CONFIG.merge(policy: {block_mode: "nxdomain", blocklists: [{type: "plain", path: fifo}]})
+    reply = Timeout.timeout(5) { call("set_config", {config: deep_stringify(new_cfg)}) }
+    assert_equal(-32003, reply["error"]["code"])
+  end
+
+  def test_an_unexpected_error_returns_only_its_class
+    fifo = File.join(@tmp, "allow.fifo")
+    File.mkfifo(fifo)
+    new_cfg = INITIAL_CONFIG.merge(policy: {block_mode: "nxdomain", allowlist_file: fifo})
+    reply = Timeout.timeout(5) { call("set_config", {config: deep_stringify(new_cfg)}) }
+    assert_equal(-32003, reply["error"]["code"])
+    assert_equal [{"path" => "", "message" => "ArgumentError"}], reply["error"]["data"]["errors"]
   end
 
   def test_engine_info_includes_contract_version

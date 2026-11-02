@@ -76,6 +76,9 @@ module Carbuncle
         # Read at most max_file_bytes + 1 bytes, so an oversized file (or one
         # still growing) is caught without reading all of it.
         def self.read_source(path, max_file_bytes)
+          # A FIFO or a device would block or never end (set_config may name
+          # any path, ADR-074).
+          raise ArgumentError, "#{path} is not a regular file" unless File.file?(path)
           return File.binread(path) if max_file_bytes.nil?
           text = File.open(path, "rb") { |f| f.read(max_file_bytes + 1) } || "".b
           if text.bytesize > max_file_bytes

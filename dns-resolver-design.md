@@ -2399,6 +2399,8 @@ sudo journalctl -u carbuncle-resolver --since "-7d" -o cat \
 
 **契約**: `set_config` の結果とエラーの形は変わらないので `contract_version` は 1 のまま (`applied` は常に空配列になる)。`control/openapi.yaml` は説明文だけ直した。
 
+**2026-11-02 訂正 (自動セキュリティレビュー)**: `Config.build` は payload に書かれたファイル (trust anchor、ブロックリスト、allowlist) を resolver のユーザーで開くので、最初の実装には 2 つの穴があった。(1) trust anchor のパースエラーは不明なレコード型のトークンをそのまま引用し、他の例外は `e.message` を返していたので、制御面の呼び出し元が resolver の読めるファイルの中身を一部読めた。(2) FIFO やデバイスを指せば読み込みが終わらなかった。エラーにファイルの中身を含めないようにし (`ValidationError` の文言を見直し、それ以外の例外はクラス名だけ返す)、読むのは通常ファイルだけにし、trust anchor は 1 MiB まで (`TrustAnchor::MAX_FILE_BYTES`)、ブロックリストは `policy_max_file_bytes` までしか読まない。ファイルが存在するか・パースできるかは呼び出し元に分かるが、呼び出し元は root、`carbuncle` group、トークンの持ち主に限られ、どれも resolver の設定と DB をもともと読めるので、受容する。
+
 **関連**: ADR-010 (訂正)、ADR-025、ADR-031、Phase 6 spec F-2 / F-3、`shared/control_plane.rb`、`shared/config.rb`、`engines/{fiber,ractor}/engine.rb`、`docs/control-plane.md`、`docs/operations.md`。
 
 ---

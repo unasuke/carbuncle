@@ -337,8 +337,8 @@ module Carbuncle
           return Dnssec.new(trust_anchor: nil, managed_keys_path: nil, enabled: false) if ta.nil? || ta.to_s.empty?
           ta = ta.to_s
           errors = []
-          if !File.exist?(ta)
-            errors << {path: "dnssec.trust_anchor", message: "file not found: #{ta}"}
+          if !File.file?(ta)
+            errors << {path: "dnssec.trust_anchor", message: "file not found or not a regular file: #{ta}"}
           else
             begin
               anchors = Carbuncle::Resolver::Pure::DNSSEC::TrustAnchor.load_file(ta)
@@ -529,8 +529,8 @@ module Carbuncle
             end
             if path.nil? || path.empty?
               errors << {path: "policy.blocklists[#{i}]", message: "missing path"}
-            elsif !File.exist?(path)
-              errors << {path: "policy.blocklists[#{i}]", message: "blocklist file not found: #{path}"}
+            elsif !File.file?(path)
+              errors << {path: "policy.blocklists[#{i}]", message: "blocklist file not found or not a regular file: #{path}"}
             end
 
             {type: type, path: path}

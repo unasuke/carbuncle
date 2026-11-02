@@ -64,6 +64,30 @@ class TestDnssecTrustAnchor < Minitest::Test
     end
   end
 
+  # Security review of the F-2 commit: the message reaches set_config callers,
+  # so it must not quote the file; only regular files are read, and only up
+  # to MAX_FILE_BYTES.
+  def test_unsupported_type_message_does_not_quote_the_file
+    err = assert_raises(TA::ParseError) { TA.parse("example. IN SECRETTOKEN abc\n") }
+    refute_includes err.message, "SECRETTOKEN"
+  end
+
+  def test_load_file_rejects_a_non_regular_file
+    Dir.mktmpdir do |dir|
+      fifo = File.join(dir, "anchor.fifo")
+      File.mkfifo(fifo)
+      assert_raises(TA::ParseError) { TA.load_file(fifo) }
+    end
+  end
+
+  def test_load_file_rejects_a_large_file
+    Dir.mktmpdir do |dir|
+      big = File.join(dir, "big.key")
+      File.write(big, ";" * (TA::MAX_FILE_BYTES + 1))
+      assert_raises(TA::ParseError) { TA.load_file(big) }
+    end
+  end
+
   def test_config_dnssec_enabled
     with_anchor_file do |dir, path|
       cfg = Config.build({dnssec: {trust_anchor: path}})

@@ -78,7 +78,10 @@ module Carbuncle
           rescue Carbuncle::Resolver::Shared::Config::ValidationError => e
             return {jsonrpc: "2.0", error: {code: -32003, message: "validation_failed", data: {errors: e.errors}}, id: id}
           rescue => e
-            errors = [{path: "", message: "#{e.class}: #{e.message}"}]
+            # Only the class: building reads the files the payload names, and
+            # an exception's message may quote what it read (security review
+            # of the F-2 commit). ValidationError messages are written not to.
+            errors = [{path: "", message: e.class.name}]
             return {jsonrpc: "2.0", error: {code: -32003, message: "validation_failed", data: {errors: errors}}, id: id}
           end
           # control.token is masked on both sides: get_config's output or the
