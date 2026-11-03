@@ -42,7 +42,7 @@ module Carbuncle
           def self?.start_unsigned: (query: Hash[Symbol, untyped], owner: String, trust_anchors: untyped, now: untyped, ?limits: untyped) -> State
           def self?.next_action: (State) -> Array[untyped]
           def self?.apply_fetch: (State, untyped) -> State
-          def self?.apply_verify: (State, Array[untyped]) -> State
+          def self?.apply_verify: (State, Array[untyped], ?counted: bool) -> State
           def self?.action_establish_dnskey: (State) -> Array[untyped]
           def self?.verify_action: (State, untyped, Array[untyped], Symbol) -> Array[untyped]
           def self?.waiting_for_ds?: (State, String) -> bool

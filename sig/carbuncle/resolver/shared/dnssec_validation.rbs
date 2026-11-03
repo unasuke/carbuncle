@@ -27,9 +27,10 @@ module Carbuncle
         def self?.aggressive_insert: (untyped, untyped, Numeric, untyped) -> void
         def self?.aggressive_ttl: (Array[untyped], untyped, untyped) -> Numeric
         def self?.drive: (untyped, untyped, untyped, ?max_steps: Integer) -> Array[untyped]
-        def self?.drive_counted: (untyped, untyped, untyped, ?max_steps: Integer) -> Array[untyped]
+        def self?.drive_counted: (untyped, untyped, untyped, ?max_steps: Integer, ?memo: Hash[untyped, Array[untyped]]?) -> Array[untyped]
+        def self?.verify_key: (String, untyped, Array[untyped]?) -> Array[untyped]
         def self?.evaluate: (untyped, untyped, untyped, untyped, untyped, untyped, untyped) -> Array[untyped]
-        def self?.chain_outcome: (Hash[Symbol, untyped], Symbol, untyped, Array[untyped], untyped, untyped, untyped, Integer, untyped, untyped) -> Array[untyped]
+        def self?.chain_outcome: (Hash[Symbol, untyped], Symbol, untyped, Array[untyped], untyped, untyped, untyped, Integer, untyped, untyped, ?memo: Hash[untyped, Array[untyped]]?) -> Array[untyped]
         def self?.cname_rrset: (untyped, String) -> untyped
         def self?.exact_rrset: (untyped, String, Integer) -> untyped
         def self?.build_chain: (untyped, untyped, untyped, untyped, untyped) -> untyped

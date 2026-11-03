@@ -2320,6 +2320,7 @@ sudo journalctl -u carbuncle-resolver --since "-7d" -o cat \
 - `DnssecValidation.evaluate` は、質問の名前から CNAME を順にたどり、各ホップの CNAME RRset、最終の RRset (無ければ最後の名前についての否認) を、それぞれ別の Chain で検証する。RFC 4035 §5 のとおり、クライアントが頼るすべての RRset を検証する。
 - 全体の状態は各ホップのうち最も悪いもの (bogus > indeterminate > insecure > secure)。すべて secure のときだけ AD を立てる。
 - `dnssec_max_sig_verify` は 1 解決全体の予算なので、ホップをまたいで共有する (KeyTrap)。
+  - **2026-11-03 訂正**: 各ホップの Chain は root の DNSKEY、TLD の DS と DNSKEY、未署名の委任の DS 不在の証明をそれぞれやり直し、そのたびに予算を使っていた。ADR-067 の未署名証明は 1 ホップで 5 回ほど使うので、未署名のゾーンをまたぐ CNAME が 7 回の `lightsail.aws.amazon.com` は 8 回 × 5 回 = 40 回で 32 回を超え、bogus (`sig_verify_exceeded`) の SERVFAIL になった (fbc4656 の配備から)。`DnssecValidation.evaluate` は 1 解決の中で検証の結果を記憶し (キーは正規形のバイト列、RRSIG、鍵の集合。キャッシュで減っていく TTL は除く)、同じ検証には記憶した結果を返して数えない (`Chain.apply_verify(counted: false)`)。予算は異なる検証の回数を数えるので、KeyTrap の上限としての意味は変わらない。この名前は 7 回で済む。
 - 否定応答のキャッシュは CNAME 鎖とその RRSIG を保存し、ヒットで鎖ごと返す (Phase 6 spec R-17 (b) を前倒し)。そうしないと、ヒットした応答の否認を元の qname について確かめることになる。
 
 **関連**: ADR-043 (訂正)、ADR-067、Phase 6 spec B-3、`pure/iterative/state_machine.rb`、`shared/dnssec_validation.rb`、`shared/cache_write.rb`。

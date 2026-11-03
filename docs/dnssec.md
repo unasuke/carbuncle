@@ -224,7 +224,9 @@ CNAME をたどった応答は、各ホップの CNAME RRset と最終の RRset 
 NXDOMAIN / NODATA なら最後の名前についての否認) を、それぞれ検証する。全体の結果は
 最も悪いもの (bogus > indeterminate > insecure > secure) で、すべて secure のときだけ
 AD が立つ。署名付きゾーンから未署名ゾーンへの CNAME は insecure になる。
-`dnssec_max_sig_verify` は鎖全体で共有する。
+`dnssec_max_sig_verify` は鎖全体で共有する。ただし、同じ解決の中で一度行った検証 (root の
+DNSKEY、同じ TLD の DS や DNSKEY、同じ未署名の委任の DS 不在の証明など) は結果を使い回し、
+数え直さない。数えるのは異なる検証の回数で、ホップの数ではない。
 
 ### aggressive NSEC (RFC 8198)
 
@@ -239,7 +241,7 @@ covering NSEC3 では合成しない (§5.2)。
 
 | カウンタ | 既定値 | 範囲 |
 |----------|--------|------|
-| `dnssec_max_sig_verify` | 32 | 1 解決全体の RRSIG 検証回数 |
+| `dnssec_max_sig_verify` | 32 | 1 解決全体の RRSIG 検証回数 (同じ検証の使い回しは数えない) |
 | `dnssec_max_key_try` | 4 | 1 RRset の検証で試す DNSKEY 数 |
 | `nsec3_max_iterations` | 150 | NSEC3 ハッシュ反復回数 |
 

@@ -56,12 +56,21 @@ module Carbuncle
         # RRset (or the denial for the chain's last name) — each with its own
         # Chain. The resolution-wide dnssec_max_sig_verify budget is shared
         # across them (KeyTrap). The combined state is the worst one.
+        #
+        # The hops' Chains repeat each other's work: every name under the same
+        # zones walks the same root DNSKEY, DS and DNSKEY, and every unsigned
+        # hop proves the same DS absence again (ADR-067). `memo` keeps each
+        # verification's result for the rest of this resolution, so the
+        # budget counts distinct verifications, not hops. Without it a chain
+        # of 7 CNAMEs through unsigned zones (lightsail.aws.amazon.com) spent
+        # 5 per hop and went bogus on the budget.
         # @return [Array(Symbol, Symbol?)] [dnssec_state, reason]
         def evaluate(response, client_query, trust_anchors, now, limits, resolve_message, verify)
           q = client_query.questions.first
           qtype = q.qtype
           name = q.qname.downcase
           budget = limits.dnssec_max_sig_verify
+          memo = {}
           outcomes = []
 
           unless qtype == W::TYPE[:CNAME]
@@ -69,7 +78,7 @@ module Carbuncle
             while (cname = cname_rrset(response, name)) && !seen[name] && seen.size < limits.max_cname_chain
               seen[name] = true
               state, reason, used = chain_outcome({qname: name, qtype: W::TYPE[:CNAME], qclass: q.qclass},
-                :positive, cname, [], trust_anchors, now, limits, budget, resolve_message, verify)
+                :positive, cname, [], trust_anchors, now, limits, budget, resolve_message, verify, memo: memo)
               outcomes << [state, reason]
               budget -= used
               name = cname.rrs.first.target.downcase
@@ -82,9 +91,9 @@ module Carbuncle
           final = exact_rrset(response, name, qtype)
           state, reason, =
             if final
-              chain_outcome(query, :positive, final, denial, trust_anchors, now, limits, budget, resolve_message, verify)
+              chain_outcome(query, :positive, final, denial, trust_anchors, now, limits, budget, resolve_message, verify, memo: memo)
             else
-              chain_outcome(query, :negative, nil, denial, trust_anchors, now, limits, budget, resolve_message, verify)
+              chain_outcome(query, :negative, nil, denial, trust_anchors, now, limits, budget, resolve_message, verify, memo: memo)
             end
           outcomes << [state, reason]
           outcomes.max_by { |s, _| STATE_RANK.fetch(s, 3) }
@@ -92,7 +101,8 @@ module Carbuncle
 
         # One Chain run within the remaining verify budget.
         # @return [Array(Symbol, Symbol?, Integer)] [state, reason, verifies used]
-        def chain_outcome(query, kind, answer, denial, trust_anchors, now, limits, budget, resolve_message, verify)
+        # @param memo [Hash, nil] verification results already in hand (see #evaluate)
+        def chain_outcome(query, kind, answer, denial, trust_anchors, now, limits, budget, resolve_message, verify, memo: nil)
           return [:bogus, :sig_verify_exceeded, 0] if budget <= 0
           limits = limits.with(dnssec_max_sig_verify: budget)
           # RRSIGs by some other zone's key do not count (R-02); with none of
@@ -112,7 +122,7 @@ module Carbuncle
               DNS::Chain.start(query: query, kind: kind, answer: answer, denial: denial,
                 trust_anchors: trust_anchors, now: now, limits: limits)
             end
-          drive_counted(start, resolve_message, verify)
+          drive_counted(start, resolve_message, verify, memo: memo)
         end
 
         # The CNAME RRset owned by `owner`, nil when there is none.
@@ -275,8 +285,11 @@ module Carbuncle
         end
 
         # drive, plus how many signature verifications the run used.
+        # @param memo [Hash, nil] when given, a verification identical to one
+        #   already in it is answered from it and not counted (see #evaluate);
+        #   new results are added
         # @return [Array(Symbol, Symbol?, Integer)]
-        def drive_counted(state, resolve_message, verify, max_steps: 512)
+        def drive_counted(state, resolve_message, verify, max_steps: 512, memo: nil)
           max_steps.times do
             action = DNS::Chain.next_action(state)
             case action[0]
@@ -288,12 +301,28 @@ module Carbuncle
               state = DNS::Chain.apply_fetch(state, message_to_fetch(msg, name, W::TYPE[type_sym]))
             when :verify
               _, _label, canonical, rrsig, dnskey_set = action
-              state = DNS::Chain.apply_verify(state, verify.call(canonical, rrsig, dnskey_set))
+              key = memo && verify_key(canonical, rrsig, dnskey_set)
+              if key && memo.key?(key)
+                state = DNS::Chain.apply_verify(state, memo[key], counted: false)
+              else
+                result = verify.call(canonical, rrsig, dnskey_set)
+                memo[key] = result if key
+                state = DNS::Chain.apply_verify(state, result)
+              end
             when :done
               return [action[1], action[2], state.verify_count]
             end
           end
           [:bogus, :chain_did_not_terminate, state.verify_count]
+        end
+
+        # What a verification's result depends on, minus the TTLs. Records come
+        # back from the cache with their TTLs counting down, and validate_rrset
+        # never reads them (the canonical form carries the RRSIG's Original
+        # TTL), so they must not tell two identical verifications apart. `now`
+        # is fixed for the whole resolution.
+        def verify_key(canonical, rrsig, dnskey_set)
+          [canonical, rrsig.with(ttl: 0), (dnskey_set || []).map { |k| k.with(ttl: 0) }]
         end
 
         # Decide the starting Chain state (or a short-circuit Symbol) from the

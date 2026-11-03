@@ -49,8 +49,10 @@ module Carbuncle
             :current_keys,    # Array<DNSKEY> trusted at the deepest secure zone
             :secure,          # bool — still on a secure chain?
             :scratch,         # transient per-step data
-            :verify_count,    # emitted [:verify] effects (KeyTrap backstop)
-            :result           # nil | {state:, reason:}
+            :verify_count,    # verifications run for [:verify] effects (KeyTrap
+            # backstop); one the driver answered from earlier in the same
+            # resolution costs nothing and is not counted
+            :result          # nil | {state:, reason:}
           )
 
           module_function
@@ -229,8 +231,11 @@ module Carbuncle
           # === apply verify result ===========================================
 
           # @param result [[:secure]] | [[:bogus, Symbol]]
-          def apply_verify(state, result)
-            state = state.with(verify_count: state.verify_count + 1)
+          # @param counted [Boolean] false when the driver reused the result of
+          #   an identical verification it already ran (no new work, so no
+          #   charge against dnssec_max_sig_verify)
+          def apply_verify(state, result, counted: true)
+            state = state.with(verify_count: state.verify_count + 1) if counted
             ok = (result.first == :secure)
             reason = result[1]
             # R-12: a failed signature is not the end while another RRSIG over
