@@ -25,7 +25,7 @@ The gem is pure Ruby. It was scaffolded with an empty C extension, removed in AD
 
 **The full `rake` run takes ~90 seconds.** It has been killed by tool timeouts before; run it in the background and read the log rather than waiting on it in the foreground.
 
-Ruby: `.ruby-version` is 4.0.9, the gemspec allows `>= 3.2.0`, CI runs the `4.0` line, and `.standard.yml` pins the lint target to 3.2.
+Ruby: `.ruby-version` is 4.0.10, the gemspec allows `>= 3.2.0`, CI runs the `4.0` line, and `.standard.yml` pins the lint target to 3.2.
 
 ## Executables (`exe/`)
 

@@ -19,7 +19,7 @@ Phase 2 spec §6.5 / §6.6 / design doc §9.3.8 / §9.4.2 — resolver をホス
 
 - **公式サポート**: Linux のみ (Ubuntu LTS / Debian stable で確認)。macOS は開発時の
   best-effort のみ ([`ractor-engine.md`](ractor-engine.md) §1)。
-- **Ruby**: 4.0.4 以上 (+PRISM 推奨)。本番と `.ruby-version` は 4.0.9。
+- **Ruby**: 4.0.4 以上 (+PRISM 推奨)。`.ruby-version` は 4.0.10、本番は 4.0.9。
 - **ネイティブ依存**: `libsqlite3` (telemetry SQLite 用)、`libyaml`。
 
 ---

@@ -14,7 +14,7 @@
 
 # syntax=docker/dockerfile:1.7
 
-ARG RUBY_IMAGE=ruby:4.0.9-slim-bookworm
+ARG RUBY_IMAGE=ruby:4.0.10-slim-bookworm
 
 # ---- Stage 1: builder --------------------------------------------------
 FROM ${RUBY_IMAGE} AS builder
