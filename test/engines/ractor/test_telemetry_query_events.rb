@@ -3,6 +3,7 @@
 require "test_helper"
 require "stub_authoritative"
 require "socket"
+require "udp_port_probe"
 require "tmpdir"
 require "fileutils"
 
@@ -15,6 +16,8 @@ require "fileutils"
 # -> TelemetryRactor -> main Ractor inbox (#<<) -> Engine router Thread
 # -> writer queue -> Engine writer Thread -> TelemetryDB#insert_query.
 class TestTelemetryQueryEvents < Minitest::Test
+  include UdpPortProbe
+
   W = Carbuncle::Resolver::Pure::Wire
   P = Carbuncle::Resolver::Pure::Policy
   I = Carbuncle::Resolver::Pure::Iterative
@@ -175,16 +178,6 @@ class TestTelemetryQueryEvents < Minitest::Test
       raise "wait_until timed out" if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
       sleep 0.05
     end
-  end
-
-  def port_open_udp?(port)
-    s = UDPSocket.new
-    s.connect("127.0.0.1", port)
-    true
-  rescue
-    false
-  ensure
-    s&.close
   end
 
   def udp_query(port, packet)

@@ -3,6 +3,7 @@
 require "test_helper"
 require "stub_authoritative"
 require "socket"
+require "udp_port_probe"
 
 # Phase 1 smoke test: spin up the full RactorEngine against the same stub
 # authoritative fixture the Phase 0 E2E uses, send a single UDP query,
@@ -17,6 +18,8 @@ require "socket"
 #     Ractor plumbing works without needing port rewriting.
 #  2. We allow up to a couple of seconds for Ractor spawn + first UDP exchange.
 class TestEngineSmoke < Minitest::Test
+  include UdpPortProbe
+
   W = Carbuncle::Resolver::Pure::Wire
   P = Carbuncle::Resolver::Pure::Policy
   I = Carbuncle::Resolver::Pure::Iterative
@@ -111,16 +114,6 @@ class TestEngineSmoke < Minitest::Test
       raise "wait_until timed out" if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
       sleep 0.05
     end
-  end
-
-  def port_open_udp?(port)
-    s = UDPSocket.new
-    s.connect("127.0.0.1", port)
-    true
-  rescue
-    false
-  ensure
-    s&.close
   end
 
   def udp_query(port, packet)

@@ -2,11 +2,14 @@
 
 require "socket"
 require "securerandom"
+require "udp_port_probe"
 
 # Phase 3 spec §7 — shared helpers for FiberEngine tests: pick a port, build a
 # single-zone stub authoritative, start the engine in a thread pointed at the
 # stub via AddrPort root hints, and send queries.
 module FiberHelper
+  include UdpPortProbe
+
   W = Carbuncle::Resolver::Pure::Wire
   P = Carbuncle::Resolver::Pure::Policy
   I = Carbuncle::Resolver::Pure::Iterative
@@ -28,16 +31,6 @@ module FiberHelper
       raise "wait_until timed out" if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
       sleep 0.05
     end
-  end
-
-  def port_open_udp?(port)
-    s = UDPSocket.new
-    s.connect("127.0.0.1", port)
-    true
-  rescue
-    false
-  ensure
-    s&.close
   end
 
   # Single-zone example.com stub: concurrent.example.com A + cname.example.com

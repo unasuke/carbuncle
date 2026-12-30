@@ -3,6 +3,7 @@
 require "test_helper"
 require "stub_authoritative"
 require "socket"
+require "udp_port_probe"
 require "securerandom"
 
 # Phase 1.5 spec §6.2 / Phase 3 spec §7 — Coalescing conformance, 3 drivers.
@@ -14,6 +15,8 @@ require "securerandom"
 # in-flight table. For the two engines we additionally assert stats[:cache_misses]
 # stays ~1 (the dedicated coalescing signal).
 class TestConformanceCoalescing < Minitest::Test
+  include UdpPortProbe
+
   W = Carbuncle::Resolver::Pure::Wire
   P = Carbuncle::Resolver::Pure::Policy
   C = Carbuncle::Resolver::Pure::Cache
@@ -187,16 +190,6 @@ class TestConformanceCoalescing < Minitest::Test
       raise "wait_until timed out" if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
       sleep 0.05
     end
-  end
-
-  def port_open_udp?(port)
-    s = UDPSocket.new
-    s.connect("127.0.0.1", port)
-    true
-  rescue
-    false
-  ensure
-    s&.close
   end
 
   def ask(port, qname)

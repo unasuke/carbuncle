@@ -2,6 +2,7 @@
 
 require "test_helper"
 require "socket"
+require "udp_port_probe"
 require_relative "support/ractor_runner"
 
 # Phase 2 spec §6.2 / Q20 + plan fluffy-sniffing-candy.md — verify the
@@ -13,6 +14,8 @@ require_relative "support/ractor_runner"
 # returns a synthetic ResolveReply. The spy is drained mid-test via the
 # `@spy << :stop; @spy.value` pattern; teardown then skips re-stopping it.
 class TestListenerEvents < Minitest::Test
+  include UdpPortProbe
+
   L = Carbuncle::Resolver::Engines::Ractor::Listener
   M = Carbuncle::Resolver::Engines::Ractor::Messages
   W = Carbuncle::Resolver::Pure::Wire
@@ -263,16 +266,6 @@ class TestListenerEvents < Minitest::Test
       raise "wait_until timed out" if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
       sleep 0.05
     end
-  end
-
-  def port_open_udp?(port)
-    s = UDPSocket.new
-    s.connect("127.0.0.1", port)
-    true
-  rescue
-    false
-  ensure
-    s&.close
   end
 
   def send_udp_query(port, qname:, qtype:, id:)
