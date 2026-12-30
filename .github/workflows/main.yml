@@ -20,7 +20,7 @@ jobs:
           - '4.1'
 
     steps:
-      - uses: actions/checkout@v6.0.3
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - name: Install dig (needed by rake e2e:dig)
@@ -51,7 +51,7 @@ jobs:
           - '4.0'
           - '4.1'
     steps:
-      - uses: actions/checkout@v6.0.3
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - name: Set up Ruby
