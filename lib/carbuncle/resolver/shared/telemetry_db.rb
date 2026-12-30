@@ -129,8 +129,9 @@ module Carbuncle
           @db.execute(
             "INSERT INTO #{table} (ts, client, qname, qtype, decision, upstream, " \
               "cache, latency_ms, dnssec_state, rcode, engine) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            [row[:ts], row[:client], row[:qname], row[:qtype], row[:decision],
-              row[:upstream], row[:cache], row[:latency_ms], row[:dnssec_state], row[:rcode], row[:engine]]
+            [row[:ts], text(row[:client]), text(row[:qname]), row[:qtype], text(row[:decision]),
+              text(row[:upstream]), text(row[:cache]), row[:latency_ms], text(row[:dnssec_state]),
+              row[:rcode], text(row[:engine])]
           )
         end
 
@@ -380,6 +381,18 @@ module Carbuncle
         end
 
         private
+
+        # The sqlite3 gem binds a BINARY (ASCII-8BIT) String as a BLOB, and
+        # the client address (`recvfrom`, `peeraddr`, `Addrinfo#ip_address`)
+        # and the decoded qname both arrive BINARY. A BLOB never compares equal
+        # to a TEXT literal, so `WHERE client = '192.0.2.1'` matched nothing,
+        # and GROUP BY splits a BLOB and a TEXT of the same bytes. Rebadge the
+        # bytes as UTF-8 so they bind as TEXT, as `control/schema/v1.sql`
+        # declares; the bytes themselves are kept.
+        def text(value)
+          return value unless value.is_a?(String) && value.encoding == Encoding::BINARY
+          value.dup.force_encoding(Encoding::UTF_8)
+        end
 
         def ensure_meta!
           @db.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")

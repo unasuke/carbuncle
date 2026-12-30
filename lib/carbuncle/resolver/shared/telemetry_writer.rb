@@ -62,8 +62,9 @@ module Carbuncle
         end
 
         # Listener's client_addr is the raw recvfrom return — could be a String
-        # (IP only) or an Array (Addrinfo-style). Normalize to a plain IP String
-        # so the SQLite column stays TEXT.
+        # (IP only) or an Array (Addrinfo-style). Normalize to a plain IP String.
+        # It is BINARY-encoded; TelemetryDB#insert_query rebadges it so it is
+        # stored as TEXT, not a BLOB.
         def extract_client(client_addr)
           case client_addr
           when String then client_addr

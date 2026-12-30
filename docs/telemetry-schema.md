@@ -300,6 +300,26 @@ secure% = dnssec_secure / (dnssec_secure + dnssec_insecure + dnssec_bogus + dnss
 - 30 日 retention での想定 SQLite サイズは < 1 GB (実測値は `運用ログ (非公開)`
   に記録予定)。これを大きく超える場合は `query_log` が `full` になっていないか、
   retention が長すぎないかを疑う。
+- **2026-12-30 より前に書かれた行は、`client` と `qname` が BLOB で入っている。**
+  リスナーから届くクライアントアドレスと、decode した qname はどちらも BINARY
+  エンコーディングの Ruby 文字列で、sqlite3 gem はこれを BLOB としてバインドしていた
+  (`TelemetryDB#insert_query` で直した)。表示や `LIKE` では普通の文字列に見えるが、
+  BLOB は TEXT と `=` / `IN` で一致せず、`GROUP BY` でも別の値として扱われる。
+  そのため、古い行には §4 の `WHERE client = '…'` のようなクエリが当たらない。
+  古い行も対象にしたいときは、`CAST(client AS TEXT) = '…'` と書くか、resolver を
+  止めて一度だけ変換する。古い partition は retention で順に消えるので、変換しなくても
+  `retention_days` が過ぎれば TEXT だけになる。
+
+  ```sh
+  # resolver を止めてから実行する (書き込み中の DB を UPDATE しない)
+  for t in $(sqlite3 /var/lib/carbuncle/stats.db \
+      "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'queries_%'"); do
+    sqlite3 /var/lib/carbuncle/stats.db \
+      "UPDATE $t SET client = CAST(client AS TEXT), qname = CAST(qname AS TEXT),
+                     upstream = CAST(upstream AS TEXT)
+       WHERE typeof(client) = 'blob' OR typeof(qname) = 'blob' OR typeof(upstream) = 'blob';"
+  done
+  ```
 
 ---
 

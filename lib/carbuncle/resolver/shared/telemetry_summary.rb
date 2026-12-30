@@ -276,8 +276,11 @@ module Carbuncle
           return [] if parts.empty?
 
           decisions_ph = TelemetryDB::BLOCKED_DECISIONS.map { "?" }.join(",")
+          # CAST: rows written before TelemetryDB#text hold qname as a BLOB,
+          # which GROUP BY would count apart from the same name as TEXT.
           subqueries = parts.map do |t|
-            "SELECT qname FROM #{t} WHERE ts >= ? AND ts < ? AND decision IN (#{decisions_ph})"
+            "SELECT CAST(qname AS TEXT) AS qname FROM #{t} " \
+              "WHERE ts >= ? AND ts < ? AND decision IN (#{decisions_ph})"
           end
           sql = "SELECT qname, COUNT(*) AS c FROM (#{subqueries.join(" UNION ALL ")}) " \
             "GROUP BY qname ORDER BY c DESC, qname ASC LIMIT ?"

@@ -392,6 +392,31 @@ class TestTelemetrySummary < Minitest::Test
     refute_match(/DoH in:/, out_text.string, "no DoH line when every counter is zero")
   end
 
+  # Rows written before TelemetryDB bound qname as TEXT hold it as a BLOB.
+  # GROUP BY keeps a BLOB apart from a TEXT of the same bytes, so without the
+  # CAST the one blocked name would be listed twice.
+  def test_top_blocked_counts_legacy_blob_qnames_with_text_ones
+    seed do |db|
+      db.insert_query(row(ts: @hour_ms + 1000, qname: "ads.example.com.", qtype: 1,
+        decision: "block_nxdomain", cache: "miss", latency_ms: 1.0, rcode: 3))
+    end
+    table = Time.at(@hour_ms / 1000).utc.strftime("queries_%Y%m%d")
+    raw = SQLite3::Database.new(@path)
+    raw.execute(
+      "INSERT INTO #{table} (ts, client, qname, qtype, decision, upstream, cache, latency_ms, dnssec_state, rcode, engine) " \
+        "VALUES (?, ?, ?, 1, 'block_nxdomain', NULL, 'miss', 1.0, NULL, 3, 'ractor')",
+      [@hour_ms + 2000, "127.0.0.1".b, "ads.example.com.".b]
+    )
+    assert_equal [["blob"]], raw.execute("SELECT typeof(qname) FROM #{table} WHERE ts = ?", [@hour_ms + 2000]), "the legacy row is a BLOB"
+    raw.close
+
+    summary = S::TelemetrySummary.new(path: @path)
+    data = summary.summary(hours: 3, top: 5)
+    summary.close
+
+    assert_equal [{qname: "ads.example.com.", count: 2}], data[:top_blocked]
+  end
+
   private
 
   def seed

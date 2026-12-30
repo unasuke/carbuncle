@@ -210,6 +210,28 @@ class TestTelemetryDB < Minitest::Test
 
   # Phase 3 — engine column.
 
+  # The listeners hand over the client address and the qname BINARY-encoded
+  # (recvfrom / peeraddr / Wire.decode). Bound as they were, sqlite3 stored
+  # them as BLOBs, which `WHERE client = '…'` never matched.
+  def test_insert_query_stores_binary_strings_as_text
+    @db.insert_query(sample_row(client: "100.85.79.7".b, qname: "Example.COM.".b, upstream: "192.0.2.53".b))
+    with_raw_db do |db|
+      types = db.execute("SELECT typeof(client) AS c, typeof(qname) AS q, typeof(upstream) AS u FROM queries_20260523").first
+      assert_equal %w[text text text], types.values_at("c", "q", "u")
+      n = db.execute("SELECT COUNT(*) AS n FROM queries_20260523 WHERE client = '100.85.79.7' AND qname = 'Example.COM.'")
+      assert_equal 1, n.first["n"]
+    end
+  end
+
+  def test_insert_query_keeps_bytes_that_are_not_utf8
+    @db.insert_query(sample_row(qname: "\xFFbad.example.".b))
+    with_raw_db do |db|
+      row = db.execute("SELECT typeof(qname) AS t, hex(qname) AS h FROM queries_20260523").first
+      assert_equal "text", row["t"]
+      assert_equal "\xFFbad.example.".b.unpack1("H*").upcase, row["h"]
+    end
+  end
+
   def test_insert_query_records_engine
     @db.insert_query(sample_row(ts: Time.utc(2026, 5, 23, 12, 0, 0), engine: "fiber"))
     rows = raw_query_rows("queries_20260523")

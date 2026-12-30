@@ -28,6 +28,7 @@ module Carbuncle
         def partition_tables: () -> Array[String]
 
         private
+        def text: [T] (T) -> T
         def ensure_meta!: () -> void
         def ensure_stats_hourly!: () -> void
         def ensure_stats_hourly_by_engine!: () -> void
