@@ -10,5 +10,7 @@ asserts:
 1. `Pure::Wire.decode(bin)` produces a `Message` whose JSON form equals the
    companion `.json` (header / counts / questions / RRs match).
 2. Re-encoding via `Pure::Wire.encode` produces bytes that decode back to the
-   same value (the codec is not bit-for-bit round-trip stable because we do not
-   emit compression pointers).
+   same value. The bytes themselves need not match: the `.bin` files were
+   written before the encoder compressed names (ADR-075), so they are
+   uncompressed, and `encode` now emits compression pointers. They stay as
+   they are because a decoder must read uncompressed messages too.

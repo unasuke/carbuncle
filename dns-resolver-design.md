@@ -1574,6 +1574,8 @@ P1-S5 計測値 (Ruby 4.0.4、`02_response_a.bin` を 10000 回 round-trip):
 
 **ADR-005 の取り扱い**: ADR-005 は「resolv 流用が既定、ただし Phase 0 スパイクで覆る余地あり」と書かれている。本 ADR で **「フォールバック条項を発火させた状態を維持する」** を明示。ADR-005 を Superseded にはしない (将来 Resolv 採用に戻る余地を残す)。
 
+**2026-12-30 訂正**: 比較は同じ仕事をしていなかった。`Resolv::DNS::Message#encode` は名前を圧縮するが、self-impl の encode は圧縮しておらず、ADR-005 が `resolv` に任せていた「圧縮ポインタの再構築」はこのとき抜け落ちた。表の encode の差 (self-impl が 26% 速い) は一部これによるもの。ADR-075 で圧縮を入れた (`02_response_a.bin` の encode は 1 回 7.5µs → 9.4µs)。
+
 **関連**: ADR-005、Phase 1 spec Q14、`spikes/phase1/p1_s5.md`
 
 ### ADR-020: Coalescing key の粒度は (qname, qtype, qclass) のみ
@@ -2364,7 +2366,9 @@ sudo journalctl -u carbuncle-resolver --since "-7d" -o cat \
 - フォワーダは上流の TC を `relay_response` でそのまま渡し、`CacheWrite.build_answer_entry` は TC=1 の応答をキャッシュしない。
 - `max_rrs_per_message` は使わない。送る側はバイト数で切れば足りる。既存の設定が読めるようキーは残す。
 
-**関連**: ADR-042 (訂正)、Phase 6 spec C-6、`pure/wire/truncation.rb`、`pure/forwarding/forwarder.rb`、`shared/cache_write.rb`、`test/engines/conformance/test_udp_truncation.rb`。
+**2026-12-30 訂正**: 切り詰めの判定は正しかったが、判定に使う応答が大きすぎた。`Codec.encode` は名前を圧縮していなかったので、圧縮すれば 191 バイトの応答 (47 バイトの名前に A 8 件) が 551 バイトになり、EDNS の無いクライアントに TC=1 の空の応答として届いていた。TCP で取り直さない経路のクライアント (Tailscale 経由の iOS) では名前解決そのものが失敗した。この ADR より前は 512 を超えても丸ごと送っていたので、表に出なかった。ADR-075 で encoder が名前を圧縮するようにした。
+
+**関連**: ADR-042 (訂正)、ADR-075、Phase 6 spec C-6、`pure/wire/truncation.rb`、`pure/forwarding/forwarder.rb`、`shared/cache_write.rb`、`test/engines/conformance/test_udp_truncation.rb`。
 
 ### ADR-072: FiberEngine の権威 IP ごとの同時問い合わせ上限と、上流待ちの期限
 
@@ -2406,6 +2410,25 @@ sudo journalctl -u carbuncle-resolver --since "-7d" -o cat \
 **2026-11-02 訂正 (自動セキュリティレビュー)**: `Config.build` は payload に書かれたファイル (trust anchor、ブロックリスト、allowlist) を resolver のユーザーで開くので、最初の実装には 2 つの穴があった。(1) trust anchor のパースエラーは不明なレコード型のトークンをそのまま引用し、他の例外は `e.message` を返していたので、制御面の呼び出し元が resolver の読めるファイルの中身を一部読めた。(2) FIFO やデバイスを指せば読み込みが終わらなかった。エラーにファイルの中身を含めないようにし (`ValidationError` の文言を見直し、それ以外の例外はクラス名だけ返す)、読むのは通常ファイルだけにし、trust anchor は 1 MiB まで (`TrustAnchor::MAX_FILE_BYTES`)、ブロックリストは `policy_max_file_bytes` までしか読まない。ファイルが存在するか・パースできるかは呼び出し元に分かるが、呼び出し元は root、`carbuncle` group、トークンの持ち主に限られ、どれも resolver の設定と DB をもともと読めるので、受容する。
 
 **関連**: ADR-010 (訂正)、ADR-025、ADR-031、Phase 6 spec F-2 / F-3、`shared/control_plane.rb`、`shared/config.rb`、`engines/{fiber,ractor}/engine.rb`、`docs/control-plane.md`、`docs/operations.md`。
+
+### ADR-075: encoder で名前を圧縮する
+
+**背景**: iOS 端末から tailnet 経由で使うと、Google サイトの埋め込み (`NNNN-atari-embeds.googleusercontent.com` の iframe) が白紙になった。iOS からのクエリには EDNS が無く、上限は 512 バイトになる。この名前 (47 バイト) の A 8 件の応答は、圧縮すれば 191 バイト (8.8.8.8 の実測) だが、`Codec.encode` は名前を一切圧縮しておらず 551 バイトになり、ADR-071 の `fit_udp` が回答を空にして TC=1 で返していた。クライアント側の経路 (iOS → Tailscale の DNS 転送) は TCP で取り直さず、同じ ID を UDP で送り直し続けた (pcap で確認)。名前の短い `sites.google.com` などは圧縮しなくても 512 に収まったので、iframe だけが解決できなかった。
+
+圧縮が抜けたのは ADR-019 のとき。ADR-005 は圧縮ポインタの「展開/再構築」を `Resolv::DNS::Message` に任せる前提だったが、自前 codec では展開 (decode) だけが書かれ、再構築 (encode) は書かれなかった。ADR-071 より前は 512 を超える応答も丸ごと送っていたので、表に出なかった。
+
+**決定**:
+- `Codec.encode` は名前を圧縮する (RFC 1035 §4.1.4)。対象は question の名前、すべての RR の owner 名、NS / CNAME / PTR / SOA (MNAME・RNAME) / MX の RDATA 内の名前。RDATA 内で圧縮してよいのは RFC 1035 の型だけ (RFC 3597 §4)。
+- それ以外の RDATA はそのまま書く: SRV の target (RFC 2782)、RRSIG の signer name と NSEC の next domain (RFC 4034 §3.1.7 / §4.1.1)、HTTPS/SVCB を含む `RR::Unknown`、OPT。`encode_name` / `canonical_name` / `canonical_rdata` (DNSSEC の検証と denial が使う) は非圧縮のまま。
+- 照合は大文字小文字を区別する (バイト一致)。encode → decode で名前が 1 バイトも変わらず、0x20 で大小を混ぜた question を小文字の回答が指して、回答の大小が question に引きずられることも無い。小文字の question に対しては普通に圧縮が効く。
+- ポインタは 14 ビットなので、オフセット 0x3FFF を超えて書いた名前は登録しない (2 度目以降も全部書く)。
+- 圧縮した RDATA を持つ RR は、RDLENGTH を書いた後で埋め直す。
+
+コストは小さい。`02_response_a.bin` の encode は 1 回 7.5µs → 9.4µs、A 8 件の応答は 3〜7% 増 (開発機、10000 回の平均)。
+
+**却下した代替案**: `max_response_bytes_no_edns` を 512 より大きくして切り詰めを避ける。RFC 1035 §4.2.1 に反し、512 で読むクライアントに途中で切れたデータグラムを送ることになる (ADR-071 で直した状態に戻る)。圧縮しても 512 を超える応答は従来どおり TC=1 で返し、TCP で取り直さない経路の問題はそのまま残るが、それはクライアント側の問題として扱う。
+
+**関連**: ADR-005、ADR-019 (訂正)、ADR-071 (訂正)、`pure/wire/codec.rb`、`test/pure/wire/test_codec.rb`、`test/pure/wire/test_truncation.rb`。
 
 ---
 

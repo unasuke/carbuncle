@@ -18,7 +18,18 @@ module Carbuncle
           MAX_NAME_LENGTH = 255
           MAX_LABEL_LENGTH = 63
           POINTER_MASK = 0xC0
+          # A compression pointer is 14 bits of offset (RFC 1035 §4.1.4).
+          MAX_POINTER_OFFSET = 0x3FFF
           OPT_TYPE = TYPE[:OPT]
+          # The RR types whose RDATA names `encode` compresses: the RFC 1035
+          # types this codec models, which RFC 3597 §4 allows compression in.
+          COMPRESSIBLE_RDATA_TYPES = {
+            RR::NS => TYPE[:NS],
+            RR::CNAME => TYPE[:CNAME],
+            RR::PTR => TYPE[:PTR],
+            RR::SOA => TYPE[:SOA],
+            RR::MX => TYPE[:MX]
+          }.freeze
 
           module_function
 
@@ -87,6 +98,13 @@ module Carbuncle
             raise DecodeError, "unexpected decode failure: #{e.class}: #{e.message}"
           end
 
+          # Names are compressed (RFC 1035 §4.1.4, ADR-075): the question name,
+          # every owner name, and the names inside NS / CNAME / PTR / SOA / MX
+          # RDATA, the RFC 1035 types RFC 3597 §4 allows compression in. Every
+          # other RDATA is written as-is: SRV targets (RFC 2782), RRSIG signer
+          # and NSEC next names (RFC 4034 §3.1.7, §4.1.1) and opaque types such
+          # as HTTPS/SVCB stay uncompressed.
+          #
           # @param message [Message]
           # @return [String] ASCII-8BIT
           # @raise [EncodeError]
@@ -99,14 +117,15 @@ module Carbuncle
             out << [header.id, flags, header.qd_count, header.an_count,
               header.ns_count, header.ar_count].pack("n6")
 
+            names = {}
             message.questions.each do |q|
-              out << encode_name(q.qname)
+              write_name(out, q.qname, names)
               out << [q.qtype, q.qclass].pack("nn")
             end
 
-            message.answers.each { |rr| out << encode_rr(rr) }
-            message.authority.each { |rr| out << encode_rr(rr) }
-            message.additional.each { |rr| out << encode_rr(rr) }
+            message.answers.each { |rr| write_rr(out, rr, names) }
+            message.authority.each { |rr| write_rr(out, rr, names) }
+            message.additional.each { |rr| write_rr(out, rr, names) }
 
             if message.edns
               out << encode_edns(message.edns, header.rcode)
@@ -115,8 +134,7 @@ module Carbuncle
             out
           end
 
-          # Return the encoded byte size of the message without producing the bytes.
-          # Used by Pure::Iterative to decide when to set TC and truncate sections.
+          # Return the encoded (compressed) byte size of the message.
           def estimate_size(message)
             encode(message).bytesize
           end
@@ -414,54 +432,109 @@ module Carbuncle
               (header.rcode & 0xF)
           end
 
+          # Encode a domain name uncompressed. This is the form the DNSSEC code
+          # hashes and signs, and the form required inside RDATA that must not be
+          # compressed; `encode` itself writes names through `write_name`.
           def encode_name(name)
             out = String.new(encoding: Encoding::ASCII_8BIT)
-            if name == "."
-              out << "\x00".b
-              return out
-            end
+            name_labels(name).each { |bytes| out << [bytes.bytesize].pack("C") << bytes }
+            out << "\x00".b
+            out
+          end
+
+          # Split a name into its labels as ASCII-8BIT strings, rejecting what
+          # cannot go on the wire. The root name has no labels.
+          def name_labels(name)
+            return [] if name == "."
             stripped = name.end_with?(".") ? name[0..-2] : name
-            labels = stripped.split(".")
             total = 0
-            labels.each do |label|
+            stripped.split(".").map do |label|
               bytes = label.b
               raise EncodeError, "label too long: #{label.inspect}" if bytes.bytesize > MAX_LABEL_LENGTH
               raise EncodeError, "empty label inside name #{name.inspect}" if bytes.bytesize.zero?
               total += bytes.bytesize + 1
               raise EncodeError, "name too long: #{name.inspect}" if total + 1 > MAX_NAME_LENGTH
-              out << [bytes.bytesize].pack("C")
-              out << bytes
+              bytes
+            end
+          end
+
+          # Append `name` to `out`, replacing the longest suffix already written
+          # with a pointer to it (RFC 1035 §4.1.4). `names` maps each suffix
+          # written so far to its offset, and gains the suffixes written here.
+          #
+          # Suffixes match byte for byte, case included, so a decoded message
+          # carries exactly the names that were encoded: an answer never comes
+          # back in the case of a 0x20-randomised question it pointed at.
+          # A pointer holds 14 bits, so a suffix past offset 0x3FFF is written
+          # but never pointed at.
+          def write_name(out, name, names)
+            labels = name_labels(name)
+            labels.each_index do |i|
+              suffix = labels[i..].join(".".b)
+              if (offset = names[suffix])
+                out << [0xC000 | offset].pack("n")
+                return out
+              end
+              names[suffix] = out.bytesize if out.bytesize <= MAX_POINTER_OFFSET
+              out << [labels[i].bytesize].pack("C") << labels[i]
             end
             out << "\x00".b
+          end
+
+          # Append one RR to `out`, compressing its owner name and, for the
+          # types RFC 3597 §4 allows, the names in its RDATA. RDLENGTH counts
+          # the compressed RDATA (RFC 1035 §4.1.4).
+          def write_rr(out, rr, names)
+            write_name(out, rr.name, names)
+            if (type = COMPRESSIBLE_RDATA_TYPES[rr.class])
+              out << [type, CLASS_IN, rr.ttl, 0].pack("nnNn")
+              rdlength_at = out.bytesize - 2
+              rdata_start = out.bytesize
+              write_compressible_rdata(out, rr, names)
+              out[rdlength_at, 2] = [out.bytesize - rdata_start].pack("n")
+            else
+              type, rdata = rr_type_and_rdata(rr)
+              out << [type, CLASS_IN, rr.ttl, rdata.bytesize].pack("nnNn") << rdata
+            end
             out
           end
 
-          def encode_rr(rr)
+          def write_compressible_rdata(out, rr, names)
             case rr
-            when RR::A
-              rdata = rr.addr.hton
-              encode_rr_frame(rr.name, TYPE[:A], CLASS_IN, rr.ttl, rdata)
-            when RR::AAAA
-              rdata = rr.addr.hton
-              encode_rr_frame(rr.name, TYPE[:AAAA], CLASS_IN, rr.ttl, rdata)
-            when RR::NS
-              rdata = encode_name(rr.nsdname)
-              encode_rr_frame(rr.name, TYPE[:NS], CLASS_IN, rr.ttl, rdata)
-            when RR::CNAME
-              rdata = encode_name(rr.target)
-              encode_rr_frame(rr.name, TYPE[:CNAME], CLASS_IN, rr.ttl, rdata)
-            when RR::PTR
-              rdata = encode_name(rr.ptrdname)
-              encode_rr_frame(rr.name, TYPE[:PTR], CLASS_IN, rr.ttl, rdata)
+            when RR::NS then write_name(out, rr.nsdname, names)
+            when RR::CNAME then write_name(out, rr.target, names)
+            when RR::PTR then write_name(out, rr.ptrdname, names)
+            when RR::SOA
+              write_name(out, rr.mname, names)
+              write_name(out, rr.rname, names)
+              out << [rr.serial, rr.refresh, rr.retry, rr.expire, rr.minimum].pack("N5")
+            when RR::MX
+              out << [rr.preference].pack("n")
+              write_name(out, rr.exchange, names)
+            end
+          end
+
+          # One RR on its own, uncompressed.
+          def encode_rr(rr)
+            type, rdata = rr_type_and_rdata(rr)
+            encode_rr_frame(rr.name, type, CLASS_IN, rr.ttl, rdata)
+          end
+
+          # The type code and uncompressed RDATA of an RR.
+          def rr_type_and_rdata(rr)
+            case rr
+            when RR::A then [TYPE[:A], rr.addr.hton]
+            when RR::AAAA then [TYPE[:AAAA], rr.addr.hton]
+            when RR::NS then [TYPE[:NS], encode_name(rr.nsdname)]
+            when RR::CNAME then [TYPE[:CNAME], encode_name(rr.target)]
+            when RR::PTR then [TYPE[:PTR], encode_name(rr.ptrdname)]
             when RR::SOA
               rdata = String.new(encoding: Encoding::ASCII_8BIT)
               rdata << encode_name(rr.mname)
               rdata << encode_name(rr.rname)
               rdata << [rr.serial, rr.refresh, rr.retry, rr.expire, rr.minimum].pack("N5")
-              encode_rr_frame(rr.name, TYPE[:SOA], CLASS_IN, rr.ttl, rdata)
-            when RR::MX
-              rdata = [rr.preference].pack("n") + encode_name(rr.exchange)
-              encode_rr_frame(rr.name, TYPE[:MX], CLASS_IN, rr.ttl, rdata)
+              [TYPE[:SOA], rdata]
+            when RR::MX then [TYPE[:MX], [rr.preference].pack("n") + encode_name(rr.exchange)]
             when RR::TXT
               rdata = String.new(encoding: Encoding::ASCII_8BIT)
               rr.strings.each do |s|
@@ -469,22 +542,15 @@ module Carbuncle
                 raise EncodeError, "TXT string too long" if bytes.bytesize > 255
                 rdata << [bytes.bytesize].pack("C") << bytes
               end
-              encode_rr_frame(rr.name, TYPE[:TXT], CLASS_IN, rr.ttl, rdata)
+              [TYPE[:TXT], rdata]
             when RR::SRV
-              rdata = [rr.priority, rr.weight, rr.port].pack("nnn") + encode_name(rr.target)
-              encode_rr_frame(rr.name, TYPE[:SRV], CLASS_IN, rr.ttl, rdata)
-            when DnssecRR::DNSKEY
-              encode_rr_frame(rr.name, TYPE[:DNSKEY], CLASS_IN, rr.ttl, DnssecRR.encode_dnskey_rdata(rr))
-            when DnssecRR::RRSIG
-              encode_rr_frame(rr.name, TYPE[:RRSIG], CLASS_IN, rr.ttl, DnssecRR.encode_rrsig_rdata(rr))
-            when DnssecRR::NSEC
-              encode_rr_frame(rr.name, TYPE[:NSEC], CLASS_IN, rr.ttl, DnssecRR.encode_nsec_rdata(rr))
-            when DnssecRR::NSEC3
-              encode_rr_frame(rr.name, TYPE[:NSEC3], CLASS_IN, rr.ttl, DnssecRR.encode_nsec3_rdata(rr))
-            when DnssecRR::DS
-              encode_rr_frame(rr.name, TYPE[:DS], CLASS_IN, rr.ttl, DnssecRR.encode_ds_rdata(rr))
-            when RR::Unknown
-              encode_rr_frame(rr.name, rr.type, CLASS_IN, rr.ttl, rr.rdata.b)
+              [TYPE[:SRV], [rr.priority, rr.weight, rr.port].pack("nnn") + encode_name(rr.target)]
+            when DnssecRR::DNSKEY then [TYPE[:DNSKEY], DnssecRR.encode_dnskey_rdata(rr)]
+            when DnssecRR::RRSIG then [TYPE[:RRSIG], DnssecRR.encode_rrsig_rdata(rr)]
+            when DnssecRR::NSEC then [TYPE[:NSEC], DnssecRR.encode_nsec_rdata(rr)]
+            when DnssecRR::NSEC3 then [TYPE[:NSEC3], DnssecRR.encode_nsec3_rdata(rr)]
+            when DnssecRR::DS then [TYPE[:DS], DnssecRR.encode_ds_rdata(rr)]
+            when RR::Unknown then [rr.type, rr.rdata.b]
             else
               raise EncodeError, "unknown RR class: #{rr.class}"
             end

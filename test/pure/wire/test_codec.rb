@@ -247,4 +247,137 @@ class TestWireCodec < Minitest::Test
     )
     assert_raises(W::EncodeError) { W.encode(msg) }
   end
+
+  # === name compression (RFC 1035 §4.1.4, ADR-075) ===
+
+  def a_rr(name, addr)
+    W::RR::A.new(name: name, ttl: 60, addr: IPAddr.new(addr).freeze)
+  end
+
+  def question(qname, qtype = W::TYPE[:A])
+    [W::Question.new(qname: qname, qtype: qtype, qclass: W::CLASS_IN)]
+  end
+
+  # The size an RR takes when its owner is a pointer and its RDATA is written
+  # uncompressed.
+  def pointer_owned_rr_size(rr)
+    2 + 10 + W::Codec.rr_type_and_rdata(rr)[1].bytesize
+  end
+
+  # The response that went out TC=1 to iOS: no EDNS, a long name, eight A
+  # records. Uncompressed it was 551 bytes, over 512; compressed it is the 191
+  # bytes 8.8.8.8 sends for the same answer.
+  def test_long_owner_names_point_at_the_question
+    qname = "1311833605-atari-embeds.googleusercontent.com."
+    answers = (150..157).map { |i| a_rr(qname, "142.251.#{i}.13") }
+    msg = make_msg(questions: question(qname), answers: answers)
+    bytes = W.encode(msg)
+
+    assert_equal 191, bytes.bytesize
+    qname_end = 12 + W::Codec.encode_name(qname).bytesize + 4
+    assert_equal "\xC0\x0C".b, bytes.byteslice(qname_end, 2), "owner is a pointer to offset 12"
+    assert_equal answers, W.decode(bytes).answers
+  end
+
+  def test_a_shared_suffix_becomes_a_pointer
+    msg = make_msg(answers: [a_rr("www.example.com.", "192.0.2.1")])
+    bytes = W.encode(msg)
+
+    assert_equal "\x03www\xC0\x0C".b, bytes.byteslice(12 + 13 + 4, 6)
+    assert_equal "www.example.com.", W.decode(bytes).answers.first.name
+  end
+
+  def test_cname_target_is_a_pointer_target_for_the_next_owner
+    cname = W::RR::CNAME.new(name: "www.example.com.", ttl: 60, target: "cdn.example.net.")
+    a = a_rr("cdn.example.net.", "192.0.2.7")
+    msg = make_msg(questions: question("www.example.com."), answers: [cname, a])
+    bytes = W.encode(msg)
+
+    target_at = 12 + 17 + 4 + 2 + 10
+    assert_equal W::Codec.encode_name("cdn.example.net."), bytes.byteslice(target_at, 17)
+    assert_equal [0xC000 | target_at].pack("n"), bytes.byteslice(target_at + 17, 2)
+    assert_equal [cname, a], W.decode(bytes).answers
+  end
+
+  # SOA and MX RDATA hold compressed names, so RDLENGTH has to count the
+  # compressed bytes or the record after them decodes from the wrong place.
+  def test_soa_and_mx_rdlength_counts_the_compressed_rdata
+    soa = W::RR::SOA.new(
+      name: "example.com.", ttl: 3600,
+      mname: "ns.example.com.", rname: "admin.example.com.",
+      serial: 2024010100, refresh: 3600, retry: 600, expire: 1209600, minimum: 300
+    )
+    mx = W::RR::MX.new(name: "example.com.", ttl: 3600, preference: 10, exchange: "mail.example.com.")
+    after = a_rr("mail.example.com.", "192.0.2.25")
+    msg = make_msg(answers: [mx], authority: [soa], additional: [after])
+    bytes = W.encode(msg)
+    decoded = W.decode(bytes)
+
+    assert_equal [mx], decoded.answers
+    assert_equal [soa], decoded.authority
+    assert_equal [after], decoded.additional
+    # header 12 + question 13+4
+    # + MX  (pointer 2 + 10 + preference 2 + "mail" 5 + pointer 2)
+    # + SOA (pointer 2 + 10 + "ns" 3 + pointer 2 + "admin" 6 + pointer 2 + 20)
+    # + A   (pointer to "mail.example.com." in the MX RDATA 2 + 10 + 4)
+    assert_equal 12 + 17 + 21 + 45 + 16, bytes.bytesize
+  end
+
+  # RFC 2782 (SRV target), RFC 4034 §3.1.7 / §4.1.1 (RRSIG signer, NSEC next)
+  # and RFC 3597 §4 (any type outside RFC 1035, HTTPS included) forbid
+  # compression inside RDATA. Each RR here repeats the question name in its
+  # RDATA, so a compressed RDATA would be shorter.
+  def test_rdata_outside_rfc1035_types_is_never_compressed
+    name = "example.com."
+    https_rdata = [1].pack("n") + W::Codec.encode_name(name) # SvcPriority + TargetName
+    [
+      W::RR::SRV.new(name: name, ttl: 60, priority: 0, weight: 5, port: 443, target: name),
+      W::DnssecRR::RRSIG.new(
+        name: name, ttl: 60, type_covered: W::TYPE[:A], algorithm: 13, labels: 2, original_ttl: 60,
+        expiration: 2_000_000_000, inception: 1_000_000_000, key_tag: 1, signer_name: name, signature: "\x42".b * 64
+      ),
+      W::DnssecRR::NSEC.new(name: name, ttl: 60, next_domain: name, types: [W::TYPE[:A]].freeze),
+      W::RR::Unknown.new(name: name, ttl: 60, type: 65, rdata: https_rdata.freeze)
+    ].each do |rr|
+      bytes = W.encode(make_msg(questions: question(name), answers: [rr]))
+      uncompressed = W::Codec.rr_type_and_rdata(rr)[1]
+
+      assert_equal 12 + 13 + 4 + pointer_owned_rr_size(rr), bytes.bytesize, rr.class.name
+      assert bytes.end_with?(uncompressed), "#{rr.class.name} RDATA must be written in full"
+    end
+  end
+
+  # A 0x20-randomised question must not lend its case to the answers.
+  def test_suffixes_match_case_sensitively
+    msg = make_msg(questions: question("WwW.ExAmPlE.CoM."), answers: [a_rr("www.example.com.", "192.0.2.1")])
+    bytes = W.encode(msg)
+    decoded = W.decode(bytes)
+
+    assert_equal 12 + 17 + 4 + 17 + 10 + 4, bytes.bytesize, "no pointer across case"
+    assert_equal "WwW.ExAmPlE.CoM.", decoded.questions.first.qname
+    assert_equal "www.example.com.", decoded.answers.first.name
+  end
+
+  # A pointer has 14 bits of offset; a name first written past 0x3FFF is
+  # written in full every time.
+  def test_names_past_the_pointer_range_are_not_pointed_at
+    padding = W::RR::TXT.new(name: "example.com.", ttl: 60, strings: Array.new(70) { "x".b * 250 }.freeze)
+    late = [a_rr("late.example.org.", "192.0.2.1"), a_rr("late.example.org.", "192.0.2.2")]
+    msg = make_msg(questions: question("example.com.", W::TYPE[:TXT]), answers: [padding, *late])
+    bytes = W.encode(msg)
+
+    assert_operator bytes.bytesize, :>, 0x3FFF
+    assert_equal 2, bytes.scan(W::Codec.encode_name("late.example.org.")).length
+    assert_equal late, W.decode(bytes).answers.drop(1)
+  end
+
+  def test_compressed_encoding_is_stable_across_a_round_trip
+    cname = W::RR::CNAME.new(name: "www.example.com.", ttl: 60, target: "edge.example.net.")
+    ns = W::RR::NS.new(name: "example.net.", ttl: 86400, nsdname: "ns1.example.net.")
+    glue = a_rr("ns1.example.net.", "192.0.2.53")
+    edns = W::Edns.new(udp_size: 1232, extended_rcode: 0, version: 0, do_flag: true, options: [].freeze)
+    msg = make_msg(questions: question("www.example.com."), answers: [cname, a_rr("edge.example.net.", "192.0.2.9")],
+      authority: [ns], additional: [glue], edns: edns)
+    assert_roundtrip(msg)
+  end
 end

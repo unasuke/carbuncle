@@ -13,7 +13,9 @@ module Carbuncle
           MAX_NAME_LENGTH: Integer
           MAX_LABEL_LENGTH: Integer
           POINTER_MASK: Integer
+          MAX_POINTER_OFFSET: Integer
           OPT_TYPE: Integer
+          COMPRESSIBLE_RDATA_TYPES: Hash[Class, Integer]
 
           def self?.decode: (String bytes) -> Message
           def self?.encode: (Message message) -> String
@@ -31,7 +33,12 @@ module Carbuncle
           def self?.validate_counts!: (Message) -> void
           def self?.pack_flags: (Header) -> Integer
           def self?.encode_name: (String) -> String
+          def self?.name_labels: (String) -> Array[String]
+          def self?.write_name: (String out, String name, Hash[String, Integer] names) -> String
+          def self?.write_rr: (String out, untyped rr, Hash[String, Integer] names) -> String
+          def self?.write_compressible_rdata: (String out, untyped rr, Hash[String, Integer] names) -> void
           def self?.encode_rr: (untyped) -> String
+          def self?.rr_type_and_rdata: (untyped) -> [Integer, String]
           def self?.encode_rr_frame: (String, Integer, Integer, Integer, String) -> String
           def self?.encode_edns: (Edns, Integer) -> String
           def self?.ascii_downcase: (String) -> String

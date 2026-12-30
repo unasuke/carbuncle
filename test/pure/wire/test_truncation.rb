@@ -36,6 +36,23 @@ class TestWireTruncation < Minitest::Test
     assert_same bytes, W.fit_udp(bytes, q, LIMITS)
   end
 
+  # The response that broke an iOS client: no EDNS, eight A records for a
+  # 47-byte name. Uncompressed (before ADR-075) it was 551 bytes and went out
+  # TC=1 with no answers, and the client's path never retried over TCP.
+  # Compressed it is 191 bytes and goes out whole.
+  def test_eight_a_records_for_a_long_name_fit_without_edns
+    qname = "1311833605-atari-embeds.googleusercontent.com."
+    q = W::Message.new(
+      header: query.header,
+      questions: [W::Question.new(qname: qname, qtype: W::TYPE[:A], qclass: W::CLASS_IN)].freeze,
+      answers: [].freeze, authority: [].freeze, additional: [].freeze, edns: nil
+    )
+    answers = (150..157).map { |i| W::RR::A.new(name: qname, ttl: 300, addr: IPAddr.new("142.251.#{i}.13").freeze) }
+    bytes = W.encode(q.with(header: q.header.with(qr: 1, ra: 1, an_count: 8), answers: answers.freeze))
+
+    assert_same bytes, W.fit_udp(bytes, q, LIMITS)
+  end
+
   def test_no_edns_caps_at_512
     q = query
     bytes = response_bytes(q, 5)
