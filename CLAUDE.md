@@ -65,7 +65,7 @@ When you change behaviour that an ADR describes, update the ADR in the same comm
 - Minitest under `test/`, mirroring the lib layout (`pure/`, `shared/`, `engines/`, `reference/`, `control/`, `fuzz/`, `e2e/`, `perf/`).
 - `test/support/` has the fixtures that make network-free testing possible: `stub_authoritative.rb`, `stub_dot_server.rb`, `tls_fixtures.rb` (self-signed **and** a root→intermediate→leaf chain), `dnssec_signer.rb`, `wire_builder.rb`, golden vectors.
 - Engine E2E tests boot a real engine on a random port and speak the real protocol. They need `-Itest/support`.
-- 7 tests skip by default; they need the Knot fixture from `compose.yml`.
+- 8 tests skip by default: 6 need the Knot fixture from `compose.yml`, and the 2 in `test/engines/fiber/test_dnssec_e2e.rb` always skip (QMin vs. multi-zone signed stub, see ADR-043).
 
 **Fixtures encode assumptions, and that is where bugs hide.** Real bugs shipped because a DoT test reconnected each time (missing that connections must persist) and because the TLS fixture was a single self-signed cert (missing that intermediates must be presented). When a test passes but production does not, suspect the fixture before the code.
 
