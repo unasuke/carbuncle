@@ -13,9 +13,11 @@ jobs:
     runs-on: ubuntu-latest
     name: Ruby ${{ matrix.ruby }}
     strategy:
+      fail-fast: false
       matrix:
         ruby:
           - '4.0'
+          - '4.1'
 
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
@@ -41,7 +43,13 @@ jobs:
     # rake conformance:knot 自体は test 実行のみ (Q18 確定)。
     if: ${{ github.event_name != 'pull_request' || !contains(github.event.pull_request.labels.*.name, 'skip-knot') }}
     runs-on: ubuntu-latest
-    name: Knot conformance
+    name: Knot conformance (Ruby ${{ matrix.ruby }})
+    strategy:
+      fail-fast: false
+      matrix:
+        ruby:
+          - '4.0'
+          - '4.1'
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
@@ -49,6 +57,7 @@ jobs:
       - name: Set up Ruby
         uses: ruby/setup-ruby@34b365e1e32b15356c6b9ac5c747c8bcfc9ffd5b # v1.353.0
         with:
+          ruby-version: ${{ matrix.ruby }}
           bundler-cache: true
       - name: Start Knot DNS fixture
         run: |
