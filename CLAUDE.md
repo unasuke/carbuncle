@@ -20,7 +20,7 @@ The gem is pure Ruby. It was scaffolded with an empty C extension, removed in AD
 - `bundle exec rake steep` — RBS type check (`sig/`, config in `Steepfile`).
 - `bundle exec rake fuzz:wire` / `fuzz:iterative` — smoke-fuzz the decoders against the seed corpus.
 - `bundle exec rake e2e:dig` — stub authoritative server + resolver + real `dig` (needs `dig` on PATH).
-- `bundle exec rake conformance:knot` — 3-way engine conformance against a Knot DNS fixture (`docker compose up` first; see `compose.yml`).
+- `bundle exec rake conformance:knot` — conformance against a real Knot DNS: iterative resolution, DNSSEC validation, DoT to an authoritative (`docker compose up` and `setup-dnssec.sh` first; see `test/support/knot/README.md`). Fails rather than skips when the fixture is not set up.
 - `bundle exec rake control:smoke` — exercise all six control-plane JSON-RPC methods.
 
 **The full `rake` run takes ~90 seconds.** It has been killed by tool timeouts before; run it in the background and read the log rather than waiting on it in the foreground.

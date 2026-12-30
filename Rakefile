@@ -28,9 +28,11 @@ namespace :e2e do
 end
 
 namespace :conformance do
-  desc "Run conformance test against Knot DNS fixture (docker compose must be up beforehand)"
+  desc "Run the conformance tests against the Knot DNS fixture (docker compose up and setup-dnssec.sh beforehand; see test/support/knot/README.md)"
   task :knot do
-    sh "bundle exec ruby -Ilib -Itest -Itest/support test/engines/conformance/test_knot.rb"
+    # Required from -e, not with -r: -r files load before bundler/setup.
+    requires = %w[test_knot test_knot_adot test_dnssec].map { |t| %(require "./test/engines/conformance/#{t}.rb") }
+    sh({"KNOT_REQUIRED" => "1"}, "bundle", "exec", "ruby", "-Ilib", "-Itest", "-Itest/support", "-e", requires.join("; "))
   end
 end
 

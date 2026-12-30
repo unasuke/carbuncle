@@ -3,6 +3,7 @@
 require "test_helper"
 require "socket"
 require "securerandom"
+require "knot_fixture"
 
 # Phase 1.5 spec §6.3 — Conformance test against the Knot DNS docker fixture
 # at 127.0.0.1:53053. The fixture must be running before this test starts
@@ -13,6 +14,8 @@ require "securerandom"
 # Knot zone. This validates that the resolver can talk to a real authoritative
 # DNS server end-to-end.
 class TestKnotConformance < Minitest::Test
+  include KnotFixture
+
   KNOT_PORT = 53053
 
   W = Carbuncle::Resolver::Pure::Wire
@@ -23,7 +26,7 @@ class TestKnotConformance < Minitest::Test
   R = Carbuncle::Resolver::Reference
 
   def setup
-    skip "Knot fixture not reachable at 127.0.0.1:#{KNOT_PORT}" unless knot_listening?
+    knot_unavailable "Knot fixture not reachable at 127.0.0.1:#{KNOT_PORT}" unless knot_listening?
   end
 
   def test_resolve_example_com_via_knot

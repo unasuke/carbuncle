@@ -3,17 +3,20 @@
 require "test_helper"
 require "socket"
 require "async"
+require "knot_fixture"
 
 # ADoT spec §7.4 — Fiber::Adot against a real authoritative's DoT (the Knot
 # fixture, `listen-tls` on 853 published as 53853), so the stub fixture's
 # assumptions are checked against an implementation we did not write: no SNI,
 # Knot's self-signed certificate accepted, and the probe's connection reused.
-# It asks the `unsigned.` zone, which loads even where Knot cannot set up
-# DNSSEC signing for the others (e.g. rootless podman).
+# It asks the `unsigned.` zone, so it does not depend on the fixture's DNSSEC
+# setup.
 # Skipped unless the fixture is up:
 #
 #   docker compose -f test/support/knot/compose.yml up -d
 class TestKnotAdot < Minitest::Test
+  include KnotFixture
+
   KNOT_PORT = 53053
   KNOT_DOT_PORT = 53853
 
@@ -39,7 +42,7 @@ class TestKnotAdot < Minitest::Test
   end
 
   def setup
-    skip "Knot DoT not reachable at 127.0.0.1:#{KNOT_DOT_PORT}" unless listening?(KNOT_DOT_PORT)
+    knot_unavailable "Knot DoT not reachable at 127.0.0.1:#{KNOT_DOT_PORT}" unless listening?(KNOT_DOT_PORT)
   end
 
   def test_probe_then_dot_only_against_knot

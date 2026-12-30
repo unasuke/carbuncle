@@ -54,6 +54,8 @@ jobs:
         run: |
           docker compose -f test/support/knot/compose.yml up -d --wait
           docker compose -f test/support/knot/compose.yml ps
+      - name: Complete the DS chain and export the trust anchor
+        run: test/support/knot/setup-dnssec.sh
       - name: Run conformance against Knot
         run: bundle exec rake conformance:knot
       - name: Tear down Knot fixture

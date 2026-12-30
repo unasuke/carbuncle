@@ -3,15 +3,15 @@
 require "test_helper"
 require "socket"
 require "securerandom"
+require "knot_fixture"
 
 # Phase 4 conformance — DNSSEC validation against the auto-signed Knot fixture
 # (`dnssec-signing: on`, see test/support/knot/knot.conf). Gated on the fixture
-# being reachable AND the root trust anchor having been exported to
-# test/support/knot/trust-anchor.key after the fixture first starts:
+# being reachable AND test/support/knot/setup-dnssec.sh having been run on it,
+# which completes the DS chain and exports the root trust anchor:
 #
 #   docker compose -f test/support/knot/compose.yml up -d
-#   docker compose -f test/support/knot/compose.yml exec knot \
-#     keymgr . dnskey | grep 'DNSKEY 257' > test/support/knot/trust-anchor.key
+#   test/support/knot/setup-dnssec.sh
 #
 # It drives the SyncDriver (the reference engine) end-to-end and asserts the
 # `secure` -> AD and unsigned -> `insecure` (no AD) outcomes. The Fiber and
@@ -19,6 +19,8 @@ require "securerandom"
 # path (exercised in test/shared/test_dnssec_validation.rb and the Validator
 # Pool test), so the three paths agree on dnssec_state by construction.
 class TestDnssecConformance < Minitest::Test
+  include KnotFixture
+
   KNOT_PORT = 53053
   ANCHOR_PATH = File.expand_path("../../support/knot/trust-anchor.key", __dir__)
 
@@ -31,8 +33,8 @@ class TestDnssecConformance < Minitest::Test
   TA = Carbuncle::Resolver::Pure::DNSSEC::TrustAnchor
 
   def setup
-    skip "Knot fixture not reachable at 127.0.0.1:#{KNOT_PORT}" unless knot_listening?
-    skip "no trust anchor at #{ANCHOR_PATH} (export the root KSK first)" unless File.exist?(ANCHOR_PATH)
+    knot_unavailable "Knot fixture not reachable at 127.0.0.1:#{KNOT_PORT}" unless knot_listening?
+    knot_unavailable "no trust anchor at #{ANCHOR_PATH} (run test/support/knot/setup-dnssec.sh first)" unless File.exist?(ANCHOR_PATH)
     @anchors = TA.load_file(ANCHOR_PATH)
   end
 
